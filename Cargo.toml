@@ -5,6 +5,7 @@ members = [
     "crates/orangeagent-context",
     "crates/orangeagent-core",
     "crates/orangeagent-harness",
+    "crates/orangeagent-sandbox",
     "crates/orangeagent-spine",
     "crates/orangeagent-cli",
 ]
