@@ -1,6 +1,7 @@
 //! `orangeagent-harness` — Concrete coding tools (`read`, `grep`, `glob`, `write`, `edit`, `bash`,
 //! and later `subagent`, `ask_user`) bound to a sandboxed workspace root.
 
+pub mod shadow_git;
 pub mod tools;
 pub mod workspace;
 
@@ -8,6 +9,10 @@ use std::sync::Arc;
 
 use orangeagent_core::ToolRegistry;
 
+pub use shadow_git::{
+    DriftKind, DriftedFile, ShadowCheckpoint, ShadowGit, ShadowGitConfig, SnapshotOutcome,
+    WorkspaceDriftReport,
+};
 pub use tools::bash::BashTool;
 pub use tools::edit::EditTool;
 pub use tools::glob::GlobTool;
