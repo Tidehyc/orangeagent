@@ -1,0 +1,530 @@
+use std::io::{self, Stdout};
+use std::sync::Arc;
+
+use crossterm::cursor::Show;
+use crossterm::event::{Event, EventStream, KeyEventKind};
+use crossterm::execute;
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use futures::StreamExt as _;
+use orangeagent_ai::{LlmProvider, Message};
+use orangeagent_core::{
+    AgentEvent, AgentLoop, CompositeHook, LoopConfig, SteerQueue, ToolRegistry, TurnOutcome,
+};
+use orangeagent_harness::{WorkspaceContext, register_core_tools};
+use orangeagent_sandbox::ApprovalBroker;
+use orangeagent_spine::JsonlSessionStore;
+use ratatui::backend::CrosstermBackend;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::{Terminal, TerminalOptions, Viewport};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use crate::approval_hook::ApprovalGuardHook;
+use crate::cli::TuiArgs;
+use crate::runner::{
+    DEFAULT_SYSTEM_PROMPT, build_provider_from_params, make_turn_id, open_session_store,
+    outcome_usage, persist_turn_messages,
+};
+use crate::tui::state::{TuiAction, TuiState};
+use crate::tui::view::{flush_scrollback, render_frame};
+
+struct TerminalGuard;
+
+impl TerminalGuard {
+    fn enter() -> io::Result<Self> {
+        enable_raw_mode()?;
+        Ok(Self)
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = execute!(io::stdout(), Show);
+        let _ = disable_raw_mode();
+    }
+}
+
+struct TurnCompletion {
+    messages: Vec<Message>,
+    initial_len: usize,
+    outcome: TurnOutcome,
+}
+
+/// Launch the interactive `ratatui` Inline Viewport TUI.
+///
+/// Strictly avoids Alternate Screen and mouse capture so native terminal
+/// scrollback, search, and text selection continue to work normally.
+pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
+    let workspace = WorkspaceContext::new(&args.workspace)
+        .map_err(|err| format!("invalid workspace `{}`: {err}", args.workspace.display()))?;
+
+    let provider = build_provider_from_params(
+        &args.base_url,
+        args.api_key.as_deref(),
+        args.vcr_replay.as_deref(),
+        args.vcr_record.as_deref(),
+        args.vcr_strict_hash,
+    )?;
+
+    let mut session_store: Option<JsonlSessionStore> = match &args.session {
+        Some(path) => Some(open_session_store(path, workspace.root())?),
+        None => None,
+    };
+
+    let mut messages: Vec<Message> = match &session_store {
+        Some(store) => store
+            .branch_messages(None)
+            .map_err(|err| format!("failed to load session history: {err}"))?,
+        None => Vec::new(),
+    };
+
+    let session_id = session_store
+        .as_ref()
+        .and_then(|s| s.session_id())
+        .map_or_else(|| "tui-session".to_owned(), ToOwned::to_owned);
+    let session_label = args.session.as_ref().map(|p| p.display().to_string());
+
+    let (broker, mut approval_rx) = ApprovalBroker::channel();
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel::<AgentEvent>();
+    let steer = Arc::new(SteerQueue::new());
+
+    let system_prompt = args
+        .system
+        .clone()
+        .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_owned());
+    let max_iterations = args.max_iterations.max(1);
+    let viewport_height = args.viewport_height.clamp(8, 24);
+
+    let _guard =
+        TerminalGuard::enter().map_err(|err| format!("failed to enter raw mode: {err}"))?;
+    let backend = CrosstermBackend::new(io::stdout());
+    let mut terminal = Terminal::with_options(
+        backend,
+        TerminalOptions {
+            viewport: Viewport::Inline(viewport_height),
+        },
+    )
+    .map_err(|err| format!("failed to initialize inline viewport terminal: {err}"))?;
+
+    let mut state = TuiState::new(
+        &args.model,
+        workspace.root().display().to_string(),
+        session_label.clone(),
+    );
+    push_startup_banner(&mut state, messages.len(), session_label.as_deref());
+    let initial_lines = state.drain_scrollback();
+    flush_scrollback(&mut terminal, &initial_lines)
+        .map_err(|err| format!("failed to render startup banner: {err}"))?;
+    terminal
+        .draw(|frame| render_frame(&state, frame))
+        .map_err(|err| format!("failed to draw initial frame: {err}"))?;
+
+    run_event_loop(
+        &mut terminal,
+        &mut state,
+        EventLoopCtx {
+            workspace,
+            provider,
+            broker,
+            steer,
+            event_tx,
+            model: args.model.clone(),
+            system_prompt,
+            max_iterations,
+            session_id,
+        },
+        &mut messages,
+        &mut session_store,
+        &mut event_rx,
+        &mut approval_rx,
+    )
+    .await
+}
+
+struct EventLoopCtx {
+    workspace: WorkspaceContext,
+    provider: Arc<dyn LlmProvider>,
+    broker: ApprovalBroker,
+    steer: Arc<SteerQueue>,
+    event_tx: mpsc::UnboundedSender<AgentEvent>,
+    model: String,
+    system_prompt: String,
+    max_iterations: usize,
+    session_id: String,
+}
+
+async fn run_event_loop(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    state: &mut TuiState,
+    ctx: EventLoopCtx,
+    messages: &mut Vec<Message>,
+    session_store: &mut Option<JsonlSessionStore>,
+    event_rx: &mut mpsc::UnboundedReceiver<AgentEvent>,
+    approval_rx: &mut mpsc::UnboundedReceiver<orangeagent_sandbox::PendingApproval>,
+) -> Result<(), String> {
+    let mut term_events = EventStream::new();
+    let mut active_turn: Option<JoinHandle<TurnCompletion>> = None;
+    let mut active_cancel: Option<CancellationToken> = None;
+
+    loop {
+        tokio::select! {
+            maybe_term = term_events.next() => {
+                match maybe_term {
+                    Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
+                        match state.on_key_event(key) {
+                            TuiAction::None => {}
+                            TuiAction::SubmitTurn(prompt) => {
+                                if active_turn.is_none() {
+                                    let cancel = CancellationToken::new();
+                                    active_cancel = Some(cancel.clone());
+                                    active_turn = Some(spawn_turn_task(
+                                        &ctx,
+                                        messages.clone(),
+                                        prompt,
+                                        cancel,
+                                    ));
+                                }
+                            }
+                            TuiAction::SteerTurn(text) => {
+                                ctx.steer.push(text);
+                            }
+                            TuiAction::CancelTurn => {
+                                if let Some(cancel) = &active_cancel {
+                                    cancel.cancel();
+                                }
+                            }
+                            TuiAction::Quit => {
+                                if let Some(cancel) = &active_cancel {
+                                    cancel.cancel();
+                                }
+                                if let Some(handle) = active_turn.take() {
+                                    let _ = handle.await;
+                                }
+                                drain_and_render(terminal, state)?;
+                                return Ok(());
+                            }
+                        }
+                    }
+                    Some(Err(err)) => {
+                        return Err(format!("terminal event stream error: {err}"));
+                    }
+                    None => return Ok(()),
+                    _ => {}
+                }
+            }
+            Some(agent_ev) = event_rx.recv() => {
+                state.on_agent_event(agent_ev);
+            }
+            Some(pending) = approval_rx.recv() => {
+                state.push_approval(pending);
+            }
+            join_res = await_turn(&mut active_turn), if active_turn.is_some() => {
+                active_cancel = None;
+                // Drain any remaining events emitted right before turn task returned.
+                while let Ok(ev) = event_rx.try_recv() {
+                    state.on_agent_event(ev);
+                }
+                match join_res {
+                    Ok(completion) => {
+                        *messages = completion.messages;
+                        if let Some(store) = session_store.as_mut() {
+                            persist_turn_messages(
+                                store,
+                                messages,
+                                completion.initial_len,
+                                &ctx.model,
+                                outcome_usage(&completion.outcome),
+                            )?;
+                        }
+                    }
+                    Err(err) => {
+                        state.push_scrollback_line(Line::from(Span::styled(
+                            format!("[error] turn task panicked: {err}"),
+                            Style::default().fg(Color::Red),
+                        )));
+                    }
+                }
+            }
+        }
+
+        drain_and_render(terminal, state)?;
+    }
+}
+
+async fn await_turn(
+    active_turn: &mut Option<JoinHandle<TurnCompletion>>,
+) -> Result<TurnCompletion, tokio::task::JoinError> {
+    let handle = active_turn
+        .take()
+        .expect("await_turn guarded by active_turn.is_some()");
+    handle.await
+}
+
+fn spawn_turn_task(
+    ctx: &EventLoopCtx,
+    mut messages: Vec<Message>,
+    prompt: String,
+    cancel: CancellationToken,
+) -> JoinHandle<TurnCompletion> {
+    let workspace = ctx.workspace.clone();
+    let provider = Arc::clone(&ctx.provider);
+    let broker = ctx.broker.clone();
+    let steer = Arc::clone(&ctx.steer);
+    let event_tx = ctx.event_tx.clone();
+    let model = ctx.model.clone();
+    let system_prompt = ctx.system_prompt.clone();
+    let max_iterations = ctx.max_iterations;
+    let session_id = ctx.session_id.clone();
+
+    tokio::spawn(async move {
+        let initial_len = messages.len();
+        messages.push(Message::user(prompt));
+
+        let mut registry = ToolRegistry::new();
+        register_core_tools(&mut registry, workspace.clone());
+
+        let mut hooks = CompositeHook::new();
+        hooks.push(Arc::new(ApprovalGuardHook::new(
+            session_id,
+            workspace.root().to_path_buf(),
+            broker,
+            cancel.clone(),
+        )));
+
+        let mut config = LoopConfig::new(model);
+        config.system = Some(system_prompt);
+        config.max_iterations = max_iterations;
+
+        let agent = AgentLoop::new(provider, registry, hooks, config);
+        let outcome = agent
+            .run_turn(
+                make_turn_id(),
+                &mut messages,
+                &steer,
+                Some(&event_tx),
+                cancel,
+            )
+            .await;
+
+        TurnCompletion {
+            messages,
+            initial_len,
+            outcome,
+        }
+    })
+}
+
+fn drain_and_render(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    state: &mut TuiState,
+) -> Result<(), String> {
+    let lines = state.drain_scrollback();
+    if !lines.is_empty() {
+        flush_scrollback(terminal, &lines)
+            .map_err(|err| format!("failed to write scrollback: {err}"))?;
+    }
+    terminal
+        .draw(|frame| render_frame(state, frame))
+        .map_err(|err| format!("failed to draw inline frame: {err}"))?;
+    Ok(())
+}
+
+fn push_startup_banner(state: &mut TuiState, loaded_messages: usize, session_label: Option<&str>) {
+    let session_part = session_label.map_or_else(
+        || "ephemeral".to_owned(),
+        |s| format!("{s} ({loaded_messages} msgs)"),
+    );
+    state.push_scrollback_line(Line::from(vec![
+        Span::styled(
+            "OrangeAgent Inline TUI ",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(
+                "model={} workspace={} session={session_part}",
+                state.model, state.workspace_display
+            ),
+            Style::default().fg(Color::DarkGray),
+        ),
+    ]));
+}
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::{KeyCode, KeyEvent};
+    use orangeagent_ai::{
+        FinishReason, ProviderFamily, StreamEvent, TokenUsage, VcrCassette, VcrInteraction,
+        VcrItem, VcrProvider,
+    };
+    use ratatui::backend::TestBackend;
+    use serde_json::json;
+
+    use super::*;
+
+    fn buffer_text(backend: &TestBackend) -> String {
+        let buf = backend.buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn build_approval_vcr_cassette(cassette_path: &std::path::Path) {
+        let cassette = VcrCassette {
+            interactions: vec![
+                // Iteration 1: assistant triggers a risky `rm -rf` bash command requiring approval.
+                VcrInteraction {
+                    request_hash: "ignored".into(),
+                    model: "claude-sonnet-4-6".into(),
+                    initial_error: None,
+                    items: vec![
+                        VcrItem::Event {
+                            event: StreamEvent::ToolCallStart {
+                                index: 0,
+                                id: "call_risky".into(),
+                                name: "bash".into(),
+                            },
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::ToolCallArgsDelta {
+                                index: 0,
+                                json_fragment: json!({
+                                    "command": "rm -rf /tmp/orangeagent-nonexistent-test-dir && echo APPROVED_OK"
+                                })
+                                .to_string(),
+                            },
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::Usage(TokenUsage {
+                                input_tokens: 1_000,
+                                output_tokens: 30,
+                                cache_read_tokens: 0,
+                                cache_write_tokens: 1_000,
+                                reasoning_tokens: 0,
+                            }),
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::Done {
+                                reason: FinishReason::ToolCalls,
+                            },
+                        },
+                    ],
+                },
+                // Iteration 2: assistant streams markdown summary.
+                VcrInteraction {
+                    request_hash: "ignored".into(),
+                    model: "claude-sonnet-4-6".into(),
+                    initial_error: None,
+                    items: vec![
+                        VcrItem::Event {
+                            event: StreamEvent::TextDelta {
+                                text: "## Done\nCommand ran after approval.\n".into(),
+                            },
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::Usage(TokenUsage {
+                                input_tokens: 1_200,
+                                output_tokens: 20,
+                                cache_read_tokens: 980,
+                                cache_write_tokens: 0,
+                                reasoning_tokens: 0,
+                            }),
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::Done {
+                                reason: FinishReason::Stop,
+                            },
+                        },
+                    ],
+                },
+            ],
+        };
+        cassette.save_jsonl(cassette_path).expect("save cassette");
+    }
+
+    #[tokio::test]
+    async fn offline_vcr_turn_with_approval_hook_renders_into_inline_test_backend() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cassette_path = dir.path().join("tui_vcr.jsonl");
+        build_approval_vcr_cassette(&cassette_path);
+
+        let workspace = WorkspaceContext::new(dir.path()).expect("ws");
+        let provider: Arc<dyn LlmProvider> = Arc::new(
+            VcrProvider::replay_file(ProviderFamily::OpenAiChat, &cassette_path, false)
+                .expect("replay"),
+        );
+        let (broker, mut approval_rx) = ApprovalBroker::channel();
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let steer = Arc::new(SteerQueue::new());
+
+        let ctx = EventLoopCtx {
+            workspace,
+            provider,
+            broker,
+            steer,
+            event_tx,
+            model: "claude-sonnet-4-6".into(),
+            system_prompt: DEFAULT_SYSTEM_PROMPT.into(),
+            max_iterations: 10,
+            session_id: "tui-e2e".into(),
+        };
+
+        let mut state = TuiState::new("claude-sonnet-4-6", dir.path().display().to_string(), None);
+        let mut terminal = Terminal::with_options(
+            TestBackend::new(90, 20),
+            TerminalOptions {
+                viewport: Viewport::Inline(10),
+            },
+        )
+        .expect("inline test terminal");
+
+        let handle = spawn_turn_task(
+            &ctx,
+            Vec::new(),
+            "clean temp".into(),
+            CancellationToken::new(),
+        );
+
+        // Wait until the ApprovalGuardHook suspends and emits a PendingApproval.
+        let pending = approval_rx.recv().await.expect("pending approval");
+        while let Ok(ev) = event_rx.try_recv() {
+            state.on_agent_event(ev);
+        }
+        state.push_approval(pending);
+        terminal
+            .draw(|f| render_frame(&state, f))
+            .expect("draw approval modal");
+        assert!(buffer_text(terminal.backend()).contains("Sandbox Approval #1"));
+
+        // User approves once via 'y'.
+        state.on_key_event(KeyEvent::from(KeyCode::Char('y')));
+
+        let completion = handle.await.expect("turn completion");
+        while let Ok(ev) = event_rx.try_recv() {
+            state.on_agent_event(ev);
+        }
+        assert!(matches!(
+            completion.outcome,
+            TurnOutcome::Completed { iterations: 2, .. }
+        ));
+
+        let committed = state.drain_scrollback();
+        flush_scrollback(&mut terminal, &committed).expect("flush scrollback");
+        terminal
+            .draw(|f| render_frame(&state, f))
+            .expect("draw final frame");
+
+        let screen = buffer_text(terminal.backend());
+        assert!(screen.contains("## Done"));
+        assert!(screen.contains("Command ran after approval."));
+        assert!(screen.contains("[done] iters=2"));
+    }
+}

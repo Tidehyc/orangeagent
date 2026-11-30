@@ -1,10 +1,12 @@
 use std::io::Write;
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use orangeagent_ai::{
-    LlmProvider, Message, OpenAiChatConfig, OpenAiChatProvider, ProviderFamily, Role, VcrProvider,
+    LlmProvider, Message, OpenAiChatConfig, OpenAiChatProvider, ProviderFamily, Role, TokenUsage,
+    VcrProvider,
 };
 use orangeagent_core::{
     AgentLoop, CompositeHook, LoopConfig, SteerQueue, ToolRegistry, TurnOutcome,
@@ -50,19 +52,19 @@ where
     let workspace = WorkspaceContext::new(&args.workspace)
         .map_err(|err| format!("invalid workspace `{}`: {err}", args.workspace.display()))?;
 
-    let provider = build_provider(args)?;
+    let provider = build_provider_from_params(
+        &args.base_url,
+        args.api_key.as_deref(),
+        args.vcr_replay.as_deref(),
+        args.vcr_record.as_deref(),
+        args.vcr_strict_hash,
+    )?;
 
     let mut registry = ToolRegistry::new();
     register_core_tools(&mut registry, workspace.clone());
 
     let mut session_store = match &args.session {
-        Some(path) => {
-            let session_id = default_session_id(path);
-            let root_str = workspace.root().display().to_string();
-            let store = JsonlSessionStore::open_or_create(path, session_id, root_str, None)
-                .map_err(|err| format!("failed to open session `{}`: {err}", path.display()))?;
-            Some(store)
-        }
+        Some(path) => Some(open_session_store(path, workspace.root())?),
         None => None,
     };
 
@@ -108,23 +110,16 @@ where
         Err(join_err) => return Err(format!("render task panicked: {join_err}")),
     }
 
-    let mut persisted_entries = 0usize;
-    if let Some(store) = session_store.as_mut() {
-        let final_usage = outcome_usage(&outcome);
-        let new_slice = &messages[initial_len..];
-        let last_assistant_idx = new_slice
-            .iter()
-            .rposition(|msg| msg.role == Role::Assistant);
-
-        for (idx, msg) in new_slice.iter().enumerate() {
-            let model = (msg.role == Role::Assistant).then(|| args.model.clone());
-            let usage = (Some(idx) == last_assistant_idx).then_some(final_usage);
-            store
-                .append_message(msg.clone(), model, usage, None)
-                .map_err(|err| format!("failed to persist session entry: {err}"))?;
-            persisted_entries += 1;
-        }
-    }
+    let persisted_entries = match session_store.as_mut() {
+        Some(store) => persist_turn_messages(
+            store,
+            &messages,
+            initial_len,
+            &args.model,
+            outcome_usage(&outcome),
+        )?,
+        None => 0,
+    };
 
     Ok(RunReport {
         outcome,
@@ -141,40 +136,77 @@ pub fn exit_code_for_outcome(outcome: &TurnOutcome) -> ExitCode {
     }
 }
 
-fn build_provider(args: &RunArgs) -> Result<Arc<dyn LlmProvider>, String> {
-    if let Some(cassette_path) = &args.vcr_replay {
-        let provider = VcrProvider::replay_file(
-            ProviderFamily::OpenAiChat,
-            cassette_path,
-            args.vcr_strict_hash,
-        )
-        .map_err(|err| {
-            format!(
-                "failed to load VCR cassette `{}`: {err}",
-                cassette_path.display()
-            )
-        })?;
+pub(crate) fn build_provider_from_params(
+    base_url: &str,
+    api_key: Option<&str>,
+    vcr_replay: Option<&Path>,
+    vcr_record: Option<&Path>,
+    vcr_strict_hash: bool,
+) -> Result<Arc<dyn LlmProvider>, String> {
+    if let Some(cassette_path) = vcr_replay {
+        let provider =
+            VcrProvider::replay_file(ProviderFamily::OpenAiChat, cassette_path, vcr_strict_hash)
+                .map_err(|err| {
+                    format!(
+                        "failed to load VCR cassette `{}`: {err}",
+                        cassette_path.display()
+                    )
+                })?;
         return Ok(Arc::new(provider));
     }
 
-    let api_key = args
-        .api_key
-        .clone()
+    let resolved_key = api_key
+        .map(ToOwned::to_owned)
         .or_else(|| std::env::var("OPENAI_API_KEY").ok())
         .filter(|k| !k.trim().is_empty());
 
-    let live = OpenAiChatProvider::new(OpenAiChatConfig::new(&args.base_url, api_key))
+    let live = OpenAiChatProvider::new(OpenAiChatConfig::new(base_url, resolved_key))
         .map_err(|err| format!("failed to initialize OpenAI Chat provider: {err}"))?;
     let live_arc: Arc<dyn LlmProvider> = Arc::new(live);
 
-    if let Some(record_path) = &args.vcr_record {
+    if let Some(record_path) = vcr_record {
         Ok(Arc::new(VcrProvider::record(live_arc, record_path)))
     } else {
         Ok(live_arc)
     }
 }
 
-fn outcome_usage(outcome: &TurnOutcome) -> orangeagent_ai::TokenUsage {
+pub(crate) fn open_session_store(
+    path: &Path,
+    workspace_root: &Path,
+) -> Result<JsonlSessionStore, String> {
+    let session_id = default_session_id(path);
+    let root_str = workspace_root.display().to_string();
+    JsonlSessionStore::open_or_create(path, session_id, root_str, None)
+        .map_err(|err| format!("failed to open session `{}`: {err}", path.display()))
+}
+
+pub(crate) fn persist_turn_messages(
+    store: &mut JsonlSessionStore,
+    messages: &[Message],
+    initial_len: usize,
+    model_name: &str,
+    final_usage: TokenUsage,
+) -> Result<usize, String> {
+    let new_slice = &messages[initial_len..];
+    let last_assistant_idx = new_slice
+        .iter()
+        .rposition(|msg| msg.role == Role::Assistant);
+    let mut persisted = 0usize;
+
+    for (idx, msg) in new_slice.iter().enumerate() {
+        let model = (msg.role == Role::Assistant).then(|| model_name.to_owned());
+        let usage = (Some(idx) == last_assistant_idx).then_some(final_usage);
+        store
+            .append_message(msg.clone(), model, usage, None)
+            .map_err(|err| format!("failed to persist session entry: {err}"))?;
+        persisted += 1;
+    }
+
+    Ok(persisted)
+}
+
+pub(crate) fn outcome_usage(outcome: &TurnOutcome) -> TokenUsage {
     match outcome {
         TurnOutcome::Completed { total_usage, .. }
         | TurnOutcome::Interrupted { total_usage, .. }
@@ -182,14 +214,14 @@ fn outcome_usage(outcome: &TurnOutcome) -> orangeagent_ai::TokenUsage {
     }
 }
 
-fn default_session_id(path: &std::path::Path) -> String {
+fn default_session_id(path: &Path) -> String {
     path.file_stem()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
         .map_or_else(make_turn_id, ToOwned::to_owned)
 }
 
-fn make_turn_id() -> String {
+pub(crate) fn make_turn_id() -> String {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());

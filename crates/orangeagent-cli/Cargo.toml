@@ -10,11 +10,16 @@ name = "orangeagent"
 path = "src/main.rs"
 
 [dependencies]
+async-trait.workspace = true
 clap.workspace = true
+crossterm.workspace = true
+futures.workspace = true
 orangeagent-ai = { path = "../orangeagent-ai" }
 orangeagent-core = { path = "../orangeagent-core" }
 orangeagent-harness = { path = "../orangeagent-harness" }
+orangeagent-sandbox = { path = "../orangeagent-sandbox" }
 orangeagent-spine = { path = "../orangeagent-spine" }
+ratatui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
