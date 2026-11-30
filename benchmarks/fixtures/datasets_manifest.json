@@ -90,5 +90,34 @@
       "gpt4_68e94287",
       "gpt4_b5700ca9"
     ]
+  },
+  "openhands": {
+    "source_repo": "SWE-Gym/OpenHands-Sampled-Trajectories",
+    "split": "train.raw (first 200 rows scanned)",
+    "sample_file": "benchmarks/data/openhands_trajectories.jsonl",
+    "sample_sha256": "79f72d087ca89a53c28f76fb839dc65594c5a8862d46be9ad7e676a9678398fb",
+    "sample_size_mb": 1.7,
+    "trajectories": 15,
+    "total_messages": 912,
+    "total_tool_calls": 445,
+    "total_unique_edited_files": 30,
+    "selection_filter": "messages>=40, unique_edited_files>=1, max_tool_lines>=500 or max_tool_bytes>=30000",
+    "instance_ids": [
+      "facebookresearch__hydra-1551",
+      "conan-io__conan-15422",
+      "python__mypy-15413",
+      "python__mypy-12741",
+      "python__mypy-11824",
+      "python__mypy-11707",
+      "python__mypy-9625",
+      "dask__dask-7894",
+      "dask__dask-7305",
+      "iterative__dvc-5822",
+      "getmoto__moto-6185",
+      "conan-io__conan-14296",
+      "conan-io__conan-11594",
+      "facebookresearch__hydra-1915",
+      "python__mypy-15876"
+    ]
   }
 }

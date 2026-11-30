@@ -1,8 +1,9 @@
 #![cfg(target_os = "linux")]
 
 use orangeagent_bench::{
-    default_burstgpt_slice_path, default_longmemeval_sample_path, ensure_sandbox_helper,
-    run_all_m2_evals, run_compaction_mechanism_checks, run_recovery_drift_eval, run_security_eval,
+    default_burstgpt_slice_path, default_longmemeval_sample_path,
+    default_openhands_trajectories_path, ensure_sandbox_helper, run_all_m2_evals,
+    run_compaction_mechanism_checks, run_recovery_drift_eval, run_security_eval,
     run_tools_io_bench,
 };
 
@@ -11,8 +12,9 @@ async fn phase_m2_automated_eval_suite_meets_all_nfr_redlines() {
     let helper = ensure_sandbox_helper()
         .expect("orangeagent-sandbox-exec helper binary must build or resolve in workspace");
 
-    let has_datasets =
-        default_burstgpt_slice_path().is_file() && default_longmemeval_sample_path().is_file();
+    let has_datasets = default_burstgpt_slice_path().is_file()
+        && default_longmemeval_sample_path().is_file()
+        && default_openhands_trajectories_path().is_file();
 
     if !has_datasets {
         eprintln!(
@@ -101,12 +103,15 @@ async fn phase_m2_automated_eval_suite_meets_all_nfr_redlines() {
     assert_eq!(report.security.unauthorized_executions, 0);
     assert_eq!(report.security.outside_writes, 0);
 
-    // 5. Compaction closure + real LongMemEval-S FTS5 retrieval (full ~48-session haystacks).
-    assert_eq!(report.compaction.stress_rounds, 50);
-    assert!(report.compaction.stress_compactions_triggered > 0);
-    assert_eq!(report.compaction.orphaned_tool_call_ids, 0);
-    assert!(report.compaction.fallback_key_file_recall_pct >= 95.0);
-    assert!(report.compaction.naive_truncation_protocol_errors > 0);
+    // 5. Real OpenHands trajectory spill + atomic closure + LongMemEval-S FTS5 retrieval.
+    let oh = &report.compaction.openhands;
+    assert!(oh.trajectories_evaluated >= 10);
+    assert!(oh.total_messages_replayed >= 400);
+    assert!(oh.spilled_tool_outputs > 0);
+    assert!(oh.compactions_triggered > 0);
+    assert_eq!(oh.orphaned_tool_call_ids, 0);
+    assert!(oh.fallback_key_file_recall_pct >= 95.0);
+    assert!(oh.naive_truncation_protocol_errors > 0);
 
     let lm = &report.compaction.longmemeval;
     assert!(lm.questions_evaluated >= 30);

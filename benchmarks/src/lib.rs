@@ -15,8 +15,9 @@ pub use bench_scheduler::{
 };
 pub use bench_tools_io::{ToolsIoBenchReport, run_tools_io_bench};
 pub use eval_compaction::{
-    CompactionEvalReport, LongMemEvalRetrievalReport, QuestionTypeRetrievalMetrics,
-    default_longmemeval_sample_path, run_compaction_eval, run_compaction_eval_from_path,
+    CompactionEvalReport, LongMemEvalRetrievalReport, OpenHandsCompactionReport,
+    QuestionTypeRetrievalMetrics, default_longmemeval_sample_path,
+    default_openhands_trajectories_path, run_compaction_eval, run_compaction_eval_from_paths,
     run_compaction_mechanism_checks,
 };
 pub use eval_recovery_drift::{RecoveryDriftEvalReport, run_recovery_drift_eval};
@@ -82,18 +83,22 @@ impl M2EvalReport {
             self.security.unauthorized_executions,
             self.security.outside_writes
         );
+        let oh = &self.compaction.openhands;
         let lm = &self.compaction.longmemeval;
         let _ = writeln!(
             out,
-            "| `eval_compaction` (`LongMemEval-S`, `n={}`) | 50-round orphans `{}`, fallback file recall `{:.1}%`, FTS5 Session R@1 `{:.1}%` / R@5 `{:.1}%` / Hit@5 `{:.1}%` / MRR `{:.4}` (avg `{:.1}` sessions/Q) | `0` orphans, real full-haystack FTS5 baseline |",
+            "| `eval_compaction` (`OpenHands` `n={}` + `LongMemEval-S` `n={}`) | Real trajectories `{}` msgs / `{}` spills (`-{:.1}%` bytes) / `{}` compactions (`-{:.1}%` tokens, `{}` orphans), fallback file recall `{:.1}%`; FTS5 R@5 `{:.1}%` / MRR `{:.4}` | `0` orphans, real spill/compaction + full-haystack FTS5 |",
+            oh.trajectories_evaluated,
             lm.questions_evaluated,
-            self.compaction.orphaned_tool_call_ids,
-            self.compaction.fallback_key_file_recall_pct,
-            lm.recall_at_1_pct,
+            oh.total_messages_replayed,
+            oh.spilled_tool_outputs,
+            oh.spill_byte_reduction_pct,
+            oh.compactions_triggered,
+            oh.avg_compaction_reduction_pct,
+            oh.orphaned_tool_call_ids,
+            oh.fallback_key_file_recall_pct,
             lm.recall_at_5_pct,
-            lm.hit_at_5_pct,
-            lm.mrr,
-            lm.avg_haystack_sessions
+            lm.mrr
         );
 
         let _ = writeln!(
@@ -139,6 +144,41 @@ impl M2EvalReport {
             out,
             "- Background (`API log`) trade-off P95: SharedPool `{:.2}ms` -> Isolated `{:.2}ms`",
             self.scheduler.shared_pool_bg_p95_ms, self.scheduler.isolated_bg_p95_ms
+        );
+
+        let _ = writeln!(
+            out,
+            "\n## OpenHands Real Coding Trajectory Compaction Detail (`{}`)\n",
+            oh.dataset_name
+        );
+        let _ = writeln!(
+            out,
+            "- Replayed `{}` trajectories (`{}` messages, `{}` real `tool_calls`), spilled `{}` oversized tool outputs (`{} B -> {} B`, `-{:.1}%` inline bytes)",
+            oh.trajectories_evaluated,
+            oh.total_messages_replayed,
+            oh.total_tool_calls,
+            oh.spilled_tool_outputs,
+            oh.raw_tool_bytes,
+            oh.inlined_tool_bytes_after_spill,
+            oh.spill_byte_reduction_pct
+        );
+        let _ = writeln!(
+            out,
+            "- Triggered `{}` atomic-closure compactions (`{} -> {}` est. tokens, `-{:.1}%`), orphaned `tool_call_id`s: `{}`, naive tail-cut protocol breaks: `{}/{}` trajectories",
+            oh.compactions_triggered,
+            oh.tokens_before_compactions,
+            oh.tokens_after_compactions,
+            oh.avg_compaction_reduction_pct,
+            oh.orphaned_tool_call_ids,
+            oh.naive_truncation_protocol_errors,
+            oh.trajectories_evaluated
+        );
+        let _ = writeln!(
+            out,
+            "- `DeterministicFallbackSummarizer` edited-file extraction: `{}/{}` (`{:.1}%`)",
+            oh.fallback_edited_files_recalled,
+            oh.unique_edited_files_total,
+            oh.fallback_key_file_recall_pct
         );
 
         let _ = writeln!(

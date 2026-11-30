@@ -33,9 +33,15 @@ LONGMEMEVAL_URL = (
     "https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/"
     "resolve/main/longmemeval_s_cleaned.json"
 )
+OPENHANDS_API_TEMPLATE = (
+    "https://datasets-server.huggingface.co/rows?"
+    "dataset=SWE-Gym/OpenHands-Sampled-Trajectories&config=default&split=train.raw"
+    "&offset={offset}&length={length}"
+)
 
 DEFAULT_BURST_ROWS = 2000
 DEFAULT_LONGMEM_PER_TYPE = 8
+DEFAULT_OPENHANDS_COUNT = 15
 DEFAULT_SEED = 42
 
 
@@ -273,13 +279,131 @@ def prepare_longmemeval(
     return info
 
 
+def download_openhands_raw(dest: Path, pages: int = 4, page_len: int = 50, force: bool = False) -> None:
+    if dest.exists() and dest.stat().st_size > 0 and not force:
+        print(f"[cache hit] {dest} ({dest.stat().st_size / (1024 * 1024):.1f} MB)")
+        return
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    curl = shutil.which("curl")
+    if not curl:
+        raise RuntimeError("curl is required to download OpenHands trajectories")
+
+    all_rows: list[dict] = []
+    for page in range(pages):
+        offset = page * page_len
+        url = OPENHANDS_API_TEMPLATE.format(offset=offset, length=page_len)
+        print(f"[downloading] OpenHands page {page + 1}/{pages} (offset={offset})...")
+        proc = subprocess.run(
+            [curl, "-fsSL", "--retry", "3", url],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        payload = json.loads(proc.stdout)
+        all_rows.extend(item["row"] for item in payload.get("rows", []))
+
+    tmp = dest.with_suffix(".json.part")
+    tmp.write_text(json.dumps(all_rows, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(dest)
+    print(f"[downloaded] {dest} ({len(all_rows)} rows, {dest.stat().st_size / (1024 * 1024):.1f} MB)")
+
+
+def prepare_openhands(raw_json: Path, out_jsonl: Path, count: int) -> dict:
+    """Select long, edit-rich real OpenHands coding trajectories with large tool outputs."""
+    print(f"[OpenHands] loading {raw_json} ...")
+    raw_rows = json.loads(raw_json.read_text(encoding="utf-8"))
+
+    candidates = []
+    for row in raw_rows:
+        msgs = row.get("messages") or []
+        tool_outputs = [m.get("content") or "" for m in msgs if m.get("role") == "tool"]
+        max_bytes = max((len(c.encode("utf-8")) for c in tool_outputs), default=0)
+        max_lines = max((c.count("\n") + 1 for c in tool_outputs), default=0)
+        edit_paths: set[str] = set()
+        tool_calls_total = 0
+        for m in msgs:
+            for tc in m.get("tool_calls") or []:
+                tool_calls_total += 1
+                fn = tc.get("function") or {}
+                if fn.get("name") == "str_replace_editor":
+                    try:
+                        args = json.loads(fn.get("arguments") or "{}")
+                    except Exception:
+                        args = {}
+                    if args.get("command") in ("str_replace", "create", "insert", "undo_edit"):
+                        p = args.get("path")
+                        if isinstance(p, str) and p.strip():
+                            edit_paths.add(p.strip())
+        if len(msgs) >= 40 and len(edit_paths) >= 1 and (max_lines >= 500 or max_bytes >= 30_000):
+            candidates.append(
+                (
+                    -len(msgs),
+                    -max_lines,
+                    -len(edit_paths),
+                    str(row.get("instance_id", "")),
+                    row,
+                    {
+                        "messages": len(msgs),
+                        "tool_calls": tool_calls_total,
+                        "unique_edited_files": len(edit_paths),
+                        "max_tool_bytes": max_bytes,
+                        "max_tool_lines": max_lines,
+                    },
+                )
+            )
+
+    candidates.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+    chosen = candidates[:count]
+    if len(chosen) < count:
+        raise RuntimeError(
+            f"Only found {len(chosen)} qualifying OpenHands trajectories (requested {count})"
+        )
+
+    out_jsonl.parent.mkdir(parents=True, exist_ok=True)
+    with out_jsonl.open("w", encoding="utf-8") as f:
+        for _, _, _, _, row, _ in chosen:
+            record = {
+                "instance_id": row["instance_id"],
+                "run_id": row.get("run_id", ""),
+                "resolved": bool(row.get("resolved", False)),
+                "messages": row["messages"],
+            }
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    total_msgs = sum(c[5]["messages"] for c in chosen)
+    total_tool_calls = sum(c[5]["tool_calls"] for c in chosen)
+    total_unique_edits = sum(c[5]["unique_edited_files"] for c in chosen)
+
+    info = {
+        "source_repo": "SWE-Gym/OpenHands-Sampled-Trajectories",
+        "split": "train.raw (first 200 rows scanned)",
+        "sample_file": "benchmarks/data/openhands_trajectories.jsonl",
+        "sample_sha256": sha256_file(out_jsonl),
+        "sample_size_mb": round(out_jsonl.stat().st_size / (1024 * 1024), 2),
+        "trajectories": len(chosen),
+        "total_messages": total_msgs,
+        "total_tool_calls": total_tool_calls,
+        "total_unique_edited_files": total_unique_edits,
+        "selection_filter": "messages>=40, unique_edited_files>=1, max_tool_lines>=500 or max_tool_bytes>=30000",
+        "instance_ids": [c[3] for c in chosen],
+    }
+    print(f"[OpenHands] sampled -> {out_jsonl}: {json.dumps(info, indent=2)}")
+    return info
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--burst-rows", type=int, default=DEFAULT_BURST_ROWS)
     parser.add_argument("--longmem-per-type", type=int, default=DEFAULT_LONGMEM_PER_TYPE)
+    parser.add_argument("--openhands-count", type=int, default=DEFAULT_OPENHANDS_COUNT)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--force-download", action="store_true")
-    parser.add_argument("--only", choices=["all", "burstgpt", "longmemeval"], default="all")
+    parser.add_argument(
+        "--only",
+        choices=["all", "burstgpt", "longmemeval", "openhands"],
+        default="all",
+    )
     args = parser.parse_args()
 
     bench_dir = Path(__file__).resolve().parent.parent
@@ -308,6 +432,15 @@ def main() -> int:
             data_dir / "longmemeval_s_sample.json",
             per_type=args.longmem_per_type,
             seed=args.seed,
+        )
+
+    if args.only in ("all", "openhands"):
+        oh_raw = raw_dir / "openhands_first_200.json"
+        download_openhands_raw(oh_raw, force=args.force_download)
+        manifest["openhands"] = prepare_openhands(
+            oh_raw,
+            data_dir / "openhands_trajectories.jsonl",
+            count=args.openhands_count,
         )
 
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
