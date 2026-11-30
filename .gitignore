@@ -14,6 +14,9 @@
 *.sqlite-shm
 *.sqlite-wal
 
+# Downloaded & sliced benchmark datasets (reproduced via benchmarks/scripts/prepare_datasets.py)
+benchmarks/data/
+
 # IDE & OS junk
 .DS_Store
 .idea/

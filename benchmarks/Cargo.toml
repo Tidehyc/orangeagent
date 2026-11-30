@@ -1,0 +1,31 @@
+[package]
+name = "orangeagent-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "m2-eval"
+path = "src/bin/m2_eval.rs"
+
+[dependencies]
+async-trait.workspace = true
+futures.workspace = true
+orangeagent-ai = { path = "../crates/orangeagent-ai" }
+orangeagent-context = { path = "../crates/orangeagent-context" }
+orangeagent-core = { path = "../crates/orangeagent-core" }
+orangeagent-harness = { path = "../crates/orangeagent-harness" }
+orangeagent-sandbox = { path = "../crates/orangeagent-sandbox" }
+orangeagent-spine = { path = "../crates/orangeagent-spine" }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.29", default-features = false, features = ["signal"] }
+
+[lints]
+workspace = true

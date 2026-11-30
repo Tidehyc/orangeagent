@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""Download and deterministically slice open-source datasets for OrangeAgent Step 17 benchmarks.
+
+Datasets:
+1. HPMLL/BurstGPT (Release v2.0 -> BurstGPT_without_fails_3.csv, 8 columns incl. Session ID & Elapsed time)
+   -> benchmarks/data/burstgpt_slice.csv (2,000-row real peak-burst mixed foreground/background window)
+2. xiaowu0162/longmemeval-cleaned (longmemeval_s_cleaned.json, full ~40-session distractor haystacks)
+   -> benchmarks/data/longmemeval_s_sample.json (stratified 6 question_types x 8 = 48 questions, excluding _abs)
+
+All raw and sliced dataset payloads stay under benchmarks/data/ (gitignored).
+Reproducible provenance metadata (URLs, sampling parameters, SHA256 checksums) is written to
+benchmarks/fixtures/datasets_manifest.json.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import random
+import shutil
+import subprocess
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+BURSTGPT_URL = (
+    "https://github.com/HPMLL/BurstGPT/releases/download/v2.0/"
+    "BurstGPT_without_fails_3.csv"
+)
+LONGMEMEVAL_URL = (
+    "https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/"
+    "resolve/main/longmemeval_s_cleaned.json"
+)
+
+DEFAULT_BURST_ROWS = 2000
+DEFAULT_LONGMEM_PER_TYPE = 8
+DEFAULT_SEED = 42
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def download_file(url: str, dest: Path, force: bool = False) -> None:
+    if dest.exists() and dest.stat().st_size > 0 and not force:
+        print(f"[cache hit] {dest} ({dest.stat().st_size / (1024 * 1024):.1f} MB)")
+        return
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    curl = shutil.which("curl")
+    if not curl:
+        raise RuntimeError("curl is required to download datasets")
+
+    print(f"[downloading] {url} -> {dest}")
+    cmd = [
+        curl,
+        "-fL",
+        "--retry",
+        "3",
+        "--retry-delay",
+        "2",
+        "-C",
+        "-",
+        "-o",
+        str(tmp),
+        url,
+    ]
+    subprocess.run(cmd, check=True)
+    tmp.replace(dest)
+    print(f"[downloaded] {dest} ({dest.stat().st_size / (1024 * 1024):.1f} MB)")
+
+
+def prepare_burstgpt(
+    raw_csv: Path,
+    out_csv: Path,
+    window_rows: int,
+    min_conv_ratio: float = 0.15,
+    min_api_ratio: float = 0.30,
+) -> dict:
+    """Scan BurstGPT_without_fails_3.csv for a high-burst mixed Conversation+API window."""
+    print(f"[BurstGPT] scanning {raw_csv} for a {window_rows}-row mixed peak-burst window...")
+
+    rows: list[list[str]] = []
+    log_type_counts: Counter[str] = Counter()
+    with raw_csv.open("r", encoding="utf-8", newline="") as f:
+        reader = csv.reader(f)
+        header = next(reader)
+        expected = [
+            "Timestamp",
+            "Session ID",
+            "Elapsed time",
+            "Model",
+            "Request tokens",
+            "Response tokens",
+            "Total tokens",
+            "Log Type",
+        ]
+        if header != expected:
+            raise ValueError(f"Unexpected BurstGPT CSV header: {header!r} != {expected!r}")
+
+        for row in reader:
+            if len(row) != 8:
+                continue
+            log_type_counts[row[7]] += 1
+            rows.append(row)
+
+    total_rows = len(rows)
+    print(f"[BurstGPT] total valid rows={total_rows}, log_types={dict(log_type_counts)}")
+
+    if total_rows < window_rows:
+        raise ValueError(f"BurstGPT has only {total_rows} rows, need {window_rows}")
+
+    # Prefix sums for fast O(N) window scanning
+    is_conv = [1 if r[7] == "Conversation log" else 0 for r in rows]
+    is_api = [1 if r[7] == "API log" else 0 for r in rows]
+    conv_pref = [0] * (total_rows + 1)
+    api_pref = [0] * (total_rows + 1)
+    for i in range(total_rows):
+        conv_pref[i + 1] = conv_pref[i] + is_conv[i]
+        api_pref[i + 1] = api_pref[i] + is_api[i]
+
+    timestamps = [float(r[0]) for r in rows]
+
+    best_score = -1.0
+    best_start = 0
+    step = max(1, window_rows // 10)  # stride 200 for 2000-row windows
+
+    for start in range(0, total_rows - window_rows + 1, step):
+        end = start + window_rows
+        conv_cnt = conv_pref[end] - conv_pref[start]
+        api_cnt = api_pref[end] - api_pref[start]
+        conv_ratio = conv_cnt / window_rows
+        api_ratio = api_cnt / window_rows
+        if conv_ratio < min_conv_ratio or api_ratio < min_api_ratio:
+            continue
+
+        span_sec = timestamps[end - 1] - timestamps[start]
+        if span_sec <= 0.0:
+            continue
+
+        rps = window_rows / span_sec
+        # Prefer high arrival rate (peak burst) with healthy API background pressure
+        score = rps
+        if score > best_score:
+            best_score = score
+            best_start = start
+
+    if best_score < 0.0:
+        raise RuntimeError(
+            "Could not find a BurstGPT window satisfying mixed Conversation/API ratios; "
+            f"log_types={dict(log_type_counts)}"
+        )
+
+    best_end = best_start + window_rows
+    sliced = rows[best_start:best_end]
+
+    out_csv.parent.mkdir(parents=True, exist_ok=True)
+    with out_csv.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(header)
+        writer.writerows(sliced)
+
+    conv_cnt = sum(1 for r in sliced if r[7] == "Conversation log")
+    api_cnt = sum(1 for r in sliced if r[7] == "API log")
+    unique_sessions = len({r[1] for r in sliced})
+    elapsed_vals = sorted(float(r[2]) for r in sliced)
+    t_start = float(sliced[0][0])
+    t_end = float(sliced[-1][0])
+    span_sec = t_end - t_start
+    p50_el = elapsed_vals[len(elapsed_vals) // 2]
+    p95_el = elapsed_vals[int(len(elapsed_vals) * 0.95)]
+
+    info = {
+        "source_repo": "HPMLL/BurstGPT",
+        "release": "v2.0",
+        "source_file": "BurstGPT_without_fails_3.csv",
+        "url": BURSTGPT_URL,
+        "slice_file": "benchmarks/data/burstgpt_slice.csv",
+        "slice_sha256": sha256_file(out_csv),
+        "row_range_0_based": [best_start, best_end],
+        "rows": window_rows,
+        "conversation_log_rows": conv_cnt,
+        "api_log_rows": api_cnt,
+        "unique_sessions": unique_sessions,
+        "timestamp_span_sec": round(span_sec, 3),
+        "avg_arrival_rps": round(window_rows / span_sec, 4),
+        "elapsed_time_p50_sec": p50_el,
+        "elapsed_time_p95_sec": p95_el,
+    }
+    print(f"[BurstGPT] sliced -> {out_csv}: {json.dumps(info, indent=2)}")
+    return info
+
+
+def prepare_longmemeval(
+    raw_json: Path,
+    out_json: Path,
+    per_type: int,
+    seed: int,
+) -> dict:
+    """Stratified sample across all LongMemEval-S question_types (excluding _abs abstention)."""
+    print(f"[LongMemEval-S] loading {raw_json} ...")
+    with raw_json.open("r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    total_raw = len(data)
+    abs_excluded = 0
+    by_type: dict[str, list[dict]] = defaultdict(list)
+
+    for item in data:
+        qid = str(item.get("question_id", ""))
+        if qid.endswith("_abs"):
+            abs_excluded += 1
+            continue
+        answer_sids = set(item.get("answer_session_ids", []))
+        haystack_sids = set(item.get("haystack_session_ids", []))
+        if not answer_sids or not answer_sids.issubset(haystack_sids):
+            continue
+        qtype = str(item["question_type"])
+        by_type[qtype].append(item)
+
+    raw_counts = {k: len(v) for k, v in sorted(by_type.items())}
+    print(
+        f"[LongMemEval-S] total={total_raw}, excluded_abs={abs_excluded}, "
+        f"eligible_by_type={raw_counts}"
+    )
+
+    rng = random.Random(seed)
+    sampled: list[dict] = []
+    sampled_counts: dict[str, int] = {}
+
+    for qtype in sorted(by_type.keys()):
+        pool = sorted(by_type[qtype], key=lambda x: str(x["question_id"]))
+        take = min(per_type, len(pool))
+        chosen = rng.sample(pool, take)
+        chosen.sort(key=lambda x: str(x["question_id"]))
+        sampled.extend(chosen)
+        sampled_counts[qtype] = len(chosen)
+
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    with out_json.open("w", encoding="utf-8") as f:
+        json.dump(sampled, f, ensure_ascii=False)
+
+    avg_haystack_sessions = sum(len(x["haystack_sessions"]) for x in sampled) / len(sampled)
+    avg_turns = (
+        sum(sum(len(sess) for sess in x["haystack_sessions"]) for x in sampled) / len(sampled)
+    )
+    avg_gold_sessions = sum(len(x["answer_session_ids"]) for x in sampled) / len(sampled)
+
+    info = {
+        "source_repo": "xiaowu0162/longmemeval-cleaned",
+        "source_file": "longmemeval_s_cleaned.json",
+        "url": LONGMEMEVAL_URL,
+        "sample_file": "benchmarks/data/longmemeval_s_sample.json",
+        "sample_sha256": sha256_file(out_json),
+        "sample_size_mb": round(out_json.stat().st_size / (1024 * 1024), 2),
+        "seed": seed,
+        "excluded_abstention_questions": abs_excluded,
+        "total_sampled_questions": len(sampled),
+        "per_question_type_counts": sampled_counts,
+        "avg_haystack_sessions_per_question": round(avg_haystack_sessions, 2),
+        "avg_messages_per_question": round(avg_turns, 1),
+        "avg_gold_sessions_per_question": round(avg_gold_sessions, 2),
+        "sampled_question_ids": [x["question_id"] for x in sampled],
+    }
+    print(f"[LongMemEval-S] sampled -> {out_json}: {json.dumps({k: v for k, v in info.items() if k != 'sampled_question_ids'}, indent=2)}")
+    return info
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--burst-rows", type=int, default=DEFAULT_BURST_ROWS)
+    parser.add_argument("--longmem-per-type", type=int, default=DEFAULT_LONGMEM_PER_TYPE)
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    parser.add_argument("--force-download", action="store_true")
+    parser.add_argument("--only", choices=["all", "burstgpt", "longmemeval"], default="all")
+    args = parser.parse_args()
+
+    bench_dir = Path(__file__).resolve().parent.parent
+    raw_dir = bench_dir / "data" / "raw"
+    data_dir = bench_dir / "data"
+    manifest_path = bench_dir / "fixtures" / "datasets_manifest.json"
+
+    manifest: dict = {}
+    if manifest_path.exists():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    if args.only in ("all", "burstgpt"):
+        burst_raw = raw_dir / "BurstGPT_without_fails_3.csv"
+        download_file(BURSTGPT_URL, burst_raw, force=args.force_download)
+        manifest["burstgpt"] = prepare_burstgpt(
+            burst_raw,
+            data_dir / "burstgpt_slice.csv",
+            window_rows=args.burst_rows,
+        )
+
+    if args.only in ("all", "longmemeval"):
+        longmem_raw = raw_dir / "longmemeval_s_cleaned.json"
+        download_file(LONGMEMEVAL_URL, longmem_raw, force=args.force_download)
+        manifest["longmemeval_s"] = prepare_longmemeval(
+            longmem_raw,
+            data_dir / "longmemeval_s_sample.json",
+            per_type=args.longmem_per_type,
+            seed=args.seed,
+        )
+
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"[manifest] updated {manifest_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -8,6 +8,7 @@ members = [
     "crates/orangeagent-sandbox",
     "crates/orangeagent-spine",
     "crates/orangeagent-cli",
+    "benchmarks",
 ]
 
 [workspace.package]

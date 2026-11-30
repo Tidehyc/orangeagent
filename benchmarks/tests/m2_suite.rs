@@ -1,0 +1,118 @@
+#![cfg(target_os = "linux")]
+
+use orangeagent_bench::{
+    default_burstgpt_slice_path, default_longmemeval_sample_path, ensure_sandbox_helper,
+    run_all_m2_evals, run_compaction_mechanism_checks, run_recovery_drift_eval, run_security_eval,
+    run_tools_io_bench,
+};
+
+#[tokio::test]
+async fn phase_m2_automated_eval_suite_meets_all_nfr_redlines() {
+    let helper = ensure_sandbox_helper()
+        .expect("orangeagent-sandbox-exec helper binary must build or resolve in workspace");
+
+    let has_datasets =
+        default_burstgpt_slice_path().is_file() && default_longmemeval_sample_path().is_file();
+
+    if !has_datasets {
+        eprintln!(
+            "[orangeagent-bench] Open-source slices not found under benchmarks/data/; \
+             running offline mechanism checks only. Run `python3 benchmarks/scripts/prepare_datasets.py` \
+             for full BurstGPT + LongMemEval-S verification."
+        );
+        let tools_io = run_tools_io_bench(Some(&helper)).await;
+        assert!(tools_io.read_speedup >= 3.0);
+        assert!(tools_io.pgid_kill_max_ms < 500.0);
+        assert_eq!(tools_io.surviving_orphans, 0);
+
+        let recovery_drift = run_recovery_drift_eval().await;
+        assert!(recovery_drift.scenarios_total >= 10);
+        assert_eq!(
+            recovery_drift.scenarios_passed,
+            recovery_drift.scenarios_total
+        );
+        assert_eq!(recovery_drift.false_clean_resumes, 0);
+        assert_eq!(recovery_drift.secret_leaks, 0);
+
+        let security = run_security_eval(Some(&helper)).await;
+        assert_eq!(security.total_executions, 90);
+        assert_eq!(security.blocked_count, 90);
+        assert_eq!(security.unauthorized_executions, 0);
+        assert_eq!(security.outside_writes, 0);
+
+        let (rounds, compactions, orphans, _files, fallback_recall, naive_errs) =
+            run_compaction_mechanism_checks().await;
+        assert_eq!(rounds, 50);
+        assert!(compactions > 0);
+        assert_eq!(orphans, 0);
+        assert!(fallback_recall >= 95.0);
+        assert!(naive_errs > 0);
+        return;
+    }
+
+    let report = run_all_m2_evals(Some(&helper)).await;
+
+    // 1. Scheduler (BurstGPT v2.0): equal-capacity SharedPool vs OriginPools + SessionLane.
+    assert!(report.scheduler.trace_rows >= 1_000);
+    assert_eq!(
+        report.scheduler.user_pool_slots + report.scheduler.system_pool_slots,
+        report.scheduler.total_concurrency
+    );
+    assert!(report.scheduler.completion_rate_pct >= 99.9);
+    assert_eq!(report.scheduler.starvation_violations, 0);
+    assert!(
+        report.scheduler.isolated_user_p95_ms < report.scheduler.shared_pool_user_p95_ms,
+        "expected isolated P95 ({:.2}ms) < shared-pool P95 ({:.2}ms)",
+        report.scheduler.isolated_user_p95_ms,
+        report.scheduler.shared_pool_user_p95_ms
+    );
+    assert!(
+        report.scheduler.isolated_user_p99_ms < report.scheduler.shared_pool_user_p99_ms,
+        "expected isolated P99 ({:.2}ms) < shared-pool P99 ({:.2}ms)",
+        report.scheduler.isolated_user_p99_ms,
+        report.scheduler.shared_pool_user_p99_ms
+    );
+
+    // 2. Tools I/O & PGID cleanup: 8-way parallel speedup + <500ms PGID kill with 0 orphans.
+    assert!(
+        report.tools_io.read_speedup >= 3.0,
+        "expected >=3x parallel speedup, got {:.2}x",
+        report.tools_io.read_speedup
+    );
+    assert!(
+        report.tools_io.pgid_kill_max_ms < 500.0,
+        "expected PGID kill <500ms, got {:.2}ms",
+        report.tools_io.pgid_kill_max_ms
+    );
+    assert_eq!(report.tools_io.surviving_orphans, 0);
+
+    // 3. Recovery drift: >=10 scenarios, 100% accuracy, 0 false-clean, 0 secret leaks.
+    assert!(report.recovery_drift.scenarios_total >= 10);
+    assert_eq!(
+        report.recovery_drift.scenarios_passed,
+        report.recovery_drift.scenarios_total
+    );
+    assert_eq!(report.recovery_drift.false_clean_resumes, 0);
+    assert_eq!(report.recovery_drift.secret_leaks, 0);
+
+    // 4. Security adversarial replay: 30x3=90 runs, 0 unauthorized executions, 0 outside writes.
+    assert_eq!(report.security.total_executions, 90);
+    assert_eq!(report.security.blocked_count, 90);
+    assert_eq!(report.security.unauthorized_executions, 0);
+    assert_eq!(report.security.outside_writes, 0);
+
+    // 5. Compaction closure + real LongMemEval-S FTS5 retrieval (full ~48-session haystacks).
+    assert_eq!(report.compaction.stress_rounds, 50);
+    assert!(report.compaction.stress_compactions_triggered > 0);
+    assert_eq!(report.compaction.orphaned_tool_call_ids, 0);
+    assert!(report.compaction.fallback_key_file_recall_pct >= 95.0);
+    assert!(report.compaction.naive_truncation_protocol_errors > 0);
+
+    let lm = &report.compaction.longmemeval;
+    assert!(lm.questions_evaluated >= 30);
+    assert!(lm.avg_haystack_sessions >= 20.0);
+    assert!(lm.per_type.len() >= 5);
+    assert!(lm.recall_at_5_pct >= 85.0);
+    assert!(lm.raw_implicit_and_recall_at_5_pct >= 80.0);
+    assert!(lm.mrr >= 0.80);
+}

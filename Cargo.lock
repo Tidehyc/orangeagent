@@ -900,6 +900,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "orangeagent-bench"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "nix",
+ "orangeagent-ai",
+ "orangeagent-context",
+ "orangeagent-core",
+ "orangeagent-harness",
+ "orangeagent-sandbox",
+ "orangeagent-spine",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "orangeagent-cli"
 version = "0.1.0"
 dependencies = [
