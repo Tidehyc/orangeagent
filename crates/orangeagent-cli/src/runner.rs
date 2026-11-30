@@ -117,6 +117,8 @@ where
             initial_len,
             &args.model,
             outcome_usage(&outcome),
+            None,
+            None,
         )?,
         None => 0,
     };
@@ -187,8 +189,11 @@ pub(crate) fn persist_turn_messages(
     initial_len: usize,
     model_name: &str,
     final_usage: TokenUsage,
+    user_checkpoint_sha: Option<&str>,
+    assistant_checkpoint_sha: Option<&str>,
 ) -> Result<usize, String> {
     let new_slice = &messages[initial_len..];
+    let first_user_idx = new_slice.iter().position(|msg| msg.role == Role::User);
     let last_assistant_idx = new_slice
         .iter()
         .rposition(|msg| msg.role == Role::Assistant);
@@ -197,8 +202,15 @@ pub(crate) fn persist_turn_messages(
     for (idx, msg) in new_slice.iter().enumerate() {
         let model = (msg.role == Role::Assistant).then(|| model_name.to_owned());
         let usage = (Some(idx) == last_assistant_idx).then_some(final_usage);
+        let checkpoint_sha = if Some(idx) == first_user_idx {
+            user_checkpoint_sha.map(ToOwned::to_owned)
+        } else if Some(idx) == last_assistant_idx {
+            assistant_checkpoint_sha.map(ToOwned::to_owned)
+        } else {
+            None
+        };
         store
-            .append_message(msg.clone(), model, usage, None)
+            .append_message(msg.clone(), model, usage, checkpoint_sha)
             .map_err(|err| format!("failed to persist session entry: {err}"))?;
         persisted += 1;
     }

@@ -9,6 +9,7 @@ use ratatui::text::{Line, Span};
 
 use crate::runner::outcome_usage;
 use crate::tui::markdown::MarkdownStreamParser;
+use crate::tui::time_machine::{BranchRequest, SessionTreeNode, TreeNodeKind, TreeViewMode};
 
 /// Current execution phase of the TUI state machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +17,61 @@ pub enum TurnPhase {
     Idle,
     Streaming { turn_id: String, iteration: usize },
     AwaitingApproval,
+    SelectingTree,
+}
+
+/// Interactive state for the `/tree` & `/branch` session tree selector modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeModalState {
+    pub view_mode: TreeViewMode,
+    pub compact_nodes: Vec<SessionTreeNode>,
+    pub full_nodes: Vec<SessionTreeNode>,
+    pub selected: usize,
+    pub restore_workspace: bool,
+    pub branch_label: Option<String>,
+}
+
+impl TreeModalState {
+    pub fn visible_nodes(&self) -> &[SessionTreeNode] {
+        match self.view_mode {
+            TreeViewMode::CompactTurns => &self.compact_nodes,
+            TreeViewMode::FullNodes => &self.full_nodes,
+        }
+    }
+
+    pub fn selected_node(&self) -> Option<&SessionTreeNode> {
+        self.visible_nodes().get(self.selected)
+    }
+
+    /// Toggle between [`TreeViewMode::CompactTurns`] and [`TreeViewMode::FullNodes`] while
+    /// keeping the cursor anchored to the same entry ID if visible.
+    pub fn toggle_view_mode(&mut self) {
+        let current_id = self.selected_node().map(|n| n.entry_id.clone());
+        self.view_mode = match self.view_mode {
+            TreeViewMode::CompactTurns => TreeViewMode::FullNodes,
+            TreeViewMode::FullNodes => TreeViewMode::CompactTurns,
+        };
+        let nodes = self.visible_nodes();
+        if let Some(id) = current_id
+            && let Some(pos) = nodes.iter().position(|n| n.entry_id == id)
+        {
+            self.selected = pos;
+            return;
+        }
+        self.selected = default_tree_selection(nodes);
+    }
+}
+
+fn default_tree_selection(nodes: &[SessionTreeNode]) -> usize {
+    nodes
+        .iter()
+        .position(|node| node.is_active_leaf)
+        .or_else(|| {
+            nodes
+                .iter()
+                .rposition(|node| matches!(node.kind, TreeNodeKind::SessionEntry))
+        })
+        .unwrap_or(0)
 }
 
 /// Execution state of a tool card inside the current turn.
@@ -45,6 +101,9 @@ pub enum TuiAction {
     SubmitTurn(String),
     SteerTurn(String),
     CancelTurn,
+    OpenTree { label: Option<String> },
+    SwitchBranch(BranchRequest),
+    RestoreSafety { snapshot_id: Option<String> },
     Quit,
 }
 
@@ -75,6 +134,9 @@ pub struct TuiState {
     pub tool_cards: Vec<ToolCard>,
     pub tools_expanded: bool,
     pending_approvals: VecDeque<PendingApproval>,
+    tree_modal: Option<TreeModalState>,
+    pub active_leaf_id: Option<String>,
+    pub shadow_git_enabled: bool,
     pending_scrollback: Vec<Line<'static>>,
     pub input: String,
     /// Cursor position expressed as UTF-8 character index (not byte index).
@@ -103,6 +165,9 @@ impl TuiState {
             tool_cards: Vec::new(),
             tools_expanded: false,
             pending_approvals: VecDeque::new(),
+            tree_modal: None,
+            active_leaf_id: None,
+            shadow_git_enabled: false,
             pending_scrollback: Vec::new(),
             input: String::new(),
             cursor: 0,
@@ -121,6 +186,58 @@ impl TuiState {
 
     pub fn pending_approval_count(&self) -> usize {
         self.pending_approvals.len()
+    }
+
+    pub fn set_active_leaf(&mut self, leaf_id: Option<String>) {
+        self.active_leaf_id = leaf_id;
+    }
+
+    pub fn set_shadow_git_enabled(&mut self, enabled: bool) {
+        self.shadow_git_enabled = enabled;
+    }
+
+    pub fn tree_modal(&self) -> Option<&TreeModalState> {
+        self.tree_modal.as_ref()
+    }
+
+    /// Open the `/tree` interactive session branch selector modal.
+    pub fn open_tree_modal(
+        &mut self,
+        compact_nodes: Vec<SessionTreeNode>,
+        full_nodes: Vec<SessionTreeNode>,
+        branch_label: Option<String>,
+    ) {
+        if compact_nodes.is_empty() && full_nodes.is_empty() {
+            self.status_notice = Some("Session tree is empty.".to_owned());
+            return;
+        }
+        let view_mode = if compact_nodes.is_empty() {
+            TreeViewMode::FullNodes
+        } else {
+            TreeViewMode::CompactTurns
+        };
+        let initial_nodes = match view_mode {
+            TreeViewMode::CompactTurns => &compact_nodes,
+            TreeViewMode::FullNodes => &full_nodes,
+        };
+        let selected = default_tree_selection(initial_nodes);
+        let restore_workspace = self.shadow_git_enabled
+            && initial_nodes
+                .get(selected)
+                .is_some_and(|n| n.resolved_checkpoint_sha.is_some());
+
+        if !matches!(self.phase, TurnPhase::SelectingTree) {
+            self.suspended_phase = Some(self.phase.clone());
+            self.phase = TurnPhase::SelectingTree;
+        }
+        self.tree_modal = Some(TreeModalState {
+            view_mode,
+            compact_nodes,
+            full_nodes,
+            selected,
+            restore_workspace,
+            branch_label,
+        });
     }
 
     /// Enqueue a [`PendingApproval`] from `ApprovalBroker` and display the modal.
@@ -325,6 +442,9 @@ impl TuiState {
         if let Some(req) = self.current_approval().cloned() {
             return self.handle_approval_key(key, &req);
         }
+        if self.tree_modal.is_some() {
+            return self.handle_tree_key(key);
+        }
 
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
@@ -470,6 +590,73 @@ impl TuiState {
         TuiAction::None
     }
 
+    fn handle_tree_key(&mut self, key: KeyEvent) -> TuiAction {
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c' | 'C'))
+        {
+            self.tree_modal = None;
+            self.phase = self.suspended_phase.take().unwrap_or(TurnPhase::Idle);
+            return TuiAction::None;
+        }
+
+        let Some(modal) = self.tree_modal.as_mut() else {
+            return TuiAction::None;
+        };
+
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                modal.selected = modal.selected.saturating_sub(1);
+                TuiAction::None
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let last = modal.visible_nodes().len().saturating_sub(1);
+                modal.selected = (modal.selected + 1).min(last);
+                TuiAction::None
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                modal.selected = 0;
+                TuiAction::None
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                modal.selected = modal.visible_nodes().len().saturating_sub(1);
+                TuiAction::None
+            }
+            KeyCode::Char('v' | 'V') | KeyCode::Tab => {
+                modal.toggle_view_mode();
+                TuiAction::None
+            }
+            KeyCode::Char('r' | 'R' | ' ') => {
+                modal.restore_workspace = !modal.restore_workspace;
+                TuiAction::None
+            }
+            KeyCode::Enter => {
+                let Some(modal) = self.tree_modal.take() else {
+                    return TuiAction::None;
+                };
+                self.phase = self.suspended_phase.take().unwrap_or(TurnPhase::Idle);
+                let Some(node) = modal.selected_node().cloned() else {
+                    return TuiAction::None;
+                };
+                match node.kind {
+                    TreeNodeKind::SafetyBackup { .. } => TuiAction::RestoreSafety {
+                        snapshot_id: Some(node.entry_id),
+                    },
+                    TreeNodeKind::SessionEntry => TuiAction::SwitchBranch(BranchRequest {
+                        target_entry_id: node.entry_id,
+                        label: modal.branch_label,
+                        restore_workspace: modal.restore_workspace,
+                    }),
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('q' | 'Q') => {
+                self.tree_modal = None;
+                self.phase = self.suspended_phase.take().unwrap_or(TurnPhase::Idle);
+                TuiAction::None
+            }
+            _ => TuiAction::None,
+        }
+    }
+
     fn submit_input(&mut self) -> TuiAction {
         let text = self.input.trim().to_owned();
         self.input.clear();
@@ -479,15 +666,8 @@ impl TuiState {
             return TuiAction::None;
         }
 
-        match text.as_str() {
-            "/quit" | "/exit" => return TuiAction::Quit,
-            "/clear" => {
-                self.tool_cards.clear();
-                self.thinking_preview.clear();
-                self.status_notice = Some("Cleared active tool cards.".to_owned());
-                return TuiAction::None;
-            }
-            _ => {}
+        if let Some(action) = self.try_handle_slash_command(&text) {
+            return action;
         }
 
         if self.is_streaming() {
@@ -514,6 +694,136 @@ impl TuiState {
         let remaining = self.md_parser.finish();
         self.pending_scrollback.extend(remaining);
     }
+
+    fn try_handle_slash_command(&mut self, text: &str) -> Option<TuiAction> {
+        match text {
+            "/quit" | "/exit" => return Some(TuiAction::Quit),
+            "/clear" => {
+                self.tool_cards.clear();
+                self.thinking_preview.clear();
+                self.status_notice = Some("Cleared active tool cards.".to_owned());
+                return Some(TuiAction::None);
+            }
+            "/tree" => {
+                if self.is_streaming() {
+                    self.status_notice = Some(
+                        "Cannot open /tree while a turn is running (Ctrl+C to interrupt first)."
+                            .to_owned(),
+                    );
+                    return Some(TuiAction::None);
+                }
+                return Some(TuiAction::OpenTree { label: None });
+            }
+            _ => {}
+        }
+
+        if let Some(rest) = text.strip_prefix("/tree ") {
+            if self.is_streaming() {
+                self.status_notice = Some(
+                    "Cannot open /tree while a turn is running (Ctrl+C to interrupt first)."
+                        .to_owned(),
+                );
+                return Some(TuiAction::None);
+            }
+            let label = (!rest.trim().is_empty()).then(|| rest.trim().to_owned());
+            return Some(TuiAction::OpenTree { label });
+        }
+
+        if text == "/branch" {
+            if self.is_streaming() {
+                self.status_notice = Some(
+                    "Cannot switch branch while a turn is running (Ctrl+C to interrupt first)."
+                        .to_owned(),
+                );
+                return Some(TuiAction::None);
+            }
+            return Some(TuiAction::OpenTree { label: None });
+        }
+
+        if let Some(rest) = text.strip_prefix("/branch ") {
+            if self.is_streaming() {
+                self.status_notice = Some(
+                    "Cannot switch branch while a turn is running (Ctrl+C to interrupt first)."
+                        .to_owned(),
+                );
+                return Some(TuiAction::None);
+            }
+            return Some(self.parse_branch_command(rest));
+        }
+
+        if text == "/restore-safety" {
+            if self.is_streaming() {
+                self.status_notice = Some(
+                    "Cannot restore safety backup while a turn is running (Ctrl+C to interrupt first)."
+                        .to_owned(),
+                );
+                return Some(TuiAction::None);
+            }
+            return Some(TuiAction::RestoreSafety { snapshot_id: None });
+        }
+
+        if let Some(rest) = text.strip_prefix("/restore-safety ") {
+            if self.is_streaming() {
+                self.status_notice = Some(
+                    "Cannot restore safety backup while a turn is running (Ctrl+C to interrupt first)."
+                        .to_owned(),
+                );
+                return Some(TuiAction::None);
+            }
+            let trimmed = rest.trim();
+            let snapshot_id = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            return Some(TuiAction::RestoreSafety { snapshot_id });
+        }
+
+        None
+    }
+
+    fn parse_branch_command(&mut self, rest: &str) -> TuiAction {
+        let mut no_restore = false;
+        let mut positional = Vec::new();
+        for tok in rest.split_whitespace() {
+            if tok == "--no-restore" {
+                no_restore = true;
+            } else {
+                positional.push(tok);
+            }
+        }
+
+        match positional.as_slice() {
+            [] => TuiAction::OpenTree { label: None },
+            [first, extra @ ..] if looks_like_entry_id(first) => {
+                let label = if extra.is_empty() {
+                    None
+                } else {
+                    Some(extra.join(" "))
+                };
+                TuiAction::SwitchBranch(BranchRequest {
+                    target_entry_id: (*first).to_owned(),
+                    label,
+                    restore_workspace: !no_restore && self.shadow_git_enabled,
+                })
+            }
+            many => {
+                let label = Some(many.join(" "));
+                if let Some(leaf) = self.active_leaf_id.clone() {
+                    TuiAction::SwitchBranch(BranchRequest {
+                        target_entry_id: leaf,
+                        label,
+                        restore_workspace: false,
+                    })
+                } else {
+                    TuiAction::OpenTree { label }
+                }
+            }
+        }
+    }
+}
+
+fn looks_like_entry_id(token: &str) -> bool {
+    let Some(digits) = token.strip_prefix('e') else {
+        return false;
+    };
+    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
 }
 
 fn format_turn_footer(
@@ -710,5 +1020,166 @@ mod tests {
         let cost = summary.cost.expect("pricing lookup");
         assert!(cost.total_usd > 0.0);
         assert!(cost.cache_savings_usd > 0.0);
+    }
+
+    fn sample_entry_node(
+        id: &str,
+        role: &str,
+        preview: &str,
+        sha: Option<&str>,
+        elided_above: usize,
+        active: bool,
+    ) -> SessionTreeNode {
+        SessionTreeNode {
+            entry_id: id.into(),
+            parent_id: None,
+            depth: 1,
+            prefix: "└─ ".into(),
+            role_label: role.into(),
+            preview: preview.into(),
+            checkpoint_sha: sha.map(ToOwned::to_owned),
+            resolved_checkpoint_sha: sha.map(ToOwned::to_owned),
+            branch_labels: vec![],
+            is_active_leaf: active,
+            is_on_active_branch: true,
+            is_leaf: active,
+            kind: TreeNodeKind::SessionEntry,
+            elided_above,
+        }
+    }
+
+    fn type_and_enter(state: &mut TuiState, cmd: &str) -> TuiAction {
+        for ch in cmd.chars() {
+            state.on_key_event(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        state.on_key_event(KeyEvent::from(KeyCode::Enter))
+    }
+
+    #[test]
+    fn tree_modal_navigation_view_toggle_and_safety_selection() {
+        let mut state = TuiState::new("claude-sonnet-4-6", "/ws", None);
+        state.set_shadow_git_enabled(true);
+        state.set_active_leaf(Some("e000005".into()));
+
+        let compact_nodes = vec![
+            sample_entry_node("e000001", "root", "session", None, 0, false),
+            sample_entry_node("e000002", "asst", "turn 1", Some("sha1111"), 0, false),
+            sample_entry_node("e000005", "asst", "turn 2", Some("sha2222"), 2, true),
+            SessionTreeNode {
+                entry_id: "safety-1".into(),
+                parent_id: Some("e000005".into()),
+                depth: 0,
+                prefix: "⚑ ".into(),
+                role_label: "safe".into(),
+                preview: "pre-rollback backup".into(),
+                checkpoint_sha: Some("sha9999".into()),
+                resolved_checkpoint_sha: Some("sha9999".into()),
+                branch_labels: vec![],
+                is_active_leaf: false,
+                is_on_active_branch: false,
+                is_leaf: false,
+                kind: TreeNodeKind::SafetyBackup {
+                    commit_sha: "sha9999".into(),
+                    from_leaf_id: Some("e000005".into()),
+                },
+                elided_above: 0,
+            },
+        ];
+        let mut full_nodes = compact_nodes.clone();
+        full_nodes.insert(
+            2,
+            sample_entry_node("e000003", "tool", "read output", Some("sha1111"), 0, false),
+        );
+
+        state.open_tree_modal(compact_nodes, full_nodes, None);
+        assert_eq!(state.phase, TurnPhase::SelectingTree);
+        assert_eq!(
+            state.tree_modal().expect("modal").view_mode,
+            TreeViewMode::CompactTurns
+        );
+        assert_eq!(state.tree_modal().expect("modal").selected, 2);
+        assert!(state.tree_modal().expect("modal").restore_workspace);
+
+        state.on_key_event(KeyEvent::from(KeyCode::Char('v')));
+        assert_eq!(
+            state.tree_modal().expect("modal").view_mode,
+            TreeViewMode::FullNodes
+        );
+        assert_eq!(
+            state
+                .tree_modal()
+                .expect("modal")
+                .selected_node()
+                .expect("sel")
+                .entry_id,
+            "e000005"
+        );
+        state.on_key_event(KeyEvent::from(KeyCode::Tab));
+        assert_eq!(
+            state.tree_modal().expect("modal").view_mode,
+            TreeViewMode::CompactTurns
+        );
+
+        state.on_key_event(KeyEvent::from(KeyCode::Down));
+        assert_eq!(
+            state.on_key_event(KeyEvent::from(KeyCode::Enter)),
+            TuiAction::RestoreSafety {
+                snapshot_id: Some("safety-1".into())
+            }
+        );
+
+        let simple = vec![
+            sample_entry_node("e000001", "root", "session", None, 0, false),
+            sample_entry_node("e000002", "asst", "turn 1", Some("sha1111"), 0, true),
+        ];
+        state.open_tree_modal(simple.clone(), simple, None);
+        state.on_key_event(KeyEvent::from(KeyCode::Char('r')));
+        assert!(!state.tree_modal().expect("modal").restore_workspace);
+        assert_eq!(
+            state.on_key_event(KeyEvent::from(KeyCode::Enter)),
+            TuiAction::SwitchBranch(BranchRequest {
+                target_entry_id: "e000002".into(),
+                label: None,
+                restore_workspace: false,
+            })
+        );
+        assert_eq!(state.phase, TurnPhase::Idle);
+        assert!(state.tree_modal().is_none());
+    }
+
+    #[test]
+    fn tree_and_branch_slash_commands_respect_streaming_guard() {
+        let mut state = TuiState::new("claude-sonnet-4-6", "/ws", None);
+        state.set_shadow_git_enabled(true);
+
+        assert_eq!(
+            type_and_enter(&mut state, "/tree"),
+            TuiAction::OpenTree { label: None }
+        );
+        assert_eq!(
+            type_and_enter(&mut state, "/restore-safety safety-1"),
+            TuiAction::RestoreSafety {
+                snapshot_id: Some("safety-1".into())
+            }
+        );
+        assert_eq!(
+            type_and_enter(&mut state, "/branch e000002 exp --no-restore"),
+            TuiAction::SwitchBranch(BranchRequest {
+                target_entry_id: "e000002".into(),
+                label: Some("exp".into()),
+                restore_workspace: false,
+            })
+        );
+
+        state.on_agent_event(AgentEvent::TurnStarted {
+            turn_id: "t-busy".into(),
+        });
+        assert_eq!(type_and_enter(&mut state, "/tree"), TuiAction::None);
+        assert!(
+            state
+                .status_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Cannot open /tree"))
+        );
     }
 }

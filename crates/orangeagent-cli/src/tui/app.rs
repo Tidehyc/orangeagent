@@ -12,7 +12,6 @@ use orangeagent_core::{
 };
 use orangeagent_harness::{WorkspaceContext, register_core_tools};
 use orangeagent_sandbox::ApprovalBroker;
-use orangeagent_spine::JsonlSessionStore;
 use ratatui::backend::CrosstermBackend;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -24,10 +23,12 @@ use tokio_util::sync::CancellationToken;
 use crate::approval_hook::ApprovalGuardHook;
 use crate::cli::TuiArgs;
 use crate::runner::{
-    DEFAULT_SYSTEM_PROMPT, build_provider_from_params, make_turn_id, open_session_store,
-    outcome_usage, persist_turn_messages,
+    DEFAULT_SYSTEM_PROMPT, build_provider_from_params, make_turn_id, outcome_usage,
 };
 use crate::tui::state::{TuiAction, TuiState};
+use crate::tui::time_machine::{
+    BranchRequest, TimeMachine, TreeViewMode, default_data_dir, extract_tracked_files,
+};
 use crate::tui::view::{flush_scrollback, render_frame};
 
 struct TerminalGuard;
@@ -49,6 +50,8 @@ impl Drop for TerminalGuard {
 struct TurnCompletion {
     messages: Vec<Message>,
     initial_len: usize,
+    turn_id: String,
+    user_checkpoint_sha: Option<String>,
     outcome: TurnOutcome,
 }
 
@@ -68,23 +71,13 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
         args.vcr_strict_hash,
     )?;
 
-    let mut session_store: Option<JsonlSessionStore> = match &args.session {
-        Some(path) => Some(open_session_store(path, workspace.root())?),
-        None => None,
-    };
+    let data_dir = args.data_dir.clone().unwrap_or_else(default_data_dir);
+    let mut time_machine =
+        TimeMachine::open_for_tui(workspace.root(), args.session.as_deref(), &data_dir)?;
+    let mut messages = time_machine.load_active_messages()?;
 
-    let mut messages: Vec<Message> = match &session_store {
-        Some(store) => store
-            .branch_messages(None)
-            .map_err(|err| format!("failed to load session history: {err}"))?,
-        None => Vec::new(),
-    };
-
-    let session_id = session_store
-        .as_ref()
-        .and_then(|s| s.session_id())
-        .map_or_else(|| "tui-session".to_owned(), ToOwned::to_owned);
-    let session_label = args.session.as_ref().map(|p| p.display().to_string());
+    let session_id = time_machine.session_id();
+    let session_label = Some(time_machine.session_path().display().to_string());
 
     let (broker, mut approval_rx) = ApprovalBroker::channel();
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<AgentEvent>();
@@ -113,6 +106,9 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
         workspace.root().display().to_string(),
         session_label.clone(),
     );
+    state.set_active_leaf(time_machine.active_leaf_id().map(ToOwned::to_owned));
+    state.set_shadow_git_enabled(time_machine.has_shadow_git());
+
     push_startup_banner(&mut state, messages.len(), session_label.as_deref());
     let initial_lines = state.drain_scrollback();
     flush_scrollback(&mut terminal, &initial_lines)
@@ -136,7 +132,7 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
             session_id,
         },
         &mut messages,
-        &mut session_store,
+        &mut time_machine,
         &mut event_rx,
         &mut approval_rx,
     )
@@ -160,7 +156,7 @@ async fn run_event_loop(
     state: &mut TuiState,
     ctx: EventLoopCtx,
     messages: &mut Vec<Message>,
-    session_store: &mut Option<JsonlSessionStore>,
+    time_machine: &mut TimeMachine,
     event_rx: &mut mpsc::UnboundedReceiver<AgentEvent>,
     approval_rx: &mut mpsc::UnboundedReceiver<orangeagent_sandbox::PendingApproval>,
 ) -> Result<(), String> {
@@ -177,12 +173,20 @@ async fn run_event_loop(
                             TuiAction::None => {}
                             TuiAction::SubmitTurn(prompt) => {
                                 if active_turn.is_none() {
+                                    let baseline_sha = if time_machine.branch_has_checkpoint() {
+                                        None
+                                    } else {
+                                        time_machine
+                                            .capture_checkpoint("pre-turn-baseline", Vec::new())
+                                            .await
+                                    };
                                     let cancel = CancellationToken::new();
                                     active_cancel = Some(cancel.clone());
                                     active_turn = Some(spawn_turn_task(
                                         &ctx,
                                         messages.clone(),
                                         prompt,
+                                        baseline_sha,
                                         cancel,
                                     ));
                                 }
@@ -193,6 +197,30 @@ async fn run_event_loop(
                             TuiAction::CancelTurn => {
                                 if let Some(cancel) = &active_cancel {
                                     cancel.cancel();
+                                }
+                            }
+                            TuiAction::OpenTree { label } => {
+                                if active_turn.is_none() {
+                                    let compact = time_machine
+                                        .build_tree_with_mode(TreeViewMode::CompactTurns);
+                                    let full =
+                                        time_machine.build_tree_with_mode(TreeViewMode::FullNodes);
+                                    state.open_tree_modal(compact, full, label);
+                                }
+                            }
+                            TuiAction::SwitchBranch(req) => {
+                                if active_turn.is_none() {
+                                    apply_branch_switch(state, messages, time_machine, &req).await;
+                                }
+                            }
+                            TuiAction::RestoreSafety { snapshot_id } => {
+                                if active_turn.is_none() {
+                                    apply_safety_restore(
+                                        state,
+                                        time_machine,
+                                        snapshot_id.as_deref(),
+                                    )
+                                    .await;
                                 }
                             }
                             TuiAction::Quit => {
@@ -222,34 +250,123 @@ async fn run_event_loop(
             }
             join_res = await_turn(&mut active_turn), if active_turn.is_some() => {
                 active_cancel = None;
-                // Drain any remaining events emitted right before turn task returned.
                 while let Ok(ev) = event_rx.try_recv() {
                     state.on_agent_event(ev);
                 }
-                match join_res {
-                    Ok(completion) => {
-                        *messages = completion.messages;
-                        if let Some(store) = session_store.as_mut() {
-                            persist_turn_messages(
-                                store,
-                                messages,
-                                completion.initial_len,
-                                &ctx.model,
-                                outcome_usage(&completion.outcome),
-                            )?;
-                        }
-                    }
-                    Err(err) => {
-                        state.push_scrollback_line(Line::from(Span::styled(
-                            format!("[error] turn task panicked: {err}"),
-                            Style::default().fg(Color::Red),
-                        )));
-                    }
-                }
+                finalize_turn_completion(join_res, state, messages, time_machine, &ctx.model).await?;
             }
         }
 
         drain_and_render(terminal, state)?;
+    }
+}
+
+async fn finalize_turn_completion(
+    join_res: Result<TurnCompletion, tokio::task::JoinError>,
+    state: &mut TuiState,
+    messages: &mut Vec<Message>,
+    time_machine: &mut TimeMachine,
+    model: &str,
+) -> Result<(), String> {
+    match join_res {
+        Ok(completion) => {
+            let tracked = extract_tracked_files(&completion.messages[completion.initial_len..]);
+            let assistant_sha = time_machine
+                .capture_checkpoint(&completion.turn_id, tracked)
+                .await;
+            *messages = completion.messages;
+            time_machine.persist_turn(
+                messages,
+                completion.initial_len,
+                model,
+                outcome_usage(&completion.outcome),
+                completion.user_checkpoint_sha.as_deref(),
+                assistant_sha.as_deref(),
+            )?;
+            state.set_active_leaf(time_machine.active_leaf_id().map(ToOwned::to_owned));
+        }
+        Err(err) => {
+            state.push_scrollback_line(Line::from(Span::styled(
+                format!("[error] turn task panicked: {err}"),
+                Style::default().fg(Color::Red),
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn apply_branch_switch(
+    state: &mut TuiState,
+    messages: &mut Vec<Message>,
+    time_machine: &mut TimeMachine,
+    req: &BranchRequest,
+) {
+    match time_machine.switch_and_restore(req).await {
+        Ok(outcome) => {
+            *messages = outcome.messages;
+            state.set_active_leaf(time_machine.active_leaf_id().map(ToOwned::to_owned));
+            state.tool_cards.clear();
+            state.thinking_preview.clear();
+
+            let label_part = outcome
+                .label
+                .as_deref()
+                .map_or_else(String::new, |l| format!(" ({l})"));
+            let git_part = match outcome.restored_sha {
+                Some(sha) => format!(" · restored workspace to {}", &sha[..sha.len().min(7)]),
+                None => " · conversation only".to_owned(),
+            };
+            let safety_part = outcome
+                .safety_snapshot_id
+                .as_deref()
+                .map_or_else(String::new, |sid| {
+                    format!(" · safety backup: {sid} (/tree or /restore-safety)")
+                });
+            state.push_scrollback_line(Line::from(Span::styled(
+                format!(
+                    "[tree] switched to {}{label_part}{git_part}{safety_part}",
+                    outcome.target_entry_id
+                ),
+                Style::default().fg(Color::Cyan),
+            )));
+            if let Some(warning) = outcome.restore_warning {
+                state.push_scrollback_line(Line::from(Span::styled(
+                    format!("[tree warning] {warning}"),
+                    Style::default().fg(Color::Yellow),
+                )));
+            }
+        }
+        Err(err) => {
+            state.push_scrollback_line(Line::from(Span::styled(
+                format!("[tree error] {err}"),
+                Style::default().fg(Color::Red),
+            )));
+        }
+    }
+}
+
+async fn apply_safety_restore(
+    state: &mut TuiState,
+    time_machine: &mut TimeMachine,
+    snapshot_id: Option<&str>,
+) {
+    match time_machine.restore_safety_snapshot(snapshot_id).await {
+        Ok(outcome) => {
+            let short = &outcome.restored_sha[..outcome.restored_sha.len().min(7)];
+            state.push_scrollback_line(Line::from(Span::styled(
+                format!(
+                    "[safety] restored workspace from {} ({short}) · conversation history unchanged",
+                    outcome.snapshot_id
+                ),
+                Style::default().fg(Color::Green),
+            )));
+        }
+        Err(err) => {
+            state.push_scrollback_line(Line::from(Span::styled(
+                format!("[safety error] {err}"),
+                Style::default().fg(Color::Red),
+            )));
+        }
     }
 }
 
@@ -266,6 +383,7 @@ fn spawn_turn_task(
     ctx: &EventLoopCtx,
     mut messages: Vec<Message>,
     prompt: String,
+    user_checkpoint_sha: Option<String>,
     cancel: CancellationToken,
 ) -> JoinHandle<TurnCompletion> {
     let workspace = ctx.workspace.clone();
@@ -298,9 +416,10 @@ fn spawn_turn_task(
         config.max_iterations = max_iterations;
 
         let agent = AgentLoop::new(provider, registry, hooks, config);
+        let turn_id = make_turn_id();
         let outcome = agent
             .run_turn(
-                make_turn_id(),
+                turn_id.clone(),
                 &mut messages,
                 &steer,
                 Some(&event_tx),
@@ -311,6 +430,8 @@ fn spawn_turn_task(
         TurnCompletion {
             messages,
             initial_len,
+            turn_id,
+            user_checkpoint_sha,
             outcome,
         }
     })
@@ -490,6 +611,7 @@ mod tests {
             &ctx,
             Vec::new(),
             "clean temp".into(),
+            None,
             CancellationToken::new(),
         );
 
@@ -526,5 +648,239 @@ mod tests {
         assert!(screen.contains("## Done"));
         assert!(screen.contains("Command ran after approval."));
         assert!(screen.contains("[done] iters=2"));
+    }
+
+    fn vcr_tool_turn(id: &str, name: &str, args: &serde_json::Value) -> VcrInteraction {
+        VcrInteraction {
+            request_hash: "ignored".into(),
+            model: "claude-sonnet-4-6".into(),
+            initial_error: None,
+            items: vec![
+                VcrItem::Event {
+                    event: StreamEvent::ToolCallStart {
+                        index: 0,
+                        id: id.into(),
+                        name: name.into(),
+                    },
+                },
+                VcrItem::Event {
+                    event: StreamEvent::ToolCallArgsDelta {
+                        index: 0,
+                        json_fragment: args.to_string(),
+                    },
+                },
+                VcrItem::Event {
+                    event: StreamEvent::Done {
+                        reason: FinishReason::ToolCalls,
+                    },
+                },
+            ],
+        }
+    }
+
+    fn vcr_text_turn(text: &str) -> VcrInteraction {
+        VcrInteraction {
+            request_hash: "ignored".into(),
+            model: "claude-sonnet-4-6".into(),
+            initial_error: None,
+            items: vec![
+                VcrItem::Event {
+                    event: StreamEvent::TextDelta { text: text.into() },
+                },
+                VcrItem::Event {
+                    event: StreamEvent::Done {
+                        reason: FinishReason::Stop,
+                    },
+                },
+            ],
+        }
+    }
+
+    fn build_two_turn_edit_cassette(cassette_path: &std::path::Path) {
+        let cassette = VcrCassette {
+            interactions: vec![
+                vcr_tool_turn("c_r1", "read", &json!({ "path": "calc.rs" })),
+                vcr_tool_turn(
+                    "c_e1",
+                    "edit",
+                    &json!({ "path": "calc.rs", "old_text": "1", "new_text": "10" }),
+                ),
+                vcr_text_turn("Updated calc.rs to 10.\n"),
+                vcr_tool_turn(
+                    "c_e2",
+                    "edit",
+                    &json!({ "path": "calc.rs", "old_text": "10", "new_text": "20" }),
+                ),
+                vcr_text_turn("Updated calc.rs to 20.\n"),
+            ],
+        };
+        cassette.save_jsonl(cassette_path).expect("save cassette");
+    }
+
+    async fn run_vcr_turn_helper(
+        ctx: &EventLoopCtx,
+        state: &mut TuiState,
+        messages: &mut Vec<Message>,
+        tm: &mut TimeMachine,
+        event_rx: &mut mpsc::UnboundedReceiver<AgentEvent>,
+        prompt: &str,
+        baseline_sha: Option<String>,
+    ) {
+        let completion = spawn_turn_task(
+            ctx,
+            messages.clone(),
+            prompt.into(),
+            baseline_sha,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("turn task");
+        while let Ok(ev) = event_rx.try_recv() {
+            state.on_agent_event(ev);
+        }
+        finalize_turn_completion(Ok(completion), state, messages, tm, "claude-sonnet-4-6")
+            .await
+            .expect("finalize turn");
+    }
+
+    fn select_tree_entry(
+        state: &mut TuiState,
+        tm: &TimeMachine,
+        label: Option<String>,
+        target_id: &str,
+    ) {
+        let compact = tm.build_tree_with_mode(TreeViewMode::CompactTurns);
+        let full = tm.build_tree_with_mode(TreeViewMode::FullNodes);
+        assert!(compact.len() < full.len());
+        state.open_tree_modal(compact, full, label);
+        let target_idx = state
+            .tree_modal()
+            .expect("modal")
+            .visible_nodes()
+            .iter()
+            .position(|n| n.entry_id == target_id)
+            .expect("target in tree");
+        let cur = state.tree_modal().expect("modal").selected;
+        let key = if target_idx < cur {
+            KeyCode::Up
+        } else {
+            KeyCode::Down
+        };
+        for _ in 0..cur.abs_diff(target_idx) {
+            state.on_key_event(KeyEvent::from(key));
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_vcr_edit_fork_and_shadow_git_time_travel_end_to_end() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = dir.path().join("ws");
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&ws).expect("mkdir ws");
+        std::fs::create_dir_all(ws.join(".git")).expect("mkdir .git");
+        std::fs::write(ws.join(".git/HEAD"), "ref: refs/heads/main\n").expect("seed HEAD");
+
+        let calc_path = ws.join("calc.rs");
+        std::fs::write(&calc_path, "pub fn num() -> i32 { 1 }\n").expect("seed calc.rs");
+
+        let cassette_path = dir.path().join("time_travel.jsonl");
+        build_two_turn_edit_cassette(&cassette_path);
+
+        let workspace = WorkspaceContext::new(&ws).expect("ws");
+        let provider: Arc<dyn LlmProvider> = Arc::new(
+            VcrProvider::replay_file(ProviderFamily::OpenAiChat, &cassette_path, false)
+                .expect("replay"),
+        );
+        let (broker, _approval_rx) = ApprovalBroker::channel();
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let steer = Arc::new(SteerQueue::new());
+
+        let mut tm = TimeMachine::open_for_tui(&ws, None, &data_dir).expect("time machine");
+        let mut messages = tm.load_active_messages().expect("msgs");
+        let mut state = TuiState::new("claude-sonnet-4-6", ws.display().to_string(), None);
+        state.set_shadow_git_enabled(tm.has_shadow_git());
+
+        let ctx = EventLoopCtx {
+            workspace,
+            provider,
+            broker,
+            steer,
+            event_tx,
+            model: "claude-sonnet-4-6".into(),
+            system_prompt: DEFAULT_SYSTEM_PROMPT.into(),
+            max_iterations: 10,
+            session_id: tm.session_id(),
+        };
+
+        let base_sha = tm.capture_checkpoint("baseline", Vec::new()).await;
+        run_vcr_turn_helper(
+            &ctx,
+            &mut state,
+            &mut messages,
+            &mut tm,
+            &mut event_rx,
+            "set 10",
+            base_sha,
+        )
+        .await;
+        let turn1_leaf = tm.active_leaf_id().expect("leaf 1").to_owned();
+        run_vcr_turn_helper(
+            &ctx,
+            &mut state,
+            &mut messages,
+            &mut tm,
+            &mut event_rx,
+            "set 20",
+            None,
+        )
+        .await;
+        assert_eq!(
+            std::fs::read_to_string(&calc_path).expect("20"),
+            "pub fn num() -> i32 { 20 }\n"
+        );
+
+        std::fs::write(&calc_path, "pub fn num() -> i32 { 777 }\n").expect("manual wip");
+        select_tree_entry(&mut state, &tm, Some("rollback-test".into()), &turn1_leaf);
+
+        let mut terminal = Terminal::new(TestBackend::new(108, 14)).expect("test terminal");
+        terminal
+            .draw(|f| render_frame(&state, f))
+            .expect("draw tree modal");
+        assert!(buffer_text(terminal.backend()).contains("Session Tree [Compact]"));
+
+        let TuiAction::SwitchBranch(req) = state.on_key_event(KeyEvent::from(KeyCode::Enter))
+        else {
+            panic!("expected SwitchBranch");
+        };
+        apply_branch_switch(&mut state, &mut messages, &mut tm, &req).await;
+        assert_eq!(
+            std::fs::read_to_string(&calc_path).expect("10"),
+            "pub fn num() -> i32 { 10 }\n"
+        );
+
+        select_tree_entry(&mut state, &tm, None, "safety-1");
+        terminal
+            .draw(|f| render_frame(&state, f))
+            .expect("draw safety row");
+        assert!(buffer_text(terminal.backend()).contains("safety-1"));
+
+        let TuiAction::RestoreSafety { snapshot_id } =
+            state.on_key_event(KeyEvent::from(KeyCode::Enter))
+        else {
+            panic!("expected RestoreSafety");
+        };
+        apply_safety_restore(&mut state, &mut tm, snapshot_id.as_deref()).await;
+        assert_eq!(
+            std::fs::read_to_string(&calc_path).expect("777"),
+            "pub fn num() -> i32 { 777 }\n"
+        );
+        assert_eq!(
+            messages.last().expect("msg unchanged").text_content(),
+            "Updated calc.rs to 10.\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join(".git/HEAD")).expect("git ok"),
+            "ref: refs/heads/main\n"
+        );
     }
 }

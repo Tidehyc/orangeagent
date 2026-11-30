@@ -9,7 +9,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap};
 use ratatui::{Frame, Terminal};
 
 use crate::tui::markdown::{looks_like_diff, style_diff_lines};
-use crate::tui::state::{ToolCard, ToolStatus, TuiState, TurnPhase};
+use crate::tui::state::{ToolCard, ToolStatus, TreeModalState, TuiState, TurnPhase};
 
 /// Render the Inline Viewport frame (activity cards or approval modal + composer + status bar).
 pub fn render_frame(state: &TuiState, frame: &mut Frame<'_>) {
@@ -33,6 +33,18 @@ pub fn render_frame(state: &TuiState, frame: &mut Frame<'_>) {
             height: area.height.saturating_sub(1),
         };
         render_approval_modal(req, state.pending_approval_count(), modal_area, frame);
+        render_status_bar(state, chunks[2], frame);
+        return;
+    }
+
+    if let Some(modal) = state.tree_modal() {
+        let modal_area = Rect {
+            x: area.x,
+            y: area.y,
+            width: area.width,
+            height: area.height.saturating_sub(1),
+        };
+        render_tree_modal(modal, modal_area, frame);
         render_status_bar(state, chunks[2], frame);
         return;
     }
@@ -114,6 +126,7 @@ fn render_activity_pane(state: &TuiState, area: Rect, frame: &mut Frame<'_>) {
                     "Streaming response... (Enter to steer, Ctrl+C to interrupt)"
                 }
                 TurnPhase::AwaitingApproval => "Awaiting approval decision...",
+                TurnPhase::SelectingTree => "Selecting branch in session tree...",
             };
             lines.push(Line::from(Span::styled(
                 hint.to_owned(),
@@ -134,6 +147,7 @@ fn render_activity_pane(state: &TuiState, area: Rect, frame: &mut Frame<'_>) {
             format!(" OrangeAgent · iter #{iteration} ")
         }
         TurnPhase::AwaitingApproval => " OrangeAgent · Approval Required ".to_owned(),
+        TurnPhase::SelectingTree => " OrangeAgent · Session Tree ".to_owned(),
     };
 
     let block = Block::default()
@@ -316,12 +330,177 @@ fn render_approval_modal(
     frame.render_widget(modal, area);
 }
 
+fn render_tree_modal(modal: &TreeModalState, area: Rect, frame: &mut Frame<'_>) {
+    frame.render_widget(Clear, area);
+
+    let mode_tag = match modal.view_mode {
+        crate::tui::time_machine::TreeViewMode::CompactTurns => "Compact",
+        crate::tui::time_machine::TreeViewMode::FullNodes => "Full",
+    };
+    let title = match &modal.branch_label {
+        Some(label) => format!(" Session Tree [{mode_tag}] (/branch {label}) "),
+        None => format!(" Session Tree [{mode_tag}] (/tree) "),
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )
+        .title(title);
+
+    let visible_rows = usize::from(area.height.saturating_sub(4)).max(1);
+    let nodes = modal.visible_nodes();
+    let total = nodes.len();
+    let start = if modal.selected >= visible_rows {
+        (modal.selected + 1 - visible_rows).min(total.saturating_sub(visible_rows))
+    } else {
+        0
+    };
+    let end = (start + visible_rows).min(total);
+
+    let mut lines = Vec::with_capacity(visible_rows + 2);
+    for (idx, node) in nodes[start..end].iter().enumerate() {
+        lines.push(render_tree_node_line(node, start + idx == modal.selected));
+    }
+
+    let restore_box = if modal.restore_workspace {
+        "[x]"
+    } else {
+        "[ ]"
+    };
+    let is_safety_selected = modal.selected_node().is_some_and(|n| {
+        matches!(
+            n.kind,
+            crate::tui::time_machine::TreeNodeKind::SafetyBackup { .. }
+        )
+    });
+    let enter_label = if is_safety_selected {
+        "[Enter] Restore Safety  "
+    } else {
+        "[Enter] Switch  "
+    };
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled("[↑/↓ j/k] Select  ", Style::default().fg(Color::Cyan)),
+        Span::styled("[v/Tab] View  ", Style::default().fg(Color::Magenta)),
+        Span::styled(
+            format!("[r/Space] Restore: {restore_box}  "),
+            Style::default()
+                .fg(if modal.restore_workspace {
+                    Color::Green
+                } else {
+                    Color::Yellow
+                })
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(enter_label, Style::default().fg(Color::Green)),
+        Span::styled("[Esc/q] Cancel", Style::default().fg(Color::DarkGray)),
+    ]));
+
+    let modal_widget = Paragraph::new(Text::from(lines))
+        .block(block)
+        .wrap(Wrap { trim: false });
+    frame.render_widget(modal_widget, area);
+}
+
+fn render_tree_node_line(
+    node: &crate::tui::time_machine::SessionTreeNode,
+    is_selected: bool,
+) -> Line<'static> {
+    let pointer = if is_selected { "▶ " } else { "  " };
+    let active_mark = if node.is_active_leaf { "*" } else { " " };
+    let is_safety = matches!(
+        node.kind,
+        crate::tui::time_machine::TreeNodeKind::SafetyBackup { .. }
+    );
+
+    let mut row_spans = vec![
+        Span::styled(
+            format!("{pointer}{active_mark}"),
+            Style::default()
+                .fg(if is_selected {
+                    Color::Yellow
+                } else {
+                    Color::Green
+                })
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            node.prefix.clone(),
+            Style::default().fg(if is_safety {
+                Color::Yellow
+            } else {
+                Color::DarkGray
+            }),
+        ),
+        Span::styled(
+            format!("{} ", node.entry_id),
+            Style::default().fg(if is_safety {
+                Color::Yellow
+            } else if node.is_on_active_branch {
+                Color::Cyan
+            } else {
+                Color::DarkGray
+            }),
+        ),
+        Span::styled(
+            format!("[{}] ", node.role_label),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(if is_safety {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        ),
+        Span::raw(node.preview.clone()),
+    ];
+
+    if node.elided_above > 0 {
+        row_spans.push(Span::styled(
+            format!(" (+{} steps)", node.elided_above),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+
+    if let Some(sha) = &node.resolved_checkpoint_sha {
+        let short = &sha[..sha.len().min(7)];
+        let git_color = if node.checkpoint_sha.is_some() {
+            Color::Green
+        } else {
+            Color::DarkGray
+        };
+        row_spans.push(Span::styled(
+            format!(" [git:{short}]"),
+            Style::default().fg(git_color),
+        ));
+    }
+
+    if !node.branch_labels.is_empty() {
+        row_spans.push(Span::styled(
+            format!(" [branch:{}]", node.branch_labels.join(",")),
+            Style::default().fg(Color::Magenta),
+        ));
+    }
+
+    let mut line = Line::from(row_spans);
+    if is_selected {
+        line = line.style(Style::default().add_modifier(Modifier::REVERSED));
+    }
+    line
+}
+
 fn render_status_bar(state: &TuiState, area: Rect, frame: &mut Frame<'_>) {
     let summary = state.cost_summary();
     let phase_label = match &state.phase {
         TurnPhase::Idle => "idle".to_owned(),
         TurnPhase::Streaming { iteration, .. } => format!("run#{iteration}"),
         TurnPhase::AwaitingApproval => "approval".to_owned(),
+        TurnPhase::SelectingTree => "tree".to_owned(),
     };
 
     let cost_part = summary.cost.map_or_else(
@@ -331,11 +510,16 @@ fn render_status_bar(state: &TuiState, area: Rect, frame: &mut Frame<'_>) {
     let ctx_part = summary
         .context_pct
         .map_or_else(|| "ctx n/a".to_owned(), |pct| format!("ctx {pct:.0}%"));
+    let leaf_part = state
+        .active_leaf_id
+        .as_deref()
+        .map_or_else(String::new, |id| format!(" | {id}"));
 
     let text = format!(
-        " {} | {} | in:{} out:{} cache:{:.1}% | {} | {} | Ctrl+O tools · Ctrl+C stop/quit",
+        " {} | {}{} | in:{} out:{} cache:{:.1}% | {} | {} | /tree · Ctrl+O · Ctrl+C",
         state.model,
         phase_label,
+        leaf_part,
         summary.total_usage.input_tokens,
         summary.total_usage.output_tokens,
         summary.cache_hit_pct,
@@ -558,5 +742,125 @@ mod tests {
         assert!(full.contains("Fixed bug with edit."));
         assert!(full.contains("[done] iters=1"));
         assert!(full.contains("OrangeAgent (Inline)"));
+    }
+
+    fn sample_tree_node(
+        id: &str,
+        role: &str,
+        preview: &str,
+        sha: Option<&str>,
+        elided_above: usize,
+        active: bool,
+    ) -> crate::tui::time_machine::SessionTreeNode {
+        crate::tui::time_machine::SessionTreeNode {
+            entry_id: id.into(),
+            parent_id: None,
+            depth: 1,
+            prefix: "└─ ".into(),
+            role_label: role.into(),
+            preview: preview.into(),
+            checkpoint_sha: sha.map(ToOwned::to_owned),
+            resolved_checkpoint_sha: sha.map(ToOwned::to_owned),
+            branch_labels: vec![],
+            is_active_leaf: active,
+            is_on_active_branch: true,
+            is_leaf: active,
+            kind: crate::tui::time_machine::TreeNodeKind::SessionEntry,
+            elided_above,
+        }
+    }
+
+    #[test]
+    fn test_backend_renders_session_tree_modal_with_checkpoints_and_restore_toggle() {
+        use crate::tui::time_machine::{SessionTreeNode, TreeNodeKind};
+
+        let mut state = TuiState::new("claude-sonnet-4-6", "/ws", None);
+        state.set_shadow_git_enabled(true);
+        state.set_active_leaf(Some("e000005".into()));
+
+        let mut n2 = sample_tree_node(
+            "e000002",
+            "asst",
+            "turn 1 response",
+            Some("abc1234deadbeef"),
+            0,
+            false,
+        );
+        n2.branch_labels = vec!["baseline".into()];
+        let compact = vec![
+            sample_tree_node("e000001", "root", "session-demo", None, 0, false),
+            n2,
+            sample_tree_node(
+                "e000005",
+                "asst",
+                "turn 2 prompt",
+                Some("def5678cafebabe"),
+                2,
+                true,
+            ),
+            SessionTreeNode {
+                entry_id: "safety-1".into(),
+                parent_id: Some("e000005".into()),
+                depth: 0,
+                prefix: "⚑ ".into(),
+                role_label: "safe".into(),
+                preview: "pre-rollback backup".into(),
+                checkpoint_sha: Some("feed12345".into()),
+                resolved_checkpoint_sha: Some("feed12345".into()),
+                branch_labels: vec![],
+                is_active_leaf: false,
+                is_on_active_branch: false,
+                is_leaf: false,
+                kind: TreeNodeKind::SafetyBackup {
+                    commit_sha: "feed12345".into(),
+                    from_leaf_id: Some("e000005".into()),
+                },
+                elided_above: 0,
+            },
+        ];
+        let mut full = compact.clone();
+        full.insert(
+            2,
+            sample_tree_node(
+                "e000003",
+                "tool",
+                "intermediate tool",
+                Some("abc1234deadbeef"),
+                0,
+                false,
+            ),
+        );
+
+        state.open_tree_modal(compact, full, None);
+
+        let mut terminal = Terminal::new(TestBackend::new(108, 14)).expect("terminal");
+        terminal
+            .draw(|frame| render_frame(&state, frame))
+            .expect("draw compact tree modal");
+        let rendered = buffer_text(terminal.backend());
+        assert!(rendered.contains("Session Tree [Compact] (/tree)"));
+        assert!(rendered.contains("(+2 steps)"));
+        assert!(rendered.contains("[git:abc1234]"));
+        assert!(rendered.contains("[branch:baseline]"));
+        assert!(rendered.contains("[safe] pre-rollback backup"));
+        assert!(rendered.contains("[v/Tab] View"));
+        assert!(rendered.contains("Restore: [x]"));
+
+        state.on_key_event(KeyEvent::from(KeyCode::Char('v')));
+        terminal
+            .draw(|frame| render_frame(&state, frame))
+            .expect("draw full tree modal");
+        let full_rendered = buffer_text(terminal.backend());
+        assert!(full_rendered.contains("Session Tree [Full] (/tree)"));
+        assert!(full_rendered.contains("[tool] intermediate tool"));
+
+        state.on_key_event(KeyEvent::from(KeyCode::Down));
+        state.on_key_event(KeyEvent::from(KeyCode::Char(' ')));
+        terminal
+            .draw(|frame| render_frame(&state, frame))
+            .expect("draw toggled");
+        let toggled = buffer_text(terminal.backend());
+        assert!(toggled.contains("Restore: [ ]"));
+        assert!(toggled.contains("[Enter] Restore Safety"));
     }
 }

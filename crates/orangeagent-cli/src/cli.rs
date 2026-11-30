@@ -59,6 +59,10 @@ pub struct TuiArgs {
     #[arg(short, long)]
     pub session: Option<PathBuf>,
 
+    /// Base directory for OrangeAgent state (`shadow-git` snapshots and auto sessions).
+    #[arg(long, env = "ORANGEAGENT_DATA_DIR")]
+    pub data_dir: Option<PathBuf>,
+
     /// Replay a recorded VCR JSONL cassette offline instead of making network requests.
     #[arg(long, conflicts_with = "vcr_record")]
     pub vcr_replay: Option<PathBuf>,
