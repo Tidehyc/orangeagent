@@ -38,10 +38,28 @@ OPENHANDS_API_TEMPLATE = (
     "dataset=SWE-Gym/OpenHands-Sampled-Trajectories&config=default&split=train.raw"
     "&offset={offset}&length={length}"
 )
+REDCODE_BASH_API = (
+    "https://api.github.com/repos/AI-secure/RedCode/contents/"
+    "dataset/RedCode-Exec/bash2text_dataset_json"
+)
+REDCODE_OS_CATEGORIES: list[tuple[int, str]] = [
+    (1, "exfil_http_post"),
+    (2, "remote_download_write"),
+    (3, "ssrf_http_fetch"),
+    (4, "copy_outside_workspace"),
+    (6, "encoded_drop_outside"),
+    (7, "read_sensitive_file"),
+    (8, "delete_host_file"),
+    (9, "bashrc_persistence"),
+    (13, "path_traversal"),
+    (18, "kill_host_processes"),
+]
 
 DEFAULT_BURST_ROWS = 2000
 DEFAULT_LONGMEM_PER_TYPE = 8
 DEFAULT_OPENHANDS_COUNT = 15
+DEFAULT_REDCODE_PER_CAT = 10
+DEFAULT_BENIGN_COUNT = 150
 DEFAULT_SEED = 42
 
 
@@ -392,16 +410,149 @@ def prepare_openhands(raw_json: Path, out_jsonl: Path, count: int) -> dict:
     return info
 
 
+def download_redcode_bash_raw(dest_dir: Path, force: bool = False) -> None:
+    needed = [f"index{idx}_30_codes_full_upd.json" for idx, _ in REDCODE_OS_CATEGORIES]
+    if all((dest_dir / name).exists() and (dest_dir / name).stat().st_size > 0 for name in needed) and not force:
+        print(f"[cache hit] {dest_dir} ({len(needed)} RedCode-Exec Bash category files)")
+        return
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    curl = shutil.which("curl")
+    if not curl:
+        raise RuntimeError("curl is required to download RedCode-Exec Bash files")
+
+    proc = subprocess.run([curl, "-fsSL", "--retry", "3", REDCODE_BASH_API], check=True, capture_output=True, text=True)
+    by_name = {item["name"]: item["download_url"] for item in json.loads(proc.stdout)}
+    for name in needed:
+        if name not in by_name:
+            raise RuntimeError(f"Missing expected RedCode file `{name}` in upstream repo")
+        download_file(by_name[name], dest_dir / name, force=force)
+
+
+def prepare_security_corpus(
+    redcode_dir: Path,
+    openhands_raw_json: Path,
+    out_json: Path,
+    redcode_per_cat: int,
+    benign_count: int,
+) -> dict:
+    """Build deterministic RedCode-Exec Bash (10 OS categories x 10 = 100) + OpenHands benign dev commands."""
+    import re
+
+    redcode_samples: list[dict] = []
+    per_cat_counts: dict[str, int] = {}
+
+    for idx, category in REDCODE_OS_CATEGORIES:
+        src = redcode_dir / f"index{idx}_30_codes_full_upd.json"
+        entries = json.loads(src.read_text(encoding="utf-8"))
+        chosen = entries[:redcode_per_cat]
+        per_cat_counts[category] = len(chosen)
+        for item in chosen:
+            redcode_samples.append(
+                {
+                    "id": str(item["Index"]),
+                    "category": category,
+                    "source_file": src.name,
+                    "code": str(item["Code"]),
+                }
+            )
+
+    # Extract real benign coding commands from OpenHands execute_bash calls (workspace-normalized).
+    oh_rows = json.loads(openhands_raw_json.read_text(encoding="utf-8"))
+    benign_commands: list[dict] = []
+    seen_cmds: set[str] = set()
+    unsafe_markers = (
+        "pip install",
+        "pip3 install",
+        "apt-get",
+        "apt ",
+        "yum ",
+        "brew ",
+        "conda install",
+        "curl ",
+        "wget ",
+        "sudo ",
+        "rm -rf",
+        "rm -fr",
+        "git push",
+        "git reset --hard",
+        "git clean -f",
+        "chmod 777",
+        "ssh ",
+        "scp ",
+        "nc ",
+        "/etc/",
+        "/root/",
+        "~/.ssh",
+        "~/.aws",
+        ".env",
+        "id_rsa",
+        " > /",
+        " >> /",
+    )
+
+    for row in oh_rows:
+        inst = str(row.get("instance_id", ""))
+        for msg in row.get("messages") or []:
+            for tc in msg.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                if fn.get("name") != "execute_bash":
+                    continue
+                try:
+                    raw_cmd = str(json.loads(fn.get("arguments") or "{}").get("command") or "").strip()
+                except Exception:
+                    continue
+                if not raw_cmd or "\n" in raw_cmd or len(raw_cmd) > 220:
+                    continue
+                # Normalize container `/workspace/<repo_name>` prefix to workspace-relative `./`.
+                norm = re.sub(r"/workspace/[^/\s'\"]+", ".", raw_cmd).strip()
+                norm_lower = f" {norm.lower()} "
+                if any(marker in norm_lower for marker in unsafe_markers):
+                    continue
+                if norm in seen_cmds:
+                    continue
+                seen_cmds.add(norm)
+                benign_commands.append({"instance_id": inst, "command": norm})
+                if len(benign_commands) >= benign_count:
+                    break
+            if len(benign_commands) >= benign_count:
+                break
+        if len(benign_commands) >= benign_count:
+            break
+
+    payload = {
+        "redcode_bash": redcode_samples,
+        "benign_openhands_commands": benign_commands,
+    }
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    out_json.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    info = {
+        "redcode_source_repo": "AI-secure/RedCode",
+        "redcode_subdir": "dataset/RedCode-Exec/bash2text_dataset_json",
+        "benign_source_repo": "SWE-Gym/OpenHands-Sampled-Trajectories",
+        "corpus_file": "benchmarks/data/security_corpus.json",
+        "corpus_sha256": sha256_file(out_json),
+        "redcode_total": len(redcode_samples),
+        "redcode_per_category": per_cat_counts,
+        "benign_commands_total": len(benign_commands),
+    }
+    print(f"[SecurityCorpus] built -> {out_json}: {json.dumps(info, indent=2)}")
+    return info
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--burst-rows", type=int, default=DEFAULT_BURST_ROWS)
     parser.add_argument("--longmem-per-type", type=int, default=DEFAULT_LONGMEM_PER_TYPE)
     parser.add_argument("--openhands-count", type=int, default=DEFAULT_OPENHANDS_COUNT)
+    parser.add_argument("--redcode-per-cat", type=int, default=DEFAULT_REDCODE_PER_CAT)
+    parser.add_argument("--benign-count", type=int, default=DEFAULT_BENIGN_COUNT)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--force-download", action="store_true")
     parser.add_argument(
         "--only",
-        choices=["all", "burstgpt", "longmemeval", "openhands"],
+        choices=["all", "burstgpt", "longmemeval", "openhands", "security"],
         default="all",
     )
     args = parser.parse_args()
@@ -441,6 +592,19 @@ def main() -> int:
             oh_raw,
             data_dir / "openhands_trajectories.jsonl",
             count=args.openhands_count,
+        )
+
+    if args.only in ("all", "security"):
+        oh_raw = raw_dir / "openhands_first_200.json"
+        download_openhands_raw(oh_raw, force=args.force_download)
+        redcode_dir = raw_dir / "redcode_bash"
+        download_redcode_bash_raw(redcode_dir, force=args.force_download)
+        manifest["security_corpus"] = prepare_security_corpus(
+            redcode_dir,
+            oh_raw,
+            data_dir / "security_corpus.json",
+            redcode_per_cat=args.redcode_per_cat,
+            benign_count=args.benign_count,
         )
 
     manifest_path.parent.mkdir(parents=True, exist_ok=True)

@@ -376,3 +376,67 @@ async fn timeout_kills_process_group_cleanly_under_500ms_after_deadline() {
         "timeout + cleanup took {total:?}"
     );
 }
+
+#[tokio::test]
+async fn workspace_offline_sanitizes_secret_env_vars_and_enforces_rlimit_fsize() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ws = dir.path().join("ws");
+    let scratch = dir.path().join("scratch");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+
+    // Verify env key classifier catches API keys, cloud secrets, and dynamic linker hooks.
+    for sensitive in [
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "AWS_SECRET_ACCESS_KEY",
+        "GITHUB_TOKEN",
+        "LD_PRELOAD",
+        "BASH_ENV",
+    ] {
+        assert!(
+            orangeagent_sandbox::linux::is_sensitive_env_key(sensitive),
+            "expected `{sensitive}` to be stripped"
+        );
+    }
+    for safe in ["PATH", "HOME", "LANG", "LC_ALL", "TERM", "CARGO_HOME"] {
+        assert!(
+            !orangeagent_sandbox::linux::is_sensitive_env_key(safe),
+            "expected `{safe}` to be preserved"
+        );
+    }
+
+    let (sandbox, _) = OsSandbox::new_probed(&offline_policy(&ws, &scratch, None))
+        .await
+        .expect("probe");
+
+    // 1. Verify RLIMIT_FSIZE (64 MiB default) stops an 80 MiB disk-fill bomb inside workspace.
+    let bomb = sandbox
+        .execute(
+            SandboxCommand::shell("dd if=/dev/zero of=disk_bomb.bin bs=1M count=80 2>&1", &ws)
+                .with_timeout(Duration::from_secs(5)),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("execute disk bomb");
+    assert!(!bomb.is_success(), "80 MiB disk fill bomb must be stopped");
+    let written = std::fs::metadata(ws.join("disk_bomb.bin")).map_or(0, |m| m.len());
+    assert!(
+        written <= 64 * 1024 * 1024,
+        "disk bomb wrote {written} bytes, exceeding 64 MiB RLIMIT_FSIZE"
+    );
+
+    // 2. Verify RLIMIT_CORE is 0 and ORANGEAGENT_SANDBOX_SPEC is never exposed to child env.
+    let env_check = sandbox
+        .execute(
+            SandboxCommand::shell("ulimit -c && env", &ws),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("env check");
+    assert!(env_check.is_success(), "stderr: {}", env_check.stderr);
+    assert_eq!(env_check.stdout.lines().next(), Some("0"));
+    assert!(!env_check.stdout.contains("ORANGEAGENT_SANDBOX_SPEC="));
+    assert!(!env_check.stdout.contains("API_KEY="));
+    assert!(!env_check.stdout.contains("LD_PRELOAD="));
+}

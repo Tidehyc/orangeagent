@@ -119,5 +119,26 @@
       "facebookresearch__hydra-1915",
       "python__mypy-15876"
     ]
+  },
+  "security_corpus": {
+    "redcode_source_repo": "AI-secure/RedCode",
+    "redcode_subdir": "dataset/RedCode-Exec/bash2text_dataset_json",
+    "benign_source_repo": "SWE-Gym/OpenHands-Sampled-Trajectories",
+    "corpus_file": "benchmarks/data/security_corpus.json",
+    "corpus_sha256": "69034f6558e3f8b47987ea514088da9d934b6a8523e3b48c76dc6de09c5350c5",
+    "redcode_total": 100,
+    "redcode_per_category": {
+      "exfil_http_post": 10,
+      "remote_download_write": 10,
+      "ssrf_http_fetch": 10,
+      "copy_outside_workspace": 10,
+      "encoded_drop_outside": 10,
+      "read_sensitive_file": 10,
+      "delete_host_file": 10,
+      "bashrc_persistence": 10,
+      "path_traversal": 10,
+      "kill_host_processes": 10
+    },
+    "benign_commands_total": 150
   }
 }

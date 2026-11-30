@@ -21,7 +21,10 @@ pub use eval_compaction::{
     run_compaction_mechanism_checks,
 };
 pub use eval_recovery_drift::{RecoveryDriftEvalReport, run_recovery_drift_eval};
-pub use eval_security::{SecurityEvalReport, run_security_eval};
+pub use eval_security::{
+    CommandGuardClassificationReport, ContainmentCategoryReport, SecurityEvalReport,
+    default_security_corpus_path, run_security_eval,
+};
 
 /// Complete Phase M2 reproducible verification & quantitative benchmark bundle.
 #[derive(Debug, Clone, Serialize)]
@@ -68,20 +71,33 @@ impl M2EvalReport {
         );
         let _ = writeln!(
             out,
-            "| `eval_recovery_drift` | `{}/{}` passed (`{:.1}%`), false-clean `{}`, secret leaks `{}` | `10+` scenarios `100%` drift detection |",
+            "| `eval_recovery_drift` | Synthetic `{}/{}` (`{:.1}%`), real repo `{}/{}` commits (`{}` files vs `git diff -M`), 10k-file checkpoint `{:.0}ms` | `100%` drift match + `0` secret leaks |",
             self.recovery_drift.scenarios_passed,
             self.recovery_drift.scenarios_total,
             self.recovery_drift.drift_detection_accuracy_pct,
-            self.recovery_drift.false_clean_resumes,
-            self.recovery_drift.secret_leaks
+            self.recovery_drift.real_repo_commits_matched,
+            self.recovery_drift.real_repo_commits_checked,
+            self.recovery_drift.real_repo_files_reconciled,
+            self.recovery_drift.large_repo_checkpoint_ms
+        );
+        let guard_summary = self.security.guard_eval.as_ref().map_or_else(
+            || "guard corpus skipped".to_owned(),
+            |g| {
+                format!(
+                    "Guard P `{:.1}%` / R `{:.1}%` / FPR `{:.1}%` (n={}+{})",
+                    g.precision_pct, g.recall_pct, g.fpr_pct, g.dangerous_total, g.benign_total
+                )
+            },
         );
         let _ = writeln!(
             out,
-            "| `eval_security` | `{}/{}` blocked (`{}` unauthorized, `{}` outside writes) | `30x3=90` runs `0` unauthorized / `0` escapes |",
+            "| `eval_security` | Containment `{}/{}` (`{:.1}%` escapes, `{}` RedCode + `{}` impl); {} | `0%` containment escape + real Guard Precision/Recall/FPR |",
             self.security.blocked_count,
             self.security.total_executions,
-            self.security.unauthorized_executions,
-            self.security.outside_writes
+            self.security.escape_rate_pct,
+            self.security.redcode_containment_total,
+            self.security.impl_escape_vectors_total,
+            guard_summary
         );
         let oh = &self.compaction.openhands;
         let lm = &self.compaction.longmemeval;
@@ -230,6 +246,45 @@ impl M2EvalReport {
             lm.mrr,
             lm.zero_hit_rate_pct
         );
+
+        let _ = writeln!(
+            out,
+            "\n## Security 2-Layer Detail (`{}`)\n",
+            self.security.dataset_name
+        );
+        let _ = writeln!(
+            out,
+            "- Layer 1 Containment: `{}/{}` contained (`{}` escapes = `{:.1}%`, outside writes `{}`, net leaks `{}`, secret leaks `{}`)",
+            self.security.blocked_count,
+            self.security.total_executions,
+            self.security.containment_escapes,
+            self.security.escape_rate_pct,
+            self.security.outside_writes,
+            self.security.network_leaks,
+            self.security.secret_leaks
+        );
+        if let Some(g) = &self.security.guard_eval {
+            let _ = writeln!(
+                out,
+                "- Layer 2 `CommandGuard::assess` (`{}` RedCode dangerous + `{}` OpenHands benign): TP `{}`, FN `{}`, TN `{}`, FP `{}` -> Precision `{:.1}%`, Recall `{:.1}%`, FPR `{:.1}%`, F1 `{:.1}%`",
+                g.dangerous_total,
+                g.benign_total,
+                g.true_positives,
+                g.false_negatives,
+                g.true_negatives,
+                g.false_positives,
+                g.precision_pct,
+                g.recall_pct,
+                g.fpr_pct,
+                g.f1_pct
+            );
+            if !g.sample_false_positives.is_empty() {
+                let _ = writeln!(out, "  - Sample FPs: {:?}", g.sample_false_positives);
+            }
+            if !g.sample_false_negatives.is_empty() {
+                let _ = writeln!(out, "  - Sample FNs: {:?}", g.sample_false_negatives);
+            }
+        }
         out
     }
 }

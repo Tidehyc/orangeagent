@@ -31,6 +31,35 @@ pub enum TrampolineMode {
     },
 }
 
+/// Resource limits enforced via `setrlimit(2)` inside the single-threaded trampoline
+/// before `execvp`, keeping the workspace 100% `#![forbid(unsafe_code)]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceLimits {
+    /// Maximum single-file write size (`RLIMIT_FSIZE`, default 64 MiB) to stop disk-fill bombs.
+    pub max_file_size_bytes: Option<u64>,
+    /// Maximum core dump size (`RLIMIT_CORE`, default 0 to prevent memory/secret core dumps).
+    pub max_core_size_bytes: Option<u64>,
+    /// Maximum open file descriptors (`RLIMIT_NOFILE`, default 1024).
+    pub max_open_files: Option<u64>,
+    /// Optional CPU time cap (`RLIMIT_CPU`, seconds).
+    pub max_cpu_secs: Option<u64>,
+    /// Optional per-UID process cap (`RLIMIT_NPROC`). Left `None` by default because Linux
+    /// accounts `RLIMIT_NPROC` per-UID across the entire host user rather than per cgroup.
+    pub max_processes: Option<u64>,
+}
+
+impl Default for ResourceLimits {
+    fn default() -> Self {
+        Self {
+            max_file_size_bytes: Some(64 * 1024 * 1024),
+            max_core_size_bytes: Some(0),
+            max_open_files: Some(1_024),
+            max_cpu_secs: None,
+            max_processes: None,
+        }
+    }
+}
+
 /// Complete sandbox specification serialized to the single-threaded trampoline binary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrampolineSpec {
@@ -38,6 +67,8 @@ pub struct TrampolineSpec {
     pub read_only_paths: Vec<PathBuf>,
     pub read_write_paths: Vec<PathBuf>,
     pub network_offline: bool,
+    #[serde(default)]
+    pub limits: ResourceLimits,
     pub mode: TrampolineMode,
 }
 
@@ -52,6 +83,7 @@ impl TrampolineSpec {
             read_only_paths: plan.read_only_paths.clone(),
             read_write_paths: plan.read_write_paths.clone(),
             network_offline: plan.network == crate::policy::NetworkPolicy::Offline,
+            limits: ResourceLimits::default(),
             mode,
         }
     }
@@ -109,6 +141,56 @@ pub fn resolve_helper_binary(explicit: Option<&Path>) -> Result<PathBuf, Sandbox
     )))
 }
 
+/// Return `true` if `key` matches a sensitive parent credential or shell/loader injection variable
+/// that must be stripped before executing untrusted commands inside the sandbox.
+pub fn is_sensitive_env_key(key: &str) -> bool {
+    const SECRET_SUBSTRINGS: &[&str] = &[
+        "API_KEY",
+        "SECRET",
+        "_TOKEN",
+        "PASSWORD",
+        "PASSWD",
+        "PRIVATE_KEY",
+        "CREDENTIAL",
+        "AUTH_KEY",
+    ];
+    const PROVIDER_PREFIXES: &[&str] = &[
+        "OPENAI_",
+        "ANTHROPIC_",
+        "DEEPSEEK_",
+        "GEMINI_",
+        "AWS_ACCESS_",
+        "AWS_SESSION_",
+        "AZURE_OPENAI_",
+    ];
+
+    let upper = key.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "LD_PRELOAD"
+            | "LD_AUDIT"
+            | "BASH_ENV"
+            | "ENV"
+            | "PROMPT_COMMAND"
+            | "IFS"
+            | "CDPATH"
+            | "GH_TOKEN"
+            | "GITHUB_TOKEN"
+            | "HF_TOKEN"
+            | "HUGGINGFACE_HUB_TOKEN"
+    ) {
+        return true;
+    }
+
+    if SECRET_SUBSTRINGS.iter().any(|pat| upper.contains(pat)) {
+        return true;
+    }
+
+    PROVIDER_PREFIXES
+        .iter()
+        .any(|prefix| upper.starts_with(prefix))
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn build_trampoline_command(
     helper: &Path,
@@ -118,6 +200,16 @@ pub(crate) fn build_trampoline_command(
 ) -> Result<tokio::process::Command, SandboxError> {
     let encoded = serde_json::to_string(spec)?;
     let mut cmd = tokio::process::Command::new(helper);
+
+    // Strip parent API keys, tokens, and LD_PRELOAD / shell-injection variables.
+    for (raw_key, _) in std::env::vars_os() {
+        if let Some(key) = raw_key.to_str()
+            && is_sensitive_env_key(key)
+        {
+            cmd.env_remove(&raw_key);
+        }
+    }
+
     cmd.env(ENV_SANDBOX_SPEC, encoded)
         .env("TMPDIR", &plan.scratch_dir)
         .env("TEMP", &plan.scratch_dir)
@@ -151,6 +243,7 @@ pub fn run_trampoline_from_env() -> Result<(), String> {
         serde_json::from_str(&raw_spec).map_err(|err| format!("invalid trampoline spec: {err}"))?;
 
     arm_parent_death_signal(spec.expected_ppid)?;
+    apply_resource_limits(&spec.limits)?;
     let ll_status = apply_landlock(&spec)?;
     apply_seccomp(spec.network_offline)?;
 
@@ -196,6 +289,36 @@ fn arm_parent_death_signal(expected_ppid: i32) -> Result<(), String> {
     let actual_ppid = getppid().as_raw();
     if actual_ppid != expected_ppid {
         std::process::exit(126);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn apply_resource_limits(limits: &ResourceLimits) -> Result<(), String> {
+    use nix::sys::resource::{Resource, getrlimit, setrlimit};
+
+    let apply_one = |res: Resource, target: u64, label: &str| -> Result<(), String> {
+        let (_cur_soft, cur_hard) =
+            getrlimit(res).map_err(|err| format!("getrlimit({label}) failed: {err}"))?;
+        let capped = target.min(cur_hard);
+        setrlimit(res, capped, capped)
+            .map_err(|err| format!("setrlimit({label}, {capped}) failed: {err}"))
+    };
+
+    if let Some(fsize) = limits.max_file_size_bytes {
+        apply_one(Resource::RLIMIT_FSIZE, fsize, "RLIMIT_FSIZE")?;
+    }
+    if let Some(core) = limits.max_core_size_bytes {
+        apply_one(Resource::RLIMIT_CORE, core, "RLIMIT_CORE")?;
+    }
+    if let Some(nofile) = limits.max_open_files {
+        apply_one(Resource::RLIMIT_NOFILE, nofile, "RLIMIT_NOFILE")?;
+    }
+    if let Some(cpu) = limits.max_cpu_secs {
+        apply_one(Resource::RLIMIT_CPU, cpu, "RLIMIT_CPU")?;
+    }
+    if let Some(nproc) = limits.max_processes {
+        apply_one(Resource::RLIMIT_NPROC, nproc, "RLIMIT_NPROC")?;
     }
     Ok(())
 }
