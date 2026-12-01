@@ -1,5 +1,6 @@
 use std::io::{self, Stdout};
 use std::sync::Arc;
+use std::time::Duration;
 
 use crossterm::cursor::Show;
 use crossterm::event::{Event, EventStream, KeyEventKind};
@@ -13,11 +14,11 @@ use orangeagent_core::{
 use orangeagent_harness::{WorkspaceContext, register_core_tools};
 use orangeagent_sandbox::ApprovalBroker;
 use ratatui::backend::CrosstermBackend;
-use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::{Terminal, TerminalOptions, Viewport};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
 use crate::approval_hook::ApprovalGuardHook;
@@ -29,7 +30,7 @@ use crate::tui::state::{TuiAction, TuiState};
 use crate::tui::time_machine::{
     BranchRequest, TimeMachine, TreeViewMode, default_data_dir, extract_tracked_files,
 };
-use crate::tui::view::{flush_scrollback, render_frame};
+use crate::tui::view::{build_welcome_card, flush_scrollback, render_frame};
 
 struct TerminalGuard;
 
@@ -109,7 +110,10 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
     state.set_active_leaf(time_machine.active_leaf_id().map(ToOwned::to_owned));
     state.set_shadow_git_enabled(time_machine.has_shadow_git());
 
-    push_startup_banner(&mut state, messages.len(), session_label.as_deref());
+    let term_width = terminal.size().map_or(80, |size| size.width);
+    for line in build_welcome_card(&state, messages.len(), term_width) {
+        state.push_scrollback_line(line);
+    }
     let initial_lines = state.drain_scrollback();
     flush_scrollback(&mut terminal, &initial_lines)
         .map_err(|err| format!("failed to render startup banner: {err}"))?;
@@ -117,7 +121,7 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
         .draw(|frame| render_frame(&state, frame))
         .map_err(|err| format!("failed to draw initial frame: {err}"))?;
 
-    run_event_loop(
+    let loop_res = run_event_loop(
         &mut terminal,
         &mut state,
         EventLoopCtx {
@@ -136,7 +140,18 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
         &mut event_rx,
         &mut approval_rx,
     )
-    .await
+    .await;
+
+    let _ = cleanup_inline_viewport(&mut terminal);
+    loop_res
+}
+
+fn cleanup_inline_viewport<B: ratatui::backend::Backend>(
+    terminal: &mut Terminal<B>,
+) -> io::Result<()> {
+    terminal.clear()?;
+    terminal.show_cursor()?;
+    Ok(())
 }
 
 struct EventLoopCtx {
@@ -163,76 +178,28 @@ async fn run_event_loop(
     let mut term_events = EventStream::new();
     let mut active_turn: Option<JoinHandle<TurnCompletion>> = None;
     let mut active_cancel: Option<CancellationToken> = None;
+    let mut spinner_interval = tokio::time::interval(Duration::from_millis(100));
+    spinner_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
             maybe_term = term_events.next() => {
                 match maybe_term {
                     Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
-                        match state.on_key_event(key) {
-                            TuiAction::None => {}
-                            TuiAction::SubmitTurn(prompt) => {
-                                if active_turn.is_none() {
-                                    let baseline_sha = if time_machine.branch_has_checkpoint() {
-                                        None
-                                    } else {
-                                        time_machine
-                                            .capture_checkpoint("pre-turn-baseline", Vec::new())
-                                            .await
-                                    };
-                                    let cancel = CancellationToken::new();
-                                    active_cancel = Some(cancel.clone());
-                                    active_turn = Some(spawn_turn_task(
-                                        &ctx,
-                                        messages.clone(),
-                                        prompt,
-                                        baseline_sha,
-                                        cancel,
-                                    ));
-                                }
-                            }
-                            TuiAction::SteerTurn(text) => {
-                                ctx.steer.push(text);
-                            }
-                            TuiAction::CancelTurn => {
-                                if let Some(cancel) = &active_cancel {
-                                    cancel.cancel();
-                                }
-                            }
-                            TuiAction::OpenTree { label } => {
-                                if active_turn.is_none() {
-                                    let compact = time_machine
-                                        .build_tree_with_mode(TreeViewMode::CompactTurns);
-                                    let full =
-                                        time_machine.build_tree_with_mode(TreeViewMode::FullNodes);
-                                    state.open_tree_modal(compact, full, label);
-                                }
-                            }
-                            TuiAction::SwitchBranch(req) => {
-                                if active_turn.is_none() {
-                                    apply_branch_switch(state, messages, time_machine, &req).await;
-                                }
-                            }
-                            TuiAction::RestoreSafety { snapshot_id } => {
-                                if active_turn.is_none() {
-                                    apply_safety_restore(
-                                        state,
-                                        time_machine,
-                                        snapshot_id.as_deref(),
-                                    )
-                                    .await;
-                                }
-                            }
-                            TuiAction::Quit => {
-                                if let Some(cancel) = &active_cancel {
-                                    cancel.cancel();
-                                }
-                                if let Some(handle) = active_turn.take() {
-                                    let _ = handle.await;
-                                }
-                                drain_and_render(terminal, state)?;
-                                return Ok(());
-                            }
+                        let action = state.on_key_event(key);
+                        if handle_tui_action(
+                            action,
+                            terminal,
+                            state,
+                            &ctx,
+                            messages,
+                            time_machine,
+                            &mut active_turn,
+                            &mut active_cancel,
+                        )
+                        .await?
+                        {
+                            return Ok(());
                         }
                     }
                     Some(Err(err)) => {
@@ -255,10 +222,89 @@ async fn run_event_loop(
                 }
                 finalize_turn_completion(join_res, state, messages, time_machine, &ctx.model).await?;
             }
+            _ = spinner_interval.tick(), if state.is_streaming() => {
+                state.on_tick();
+            }
         }
 
         drain_and_render(terminal, state)?;
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_tui_action(
+    action: TuiAction,
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    state: &mut TuiState,
+    ctx: &EventLoopCtx,
+    messages: &mut Vec<Message>,
+    time_machine: &mut TimeMachine,
+    active_turn: &mut Option<JoinHandle<TurnCompletion>>,
+    active_cancel: &mut Option<CancellationToken>,
+) -> Result<bool, String> {
+    match action {
+        TuiAction::None => {}
+        TuiAction::SubmitTurn(prompt) => {
+            if active_turn.is_none() {
+                let baseline_sha = if time_machine.branch_has_checkpoint() {
+                    None
+                } else {
+                    time_machine
+                        .capture_checkpoint("pre-turn-baseline", Vec::new())
+                        .await
+                };
+                let cancel = CancellationToken::new();
+                *active_cancel = Some(cancel.clone());
+                *active_turn = Some(spawn_turn_task(
+                    ctx,
+                    messages.clone(),
+                    prompt,
+                    baseline_sha,
+                    cancel,
+                ));
+            }
+        }
+        TuiAction::SteerTurn(text) => {
+            ctx.steer.push(text);
+        }
+        TuiAction::CancelTurn => {
+            if let Some(cancel) = active_cancel.as_ref() {
+                cancel.cancel();
+            }
+        }
+        TuiAction::OpenTree { label } => {
+            if active_turn.is_none() {
+                let compact = time_machine.build_tree_with_mode(TreeViewMode::CompactTurns);
+                let full = time_machine.build_tree_with_mode(TreeViewMode::FullNodes);
+                state.open_tree_modal(compact, full, label);
+            }
+        }
+        TuiAction::SwitchBranch(req) => {
+            if active_turn.is_none() {
+                apply_branch_switch(state, messages, time_machine, &req).await;
+            }
+        }
+        TuiAction::RestoreSafety { snapshot_id } => {
+            if active_turn.is_none() {
+                apply_safety_restore(state, time_machine, snapshot_id.as_deref()).await;
+            }
+        }
+        TuiAction::Quit => {
+            if let Some(cancel) = active_cancel.as_ref() {
+                cancel.cancel();
+            }
+            if let Some(handle) = active_turn.take() {
+                let _ = handle.await;
+            }
+            let remaining = state.drain_scrollback();
+            if !remaining.is_empty() {
+                flush_scrollback(terminal, &remaining)
+                    .map_err(|err| format!("failed to flush final scrollback: {err}"))?;
+            }
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 async fn finalize_turn_completion(
@@ -288,7 +334,7 @@ async fn finalize_turn_completion(
         Err(err) => {
             state.push_scrollback_line(Line::from(Span::styled(
                 format!("[error] turn task panicked: {err}"),
-                Style::default().fg(Color::Red),
+                state.theme.error_style(),
             )));
         }
     }
@@ -327,19 +373,19 @@ async fn apply_branch_switch(
                     "[tree] switched to {}{label_part}{git_part}{safety_part}",
                     outcome.target_entry_id
                 ),
-                Style::default().fg(Color::Cyan),
+                state.theme.info_style(),
             )));
             if let Some(warning) = outcome.restore_warning {
                 state.push_scrollback_line(Line::from(Span::styled(
                     format!("[tree warning] {warning}"),
-                    Style::default().fg(Color::Yellow),
+                    state.theme.warning_style(),
                 )));
             }
         }
         Err(err) => {
             state.push_scrollback_line(Line::from(Span::styled(
                 format!("[tree error] {err}"),
-                Style::default().fg(Color::Red),
+                state.theme.error_style(),
             )));
         }
     }
@@ -358,13 +404,13 @@ async fn apply_safety_restore(
                     "[safety] restored workspace from {} ({short}) · conversation history unchanged",
                     outcome.snapshot_id
                 ),
-                Style::default().fg(Color::Green),
+                state.theme.success_style(),
             )));
         }
         Err(err) => {
             state.push_scrollback_line(Line::from(Span::styled(
                 format!("[safety error] {err}"),
-                Style::default().fg(Color::Red),
+                state.theme.error_style(),
             )));
         }
     }
@@ -450,28 +496,6 @@ fn drain_and_render(
         .draw(|frame| render_frame(state, frame))
         .map_err(|err| format!("failed to draw inline frame: {err}"))?;
     Ok(())
-}
-
-fn push_startup_banner(state: &mut TuiState, loaded_messages: usize, session_label: Option<&str>) {
-    let session_part = session_label.map_or_else(
-        || "ephemeral".to_owned(),
-        |s| format!("{s} ({loaded_messages} msgs)"),
-    );
-    state.push_scrollback_line(Line::from(vec![
-        Span::styled(
-            "OrangeAgent Inline TUI ",
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!(
-                "model={} workspace={} session={session_part}",
-                state.model, state.workspace_display
-            ),
-            Style::default().fg(Color::DarkGray),
-        ),
-    ]));
 }
 
 #[cfg(test)]
@@ -882,5 +906,34 @@ mod tests {
             std::fs::read_to_string(ws.join(".git/HEAD")).expect("git ok"),
             "ref: refs/heads/main\n"
         );
+    }
+
+    #[test]
+    fn cleanup_inline_viewport_erases_chrome_and_parks_cursor_below_scrollback() {
+        let mut terminal = Terminal::with_options(
+            TestBackend::new(80, 18),
+            TerminalOptions {
+                viewport: Viewport::Inline(8),
+            },
+        )
+        .expect("inline terminal");
+        let state = TuiState::new("claude-sonnet-4-6", "/ws", None);
+
+        flush_scrollback(&mut terminal, &[Line::from("hello scrollback")]).expect("scrollback");
+        terminal
+            .draw(|f| render_frame(&state, f))
+            .expect("draw inline frame");
+        assert!(buffer_text(terminal.backend()).contains("Prompt"));
+        let active_cursor = terminal.get_cursor_position().expect("active cursor");
+        assert!(active_cursor.x >= 2);
+
+        cleanup_inline_viewport(&mut terminal).expect("cleanup");
+        let after = buffer_text(terminal.backend());
+        assert!(after.contains("hello scrollback"));
+        assert!(!after.contains("Prompt"));
+
+        let parked = terminal.get_cursor_position().expect("parked cursor");
+        assert_eq!(parked.x, 0);
+        assert!(parked.y < 18);
     }
 }

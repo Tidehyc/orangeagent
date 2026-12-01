@@ -1,14 +1,16 @@
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use orangeagent_ai::{CostBreakdown, PricingCatalog, TokenUsage};
 use orangeagent_core::{AgentEvent, TurnOutcome};
 use orangeagent_sandbox::{ApprovalDecision, ApprovalRequest, PendingApproval};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::runner::outcome_usage;
 use crate::tui::markdown::MarkdownStreamParser;
+use crate::tui::theme::{Theme, spinner_frame, tool_icon};
 use crate::tui::time_machine::{BranchRequest, SessionTreeNode, TreeNodeKind, TreeViewMode};
 
 /// Current execution phase of the TUI state machine.
@@ -123,6 +125,7 @@ pub struct TuiState {
     pub model: String,
     pub workspace_display: String,
     pub session_label: Option<String>,
+    pub theme: Theme,
     pub phase: TurnPhase,
     suspended_phase: Option<TurnPhase>,
     pricing: PricingCatalog,
@@ -137,6 +140,9 @@ pub struct TuiState {
     tree_modal: Option<TreeModalState>,
     pub active_leaf_id: Option<String>,
     pub shadow_git_enabled: bool,
+    pub spinner_tick: u64,
+    turn_started_at: Option<Instant>,
+    turn_elapsed_override: Option<Duration>,
     pending_scrollback: Vec<Line<'static>>,
     pub input: String,
     /// Cursor position expressed as UTF-8 character index (not byte index).
@@ -150,17 +156,27 @@ impl TuiState {
         workspace_display: impl Into<String>,
         session_label: Option<String>,
     ) -> Self {
+        Self::with_theme(model, workspace_display, session_label, Theme::detect())
+    }
+
+    pub fn with_theme(
+        model: impl Into<String>,
+        workspace_display: impl Into<String>,
+        session_label: Option<String>,
+        theme: Theme,
+    ) -> Self {
         Self {
             model: model.into(),
             workspace_display: workspace_display.into(),
             session_label,
+            theme,
             phase: TurnPhase::Idle,
             suspended_phase: None,
             pricing: PricingCatalog::builtin(),
             committed_usage: TokenUsage::default(),
             current_turn_usage: TokenUsage::default(),
             latest_usage: TokenUsage::default(),
-            md_parser: MarkdownStreamParser::new(),
+            md_parser: MarkdownStreamParser::with_theme(theme),
             thinking_preview: String::new(),
             tool_cards: Vec::new(),
             tools_expanded: false,
@@ -168,11 +184,42 @@ impl TuiState {
             tree_modal: None,
             active_leaf_id: None,
             shadow_git_enabled: false,
+            spinner_tick: 0,
+            turn_started_at: None,
+            turn_elapsed_override: None,
             pending_scrollback: Vec::new(),
             input: String::new(),
             cursor: 0,
             status_notice: None,
         }
+    }
+
+    /// Advance the Braille spinner frame while a turn is actively streaming.
+    pub fn on_tick(&mut self) {
+        if self.is_streaming() {
+            self.spinner_tick = self.spinner_tick.wrapping_add(1);
+        }
+    }
+
+    /// Active Braille spinner glyph for the current tick.
+    #[must_use]
+    pub fn spinner_glyph(&self) -> &'static str {
+        spinner_frame(self.spinner_tick)
+    }
+
+    /// Elapsed duration of the active streaming turn, if any.
+    #[must_use]
+    pub fn turn_elapsed(&self) -> Option<Duration> {
+        if !self.is_streaming() {
+            return None;
+        }
+        self.turn_elapsed_override
+            .or_else(|| self.turn_started_at.map(|started| started.elapsed()))
+    }
+
+    /// Override elapsed duration (intended for deterministic tests).
+    pub fn set_elapsed_override(&mut self, duration: Option<Duration>) {
+        self.turn_elapsed_override = duration;
     }
 
     pub fn is_streaming(&self) -> bool {
@@ -268,14 +315,14 @@ impl TuiState {
                 format!("[approval] denied: {} ({reason})", pending.request.summary)
             }
         };
-        let color = match &decision {
-            ApprovalDecision::Deny { .. } => Color::Red,
+        let style = match &decision {
+            ApprovalDecision::Deny { .. } => self.theme.error_style(),
             ApprovalDecision::ApproveOnce | ApprovalDecision::ApproveForSession { .. } => {
-                Color::Green
+                self.theme.success_style()
             }
         };
         self.pending_scrollback
-            .push(Line::from(Span::styled(label, Style::default().fg(color))));
+            .push(Line::from(Span::styled(label, style)));
 
         let _ = pending.respond(decision);
 
@@ -294,6 +341,8 @@ impl TuiState {
                 self.tool_cards.clear();
                 self.md_parser.reset();
                 self.status_notice = None;
+                self.spinner_tick = 0;
+                self.turn_started_at = Some(Instant::now());
                 let next_phase = TurnPhase::Streaming {
                     turn_id,
                     iteration: 1,
@@ -345,10 +394,13 @@ impl TuiState {
             }
             AgentEvent::RecoveryTriggered { attempt, reason } => {
                 self.flush_markdown_to_scrollback();
-                self.pending_scrollback.push(Line::from(Span::styled(
-                    format!("[recovery #{attempt}] {reason}"),
-                    Style::default().fg(Color::Yellow),
-                )));
+                self.pending_scrollback.push(Line::from(vec![
+                    Span::styled("↻ ".to_owned(), self.theme.warning_style()),
+                    Span::styled(
+                        format!("[recovery #{attempt}] {reason}"),
+                        self.theme.warning_style(),
+                    ),
+                ]));
             }
             AgentEvent::TurnFinished { outcome } => self.handle_turn_finished(&outcome),
         }
@@ -393,8 +445,12 @@ impl TuiState {
             output_preview.clone_into(&mut card.output_preview);
             summary_arg.clone_from(&card.args_summary);
         }
-        let badge = if is_error { "ERR" } else { "ok" };
-        let color = if is_error { Color::Red } else { Color::Green };
+        let (status_glyph, status_style) = if is_error {
+            ("✗", self.theme.error_style())
+        } else {
+            ("✓", self.theme.success_style())
+        };
+        let icon = tool_icon(name);
         let first_line = output_preview.lines().next().unwrap_or("").trim();
         let arg_part = if summary_arg.is_empty() {
             String::new()
@@ -407,18 +463,21 @@ impl TuiState {
             format!(": {}", truncate_chars(first_line, 72))
         };
         self.pending_scrollback.push(Line::from(vec![
-            Span::styled(format!("[{badge}] "), Style::default().fg(color)),
+            Span::styled(format!("  {status_glyph} "), status_style),
+            Span::styled(format!("{icon} "), self.theme.info_style()),
             Span::styled(
                 format!("{name}{arg_part}"),
                 Style::default().add_modifier(Modifier::BOLD),
             ),
-            Span::styled(preview_part, Style::default().fg(Color::DarkGray)),
+            Span::styled(preview_part, self.theme.dim()),
         ]));
     }
 
     fn handle_turn_finished(&mut self, outcome: &TurnOutcome) {
         self.flush_markdown_to_scrollback();
         self.thinking_preview.clear();
+        self.turn_started_at = None;
+        self.turn_elapsed_override = None;
         let turn_total = outcome_usage(outcome);
         self.committed_usage.accumulate(&turn_total);
         self.current_turn_usage = TokenUsage::default();
@@ -426,7 +485,7 @@ impl TuiState {
             self.latest_usage = turn_total;
         }
 
-        let footer = format_turn_footer(outcome, &self.pricing, &self.model);
+        let footer = format_turn_footer(outcome, &self.pricing, &self.model, self.theme);
         self.pending_scrollback.push(footer);
         self.pending_scrollback.push(Line::from(""));
 
@@ -672,18 +731,16 @@ impl TuiState {
 
         if self.is_streaming() {
             self.pending_scrollback.push(Line::from(vec![
-                Span::styled("[steer] ".to_owned(), Style::default().fg(Color::Magenta)),
+                Span::styled(
+                    "[steer] ".to_owned(),
+                    self.theme.branch_style().add_modifier(Modifier::BOLD),
+                ),
                 Span::raw(text.clone()),
             ]));
             TuiAction::SteerTurn(text)
         } else {
             self.pending_scrollback.push(Line::from(vec![
-                Span::styled(
-                    "› ".to_owned(),
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                ),
+                Span::styled("› ".to_owned(), self.theme.brand_title()),
                 Span::styled(text.clone(), Style::default().add_modifier(Modifier::BOLD)),
             ]));
             TuiAction::SubmitTurn(text)
@@ -830,6 +887,7 @@ fn format_turn_footer(
     outcome: &TurnOutcome,
     pricing: &PricingCatalog,
     model: &str,
+    theme: Theme,
 ) -> Line<'static> {
     match outcome {
         TurnOutcome::Completed {
@@ -841,15 +899,18 @@ fn format_turn_footer(
             let cost_str = pricing
                 .estimate_cost(model, total_usage)
                 .map_or_else(String::new, |c| format!(" cost=${:.4}", c.total_usd));
-            Line::from(Span::styled(
-                format!(
-                    "[done] iters={iterations} in={} cached={} ({cache_pct:.1}%) out={}{cost_str}",
-                    total_usage.input_tokens,
-                    total_usage.cache_read_tokens,
-                    total_usage.output_tokens,
+            Line::from(vec![
+                Span::styled("● ".to_owned(), theme.brand_accent()),
+                Span::styled(
+                    format!(
+                        "[done] iters={iterations} in={} cached={} ({cache_pct:.1}%) out={}{cost_str}",
+                        total_usage.input_tokens,
+                        total_usage.cache_read_tokens,
+                        total_usage.output_tokens,
+                    ),
+                    theme.dim(),
                 ),
-                Style::default().fg(Color::DarkGray),
-            ))
+            ])
         }
         TurnOutcome::Interrupted {
             reason,
@@ -860,7 +921,7 @@ fn format_turn_footer(
                 "[interrupted] reason={reason} iters={iterations} in={} out={}",
                 total_usage.input_tokens, total_usage.output_tokens
             ),
-            Style::default().fg(Color::Yellow),
+            theme.warning_style(),
         )),
         TurnOutcome::Failed {
             error,
@@ -871,7 +932,7 @@ fn format_turn_footer(
                 "[failed] error={error} iters={iterations} in={} out={}",
                 total_usage.input_tokens, total_usage.output_tokens
             ),
-            Style::default().fg(Color::Red),
+            theme.error_style(),
         )),
     }
 }
