@@ -14,9 +14,10 @@ use orangeagent_core::{
 };
 use orangeagent_harness::{
     AskUserBroker, AskUserTool, BackgroundSubagentReport, BackgroundSubagentSink,
-    ExternalHooksRunner, PendingQuestion, SubagentHooksFactory, SubagentRuntimeConfig,
-    SubagentTool, WorkspaceContext, WorkspaceExtensions, WorktreeManager, register_agent_tools,
-    register_core_tools,
+    DEFAULT_MCP_LAZY_THRESHOLD, ExternalHooksRunner, McpClientManager, PendingQuestion,
+    SubagentHooksFactory, SubagentRuntimeConfig, SubagentTool, WorkspaceContext,
+    WorkspaceExtensions, WorktreeManager, register_agent_tools, register_core_tools,
+    register_mcp_tools,
 };
 use orangeagent_sandbox::ApprovalBroker;
 use orangeagent_spine::{OriginPools, PoolConfig};
@@ -31,8 +32,8 @@ use tokio_util::sync::CancellationToken;
 use crate::approval_hook::ApprovalGuardHook;
 use crate::cli::TuiArgs;
 use crate::runner::{
-    DEFAULT_SYSTEM_PROMPT, build_provider_from_params, build_role_model_profile, make_turn_id,
-    outcome_usage,
+    DEFAULT_SYSTEM_PROMPT, build_provider_from_params, build_role_model_profile,
+    connect_optional_mcp, make_turn_id, outcome_usage,
 };
 use crate::subagent_bridge::TuiSubagentSink;
 use crate::tui::state::{TuiAction, TuiState};
@@ -85,6 +86,7 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
     let extensions = WorkspaceExtensions::discover(workspace.root(), Some(&data_dir));
     let workspace = extensions.apply_read_roots(workspace);
     let external_hooks = extensions.hook_runner().map(Arc::new);
+    let mcp_manager = connect_optional_mcp(workspace.root(), &data_dir).await;
     let mut time_machine =
         TimeMachine::open_for_tui(workspace.root(), args.session.as_deref(), &data_dir)?;
     let mut messages = time_machine.load_active_messages()?;
@@ -130,7 +132,13 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
     state.set_shadow_git_enabled(time_machine.has_shadow_git());
 
     let term_width = terminal.size().map_or(80, |size| size.width);
-    push_startup_scrollback(&extensions, &mut state, messages.len(), term_width);
+    push_startup_scrollback(
+        &extensions,
+        mcp_manager.as_deref(),
+        &mut state,
+        messages.len(),
+        term_width,
+    );
     let initial_lines = state.drain_scrollback();
     flush_scrollback(&mut terminal, &initial_lines)
         .map_err(|err| format!("failed to render startup banner: {err}"))?;
@@ -150,6 +158,7 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
             subagent_sink,
             bg_subagent_cancel,
             external_hooks,
+            mcp_manager,
             steer,
             event_tx,
             model: args.model.clone(),
@@ -173,6 +182,7 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
 
 fn push_startup_scrollback(
     extensions: &WorkspaceExtensions,
+    mcp_manager: Option<&McpClientManager>,
     state: &mut TuiState,
     message_count: usize,
     term_width: u16,
@@ -180,19 +190,34 @@ fn push_startup_scrollback(
     for line in build_welcome_card(state, message_count, term_width) {
         state.push_scrollback_line(line);
     }
+    let mcp_tools = mcp_manager.map_or(0, McpClientManager::total_tools);
     if !extensions.instructions.is_empty()
         || !extensions.skills.is_empty()
         || !extensions.hooks.is_empty()
+        || mcp_tools > 0
     {
+        let mcp_mode = if mcp_tools > DEFAULT_MCP_LAZY_THRESHOLD {
+            "lazy"
+        } else {
+            "direct"
+        };
         state.push_scrollback_line(Line::from(Span::styled(
             format!(
-                "[extensions] instructions: {} · skills: {} · hooks: {}",
+                "[extensions] instructions: {} · skills: {} · hooks: {} · mcp: {mcp_tools} ({mcp_mode})",
                 extensions.instructions.documents.len(),
                 extensions.skills.skills.len(),
                 extensions.hooks.rules.len(),
             ),
             state.theme.dim(),
         )));
+    }
+    if let Some(mgr) = mcp_manager {
+        for warning in mgr.warnings() {
+            state.push_scrollback_line(Line::from(Span::styled(
+                format!("[mcp warning] {warning}"),
+                state.theme.warning_style(),
+            )));
+        }
     }
 }
 
@@ -213,6 +238,7 @@ struct EventLoopCtx {
     subagent_sink: Arc<dyn BackgroundSubagentSink>,
     bg_subagent_cancel: CancellationToken,
     external_hooks: Option<Arc<ExternalHooksRunner>>,
+    mcp_manager: Option<Arc<McpClientManager>>,
     steer: Arc<SteerQueue>,
     event_tx: mpsc::UnboundedSender<AgentEvent>,
     model: String,
@@ -423,6 +449,9 @@ async fn handle_tui_action(
             if let Some(handle) = active_turn.take() {
                 let _ = handle.await;
             }
+            if let Some(mgr) = ctx.mcp_manager.as_ref() {
+                mgr.close_all().await;
+            }
             let remaining = state.drain_scrollback();
             if !remaining.is_empty() {
                 flush_scrollback(terminal, &remaining)
@@ -567,6 +596,7 @@ fn spawn_turn_task(
     let subagent_sink = Arc::clone(&ctx.subagent_sink);
     let bg_subagent_cancel = ctx.bg_subagent_cancel.clone();
     let external_hooks = ctx.external_hooks.clone();
+    let mcp_manager = ctx.mcp_manager.clone();
     let steer = Arc::clone(&ctx.steer);
     let event_tx = ctx.event_tx.clone();
     let model = ctx.model.clone();
@@ -609,6 +639,10 @@ fn spawn_turn_task(
         );
         let ask_user = AskUserTool::new(ask_broker);
         register_agent_tools(&mut registry, subagent, ask_user);
+        if let Some(mgr) = mcp_manager {
+            // Lazy mode (> threshold) registers fixed `tool_search` + `tool_call` to keep Prompt Cache stable.
+            let _ = register_mcp_tools(&mut registry, mgr, DEFAULT_MCP_LAZY_THRESHOLD);
+        }
 
         let mut hooks = CompositeHook::new();
         if let Some(ext) = external_hooks {
@@ -786,6 +820,7 @@ mod tests {
             subagent_sink,
             bg_subagent_cancel: CancellationToken::new(),
             external_hooks: None,
+            mcp_manager: None,
             steer: Arc::new(SteerQueue::new()),
             event_tx,
             model: "claude-sonnet-4-6".into(),

@@ -12,9 +12,10 @@ use orangeagent_core::{
     AgentLoop, CompositeHook, LoopConfig, SteerQueue, ToolRegistry, TurnOutcome,
 };
 use orangeagent_harness::{
-    AskUserBroker, AskUserTool, ChannelSubagentSink, SubagentHooksFactory, SubagentRuntimeConfig,
-    SubagentTool, WorkspaceContext, WorkspaceExtensions, WorktreeManager, register_agent_tools,
-    register_core_tools,
+    AskUserBroker, AskUserTool, ChannelSubagentSink, DEFAULT_MCP_LAZY_THRESHOLD, McpClientManager,
+    McpConfig, SubagentHooksFactory, SubagentRuntimeConfig, SubagentTool, WorkspaceContext,
+    WorkspaceExtensions, WorktreeManager, register_agent_tools, register_core_tools,
+    register_mcp_tools,
 };
 use orangeagent_spine::JsonlSessionStore;
 use tokio::sync::mpsc;
@@ -46,7 +47,7 @@ pub struct RunReport {
 pub async fn execute_run<WOut, WErr>(
     args: &RunArgs,
     stdout: WOut,
-    stderr: WErr,
+    mut stderr: WErr,
     cancel: CancellationToken,
 ) -> Result<RunReport, String>
 where
@@ -74,24 +75,19 @@ where
     let mut registry = ToolRegistry::new();
     register_core_tools(&mut registry, workspace.clone());
 
+    let mcp_manager = setup_run_mcp(workspace.root(), &data_dir, &mut registry, &mut stderr).await;
+
     let steer = SteerQueue::new();
     let bg_cancel = cancel.child_token();
-    let profile = build_role_model_profile(&args.model, args.explore_model.as_deref());
-    let wt_manager = Arc::new(WorktreeManager::with_defaults(workspace.root()));
-    let bg_sink = Arc::new(ChannelSubagentSink::new(2, Some(steer.clone()), None));
-    let mut sub_cfg = SubagentRuntimeConfig::new(workspace.clone(), Arc::clone(&provider), profile)
-        .with_worktree_manager(wt_manager)
-        .with_background_sink(bg_sink)
-        .with_background_cancel(bg_cancel.clone());
-    if let Some(ext) = external_hooks.clone() {
-        let factory: SubagentHooksFactory = Arc::new(move |_ws_root, _cancel| {
-            let mut ch = CompositeHook::new();
-            ch.push(Arc::clone(&ext) as Arc<dyn orangeagent_core::AgentHook>);
-            ch
-        });
-        sub_cfg = sub_cfg.with_write_hooks_factory(factory);
-    }
-    let subagent = SubagentTool::new(sub_cfg);
+    let subagent = build_run_subagent(
+        &args.model,
+        args.explore_model.as_deref(),
+        &workspace,
+        &provider,
+        &steer,
+        bg_cancel.clone(),
+        external_hooks.clone(),
+    );
     let ask_user = AskUserTool::new(AskUserBroker::non_interactive(
         "orangeagent run is non-interactive",
     ));
@@ -139,6 +135,9 @@ where
         .run_turn(turn_id, &mut messages, &steer, Some(&event_tx), cancel)
         .await;
     bg_cancel.cancel();
+    if let Some(mgr) = mcp_manager {
+        mgr.close_all().await;
+    }
 
     // Close channel so renderer flushes and exits cleanly.
     drop(event_tx);
@@ -174,6 +173,61 @@ pub fn exit_code_for_outcome(outcome: &TurnOutcome) -> ExitCode {
         TurnOutcome::Interrupted { .. } => ExitCode::from(130),
         TurnOutcome::Failed { .. } => ExitCode::FAILURE,
     }
+}
+
+async fn setup_run_mcp<W: Write>(
+    workspace_root: &Path,
+    data_dir: &Path,
+    registry: &mut ToolRegistry,
+    stderr: &mut W,
+) -> Option<Arc<McpClientManager>> {
+    let mgr = connect_optional_mcp(workspace_root, data_dir).await?;
+    for warning in mgr.warnings() {
+        let _ = writeln!(stderr, "[mcp warning] {warning}");
+    }
+    register_mcp_tools(registry, Arc::clone(&mgr), DEFAULT_MCP_LAZY_THRESHOLD);
+    Some(mgr)
+}
+
+pub(crate) async fn connect_optional_mcp(
+    workspace_root: &Path,
+    data_dir: &Path,
+) -> Option<Arc<McpClientManager>> {
+    let mcp_cfg = McpConfig::discover(workspace_root, Some(data_dir));
+    if mcp_cfg.is_empty() {
+        None
+    } else {
+        Some(Arc::new(
+            McpClientManager::connect_from_config(&mcp_cfg, workspace_root).await,
+        ))
+    }
+}
+
+fn build_run_subagent(
+    model: &str,
+    explore_model: Option<&str>,
+    workspace: &WorkspaceContext,
+    provider: &Arc<dyn LlmProvider>,
+    steer: &SteerQueue,
+    bg_cancel: CancellationToken,
+    external_hooks: Option<Arc<orangeagent_harness::ExternalHooksRunner>>,
+) -> SubagentTool {
+    let profile = build_role_model_profile(model, explore_model);
+    let wt_manager = Arc::new(WorktreeManager::with_defaults(workspace.root()));
+    let bg_sink = Arc::new(ChannelSubagentSink::new(2, Some(steer.clone()), None));
+    let mut sub_cfg = SubagentRuntimeConfig::new(workspace.clone(), Arc::clone(provider), profile)
+        .with_worktree_manager(wt_manager)
+        .with_background_sink(bg_sink)
+        .with_background_cancel(bg_cancel);
+    if let Some(ext) = external_hooks {
+        let factory: SubagentHooksFactory = Arc::new(move |_ws_root, _cancel| {
+            let mut ch = CompositeHook::new();
+            ch.push(Arc::clone(&ext) as Arc<dyn orangeagent_core::AgentHook>);
+            ch
+        });
+        sub_cfg = sub_cfg.with_write_hooks_factory(factory);
+    }
+    SubagentTool::new(sub_cfg)
 }
 
 pub(crate) fn build_role_model_profile(

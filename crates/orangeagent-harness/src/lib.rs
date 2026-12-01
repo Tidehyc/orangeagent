@@ -3,6 +3,7 @@
 
 pub mod hooks;
 pub mod instructions;
+pub mod mcp;
 pub mod shadow_git;
 pub mod skills;
 pub mod tools;
@@ -21,6 +22,12 @@ pub use hooks::{
 pub use instructions::{
     InstructionBundle, InstructionDiscoveryConfig, InstructionDocument, InstructionScope,
     persist_user_preference_rule,
+};
+pub use mcp::{
+    Bm25SearchHit, Bm25ToolIndex, DEFAULT_MCP_LAZY_THRESHOLD, DirectMcpTool, McpCallOutcome,
+    McpClientManager, McpClientSession, McpConfig, McpRegistrationMode, McpRegistrationReport,
+    McpServerConfig, McpServerTransportConfig, McpToolEntry, RmcpSession, ToolCallTool,
+    ToolSearchTool, register_mcp_tools,
 };
 pub use shadow_git::{
     DriftKind, DriftedFile, ShadowCheckpoint, ShadowGit, ShadowGitConfig, SnapshotOutcome,

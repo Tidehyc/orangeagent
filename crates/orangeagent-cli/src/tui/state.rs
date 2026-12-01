@@ -1259,6 +1259,14 @@ fn summarize_tool_args(name: &str, args: &serde_json::Value) -> String {
             .get("question")
             .and_then(serde_json::Value::as_str)
             .map_or_else(String::new, |q| truncate_chars(q, 44)),
+        "tool_search" => args
+            .get("query")
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(String::new, |q| truncate_chars(q, 44)),
+        "tool_call" => args
+            .get("tool")
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(String::new, |t| truncate_chars(t, 44)),
         _ => truncate_chars(&args.to_string(), 40),
     }
 }

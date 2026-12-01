@@ -341,9 +341,11 @@ pub fn tool_icon(name: &str) -> &'static str {
         "read" => "≡",
         "edit" => "✎",
         "write" => "+",
-        "glob" | "grep" => "⌕",
+        "glob" | "grep" | "tool_search" => "⌕",
         "subagent" => "◈",
         "ask_user" => "?",
+        "tool_call" => "⊕",
+        n if n.starts_with("mcp__") => "⊕",
         _ => "◆",
     }
 }
@@ -443,6 +445,9 @@ mod tests {
         assert_eq!(tool_icon("grep"), "⌕");
         assert_eq!(tool_icon("subagent"), "◈");
         assert_eq!(tool_icon("ask_user"), "?");
+        assert_eq!(tool_icon("tool_search"), "⌕");
+        assert_eq!(tool_icon("tool_call"), "⊕");
+        assert_eq!(tool_icon("mcp__github__list_issues"), "⊕");
         assert_eq!(tool_icon("custom"), "◆");
         assert_eq!(format_elapsed(Duration::from_millis(4320)), "4.3s");
         assert_eq!(format_elapsed(Duration::from_secs(65)), "1m05s");
