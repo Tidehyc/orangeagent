@@ -1,5 +1,6 @@
 use std::io;
 
+use orangeagent_harness::AskUserRequest;
 use orangeagent_sandbox::ApprovalRequest;
 use ratatui::backend::Backend;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -9,7 +10,9 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Widget, Wra
 use ratatui::{Frame, Terminal};
 
 use crate::tui::markdown::{looks_like_diff, style_diff_lines_with_theme};
-use crate::tui::state::{ToolCard, ToolStatus, TreeModalState, TuiState, TurnPhase};
+use crate::tui::state::{
+    QuestionModalDraft, ToolCard, ToolStatus, TreeModalState, TuiState, TurnPhase,
+};
 use crate::tui::theme::{ColorTier, Theme, format_elapsed, render_context_bar, tool_icon};
 
 const ORANGE_MASCOT_PIXELS: [&str; 10] = [
@@ -49,6 +52,27 @@ pub fn render_frame(state: &TuiState, frame: &mut Frame<'_>) {
         render_approval_modal(
             req,
             state.pending_approval_count(),
+            state.theme,
+            modal_area,
+            frame,
+        );
+        render_status_bar(state, chunks[2], frame);
+        return;
+    }
+
+    if let Some(req) = state.current_question()
+        && let Some(draft) = state.question_draft()
+    {
+        let modal_area = Rect {
+            x: area.x,
+            y: area.y,
+            width: area.width,
+            height: area.height.saturating_sub(1),
+        };
+        render_question_modal(
+            req,
+            draft,
+            state.pending_question_count(),
             state.theme,
             modal_area,
             frame,
@@ -347,6 +371,7 @@ fn render_activity_pane(state: &TuiState, area: Rect, frame: &mut Frame<'_>) {
                     "Streaming response... (Enter to steer, Ctrl+C to interrupt)"
                 }
                 TurnPhase::AwaitingApproval => "Awaiting approval decision...",
+                TurnPhase::AwaitingQuestion => "Awaiting user question response...",
                 TurnPhase::SelectingTree => "Selecting branch in session tree...",
             };
             lines.push(Line::from(Span::styled(hint.to_owned(), theme.dim())));
@@ -394,6 +419,12 @@ fn build_activity_divider(state: &TuiState, width: u16) -> Line<'static> {
             spans.push(Span::styled(
                 "⚑ Approval Required".to_owned(),
                 theme.warning_style().add_modifier(Modifier::BOLD),
+            ));
+        }
+        TurnPhase::AwaitingQuestion => {
+            spans.push(Span::styled(
+                "? Question for User".to_owned(),
+                theme.brand_title(),
             ));
         }
         TurnPhase::SelectingTree => {
@@ -589,6 +620,155 @@ fn render_approval_modal(
     frame.render_widget(modal, area);
 }
 
+fn render_question_modal(
+    req: &AskUserRequest,
+    draft: &QuestionModalDraft,
+    queued_count: usize,
+    theme: Theme,
+    area: Rect,
+    frame: &mut Frame<'_>,
+) {
+    frame.render_widget(Clear, area);
+
+    let mode_tag = if req.multi_select { "Multi" } else { "Single" };
+    let queue_suffix = if queued_count > 1 {
+        format!(" (+{} queued)", queued_count - 1)
+    } else {
+        String::new()
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme.border_focus())
+        .title(format!(
+            " ? Question #{} [{mode_tag}]{queue_suffix} ",
+            req.id.0
+        ));
+
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled("Prompt: ".to_owned(), theme.brand_title()),
+            Span::raw(req.question.clone()),
+        ]),
+        Line::from(""),
+    ];
+
+    append_question_option_lines(req, draft, theme, &mut lines);
+    lines.push(Line::from(""));
+    lines.push(build_question_footer_hints(req, draft, theme));
+
+    let modal = Paragraph::new(Text::from(lines))
+        .block(block)
+        .wrap(Wrap { trim: false });
+    frame.render_widget(modal, area);
+}
+
+fn append_question_option_lines(
+    req: &AskUserRequest,
+    draft: &QuestionModalDraft,
+    theme: Theme,
+    lines: &mut Vec<Line<'static>>,
+) {
+    for (idx, opt) in req.options.iter().enumerate() {
+        let focused = !draft.custom_mode && draft.cursor == idx;
+        let pointer = if focused { "▶ " } else { "  " };
+        let marker = if req.multi_select {
+            if draft.selected.contains(&idx) {
+                "[✓] "
+            } else {
+                "[ ] "
+            }
+        } else if focused {
+            "◉ "
+        } else {
+            "◯ "
+        };
+        let num_hint = if idx < 9 {
+            format!("[{}] ", idx + 1)
+        } else {
+            String::new()
+        };
+        let mut spans = vec![
+            Span::styled(pointer.to_owned(), theme.brand_title()),
+            Span::styled(marker.to_owned(), theme.brand_accent()),
+            Span::styled(num_hint, theme.dim()),
+            Span::styled(
+                opt.label.clone(),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+        ];
+        if let Some(desc) = &opt.description {
+            spans.push(Span::styled(format!(" — {desc}"), theme.muted()));
+        }
+        let mut line = Line::from(spans);
+        if focused {
+            line = line.style(theme.tree_selected_row());
+        }
+        lines.push(line);
+    }
+
+    if req.allow_custom_input {
+        let custom_idx = req.options.len();
+        let focused = draft.custom_mode || draft.cursor == custom_idx;
+        let pointer = if focused { "▶ " } else { "  " };
+        let body = if draft.custom_mode {
+            format!("Custom answer: {}▏", draft.custom_input)
+        } else if draft.custom_input.is_empty() {
+            "[Type a custom response...]".to_owned()
+        } else {
+            format!("Custom answer: {}", draft.custom_input)
+        };
+        let mut line = Line::from(vec![
+            Span::styled(pointer.to_owned(), theme.brand_title()),
+            Span::styled("✎ ".to_owned(), theme.info_style()),
+            Span::styled(body, theme.info_style()),
+        ]);
+        if focused {
+            line = line.style(theme.tree_selected_row());
+        }
+        lines.push(line);
+    }
+}
+
+fn build_question_footer_hints(
+    req: &AskUserRequest,
+    draft: &QuestionModalDraft,
+    theme: Theme,
+) -> Line<'static> {
+    if draft.custom_mode {
+        return Line::from(vec![
+            Span::styled("[Type] Answer  ".to_owned(), theme.info_style()),
+            Span::styled("[Enter] Submit  ".to_owned(), theme.action_approve()),
+            Span::styled("[Esc] Back/Cancel".to_owned(), theme.action_deny()),
+        ]);
+    }
+    let mut spans = vec![Span::styled(
+        "[↑/↓ j/k] Move  ".to_owned(),
+        theme.info_style(),
+    )];
+    if req.multi_select {
+        spans.push(Span::styled(
+            "[Space/1-9] Toggle  ".to_owned(),
+            theme.branch_style(),
+        ));
+    } else if !req.options.is_empty() {
+        spans.push(Span::styled(
+            "[1-9] Pick  ".to_owned(),
+            theme.branch_style(),
+        ));
+    }
+    if req.allow_custom_input {
+        spans.push(Span::styled("[c] Custom  ".to_owned(), theme.info_style()));
+    }
+    spans.push(Span::styled(
+        "[Enter] Submit  ".to_owned(),
+        theme.action_approve(),
+    ));
+    spans.push(Span::styled("[Esc] Cancel".to_owned(), theme.action_deny()));
+    Line::from(spans)
+}
+
 fn render_tree_modal(modal: &TreeModalState, theme: Theme, area: Rect, frame: &mut Frame<'_>) {
     frame.render_widget(Clear, area);
 
@@ -780,6 +960,7 @@ fn build_status_segments(state: &TuiState) -> Vec<Vec<Span<'static>>> {
             format!("{} run#{iteration}", state.spinner_glyph())
         }
         TurnPhase::AwaitingApproval => "approval".to_owned(),
+        TurnPhase::AwaitingQuestion => "question".to_owned(),
         TurnPhase::SelectingTree => "tree".to_owned(),
     };
     let phase_style = if state.is_streaming() {
@@ -1316,5 +1497,56 @@ mod tests {
         let toggled = buffer_text(terminal.backend());
         assert!(toggled.contains("Restore: [ ]"));
         assert!(toggled.contains("[Enter] Restore Safety"));
+    }
+
+    #[tokio::test]
+    async fn ask_user_modal_renders_cleanly_in_inline_test_backend() {
+        use orangeagent_harness::{AskUserBroker, AskUserId, AskUserRequest, QuestionOption};
+
+        let (broker, mut rx) = AskUserBroker::channel();
+        let req_fut = tokio::spawn(async move {
+            broker
+                .ask(
+                    AskUserRequest {
+                        id: AskUserId(0),
+                        turn_id: "t1".into(),
+                        call_id: "c1".into(),
+                        question: "Select target database engine?".into(),
+                        options: vec![
+                            QuestionOption::new("SQLite").with_description("Local WAL file"),
+                            QuestionOption::new("PostgreSQL").with_description("Shared server"),
+                        ],
+                        multi_select: true,
+                        allow_custom_input: true,
+                    },
+                    tokio_util::sync::CancellationToken::new(),
+                )
+                .await
+        });
+
+        let pending = rx.recv().await.expect("pending question");
+        let mut state = TuiState::with_theme("claude-sonnet-4-6", "/ws", None, Theme::truecolor());
+        state.push_question(pending);
+        state.on_key_event(KeyEvent::from(KeyCode::Char(' ')));
+
+        let mut terminal = Terminal::with_options(
+            TestBackend::new(96, 16),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Inline(12),
+            },
+        )
+        .expect("inline terminal");
+        terminal
+            .draw(|frame| render_frame(&state, frame))
+            .expect("draw question modal");
+        let rendered = buffer_text(terminal.backend());
+        assert!(rendered.contains("Question #1 [Multi]"));
+        assert!(rendered.contains("Select target database engine?"));
+        assert!(rendered.contains("[✓] [1] SQLite"));
+        assert!(rendered.contains("question"));
+        assert!(rendered.contains("[Space/1-9] Toggle"));
+
+        state.on_key_event(KeyEvent::from(KeyCode::Esc));
+        let _ = req_fut.await.expect("join");
     }
 }

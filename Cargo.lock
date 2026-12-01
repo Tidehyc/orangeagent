@@ -1160,16 +1160,19 @@ name = "orangeagent-harness"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures",
  "globset",
  "grep-regex",
  "grep-searcher",
  "ignore",
  "nix",
+ "orangeagent-ai",
  "orangeagent-core",
  "serde",
  "serde_json",
  "similar",
  "tempfile",
+ "thiserror",
  "tokio",
  "tokio-util",
 ]

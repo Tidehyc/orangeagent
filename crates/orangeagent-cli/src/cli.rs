@@ -35,6 +35,10 @@ pub struct TuiArgs {
     #[arg(short, long, env = "ORANGEAGENT_MODEL", default_value = "gpt-4o-mini")]
     pub model: String,
 
+    /// Optional lighter/faster model used for read-only exploration subagents.
+    #[arg(long, env = "ORANGEAGENT_EXPLORE_MODEL")]
+    pub explore_model: Option<String>,
+
     /// OpenAI Chat Completions compatible base URL.
     #[arg(
         long,
@@ -93,6 +97,10 @@ pub struct RunArgs {
     /// Model name passed to the provider.
     #[arg(short, long, env = "ORANGEAGENT_MODEL", default_value = "gpt-4o-mini")]
     pub model: String,
+
+    /// Optional lighter/faster model used for read-only exploration subagents.
+    #[arg(long, env = "ORANGEAGENT_EXPLORE_MODEL")]
+    pub explore_model: Option<String>,
 
     /// OpenAI Chat Completions compatible base URL.
     #[arg(

@@ -342,6 +342,8 @@ pub fn tool_icon(name: &str) -> &'static str {
         "edit" => "✎",
         "write" => "+",
         "glob" | "grep" => "⌕",
+        "subagent" => "◈",
+        "ask_user" => "?",
         _ => "◆",
     }
 }
@@ -439,6 +441,8 @@ mod tests {
         assert_eq!(tool_icon("edit"), "✎");
         assert_eq!(tool_icon("write"), "+");
         assert_eq!(tool_icon("grep"), "⌕");
+        assert_eq!(tool_icon("subagent"), "◈");
+        assert_eq!(tool_icon("ask_user"), "?");
         assert_eq!(tool_icon("custom"), "◆");
         assert_eq!(format_elapsed(Duration::from_millis(4320)), "4.3s");
         assert_eq!(format_elapsed(Duration::from_secs(65)), "1m05s");

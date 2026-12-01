@@ -5,13 +5,16 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use orangeagent_ai::{
-    LlmProvider, Message, OpenAiChatConfig, OpenAiChatProvider, ProviderFamily, Role, TokenUsage,
-    VcrProvider,
+    LlmProvider, Message, ModelTarget, OpenAiChatConfig, OpenAiChatProvider, ProviderFamily, Role,
+    RoleModelProfile, TokenUsage, VcrProvider,
 };
 use orangeagent_core::{
     AgentLoop, CompositeHook, LoopConfig, SteerQueue, ToolRegistry, TurnOutcome,
 };
-use orangeagent_harness::{WorkspaceContext, register_core_tools};
+use orangeagent_harness::{
+    AskUserBroker, AskUserTool, ChannelSubagentSink, SubagentRuntimeConfig, SubagentTool,
+    WorkspaceContext, WorktreeManager, register_agent_tools, register_core_tools,
+};
 use orangeagent_spine::JsonlSessionStore;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -63,6 +66,22 @@ where
     let mut registry = ToolRegistry::new();
     register_core_tools(&mut registry, workspace.clone());
 
+    let steer = SteerQueue::new();
+    let bg_cancel = cancel.child_token();
+    let profile = build_role_model_profile(&args.model, args.explore_model.as_deref());
+    let wt_manager = Arc::new(WorktreeManager::with_defaults(workspace.root()));
+    let bg_sink = Arc::new(ChannelSubagentSink::new(2, Some(steer.clone()), None));
+    let subagent = SubagentTool::new(
+        SubagentRuntimeConfig::new(workspace.clone(), Arc::clone(&provider), profile)
+            .with_worktree_manager(wt_manager)
+            .with_background_sink(bg_sink)
+            .with_background_cancel(bg_cancel.clone()),
+    );
+    let ask_user = AskUserTool::new(AskUserBroker::non_interactive(
+        "orangeagent run is non-interactive",
+    ));
+    register_agent_tools(&mut registry, subagent, ask_user);
+
     let mut session_store = match &args.session {
         Some(path) => Some(open_session_store(path, workspace.root())?),
         None => None,
@@ -87,7 +106,6 @@ where
     config.max_iterations = args.max_iterations.max(1);
 
     let agent = AgentLoop::new(provider, registry, CompositeHook::new(), config);
-    let steer = SteerQueue::new();
 
     let mode = if args.json {
         OutputMode::JsonLines
@@ -101,6 +119,7 @@ where
     let outcome = agent
         .run_turn(turn_id, &mut messages, &steer, Some(&event_tx), cancel)
         .await;
+    bg_cancel.cancel();
 
     // Close channel so renderer flushes and exits cleanly.
     drop(event_tx);
@@ -135,6 +154,23 @@ pub fn exit_code_for_outcome(outcome: &TurnOutcome) -> ExitCode {
         TurnOutcome::Completed { .. } => ExitCode::SUCCESS,
         TurnOutcome::Interrupted { .. } => ExitCode::from(130),
         TurnOutcome::Failed { .. } => ExitCode::FAILURE,
+    }
+}
+
+pub(crate) fn build_role_model_profile(
+    main_model: &str,
+    explore_model: Option<&str>,
+) -> RoleModelProfile {
+    let main = ModelTarget::new(ProviderFamily::OpenAiChat, main_model);
+    let explore_subagent = explore_model
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(|m| ModelTarget::new(ProviderFamily::OpenAiChat, m));
+    RoleModelProfile {
+        main,
+        explore_subagent,
+        compactor: None,
+        fallbacks: Vec::new(),
     }
 }
 
@@ -285,6 +321,7 @@ mod tests {
             prompt: "fix the bug in calc.rs".into(),
             workspace: workspace.to_path_buf(),
             model: "test-model".into(),
+            explore_model: None,
             base_url: "http://localhost:0/v1".into(),
             api_key: None,
             system: None,
@@ -667,5 +704,63 @@ mod tests {
                 "Turn 2 follow-up answer.",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn headless_run_handles_ask_user_without_hanging() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cassette_path = dir.path().join("ask_user_headless.jsonl");
+
+        VcrCassette {
+            interactions: vec![
+                interaction_with_events(vec![
+                    StreamEvent::ToolCallStart {
+                        index: 0,
+                        id: "call_ask".into(),
+                        name: "ask_user".into(),
+                    },
+                    StreamEvent::ToolCallArgsDelta {
+                        index: 0,
+                        json_fragment: json!({
+                            "question": "Pick database?",
+                            "options": [{ "label": "SQLite" }, { "label": "Postgres" }]
+                        })
+                        .to_string(),
+                    },
+                    StreamEvent::Done {
+                        reason: FinishReason::ToolCalls,
+                    },
+                ]),
+                interaction_with_events(vec![
+                    StreamEvent::TextDelta {
+                        text: "ask_user was unavailable in headless mode; defaulted to SQLite."
+                            .into(),
+                    },
+                    StreamEvent::Done {
+                        reason: FinishReason::Stop,
+                    },
+                ]),
+            ],
+        }
+        .save_jsonl(&cassette_path)
+        .expect("save cassette");
+
+        let mut args = base_args(dir.path(), &cassette_path);
+        args.prompt = "Configure storage".into();
+        let stdout = SharedBuf::default();
+        let report = execute_run(
+            &args,
+            stdout.clone(),
+            SharedBuf::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("execute_run");
+
+        assert!(matches!(report.outcome, TurnOutcome::Completed { .. }));
+        let jsonl = stdout.as_text();
+        assert!(jsonl.contains("\"name\":\"ask_user\""));
+        assert!(jsonl.contains("\"is_error\":true"));
+        assert!(jsonl.contains("non-interactive"));
     }
 }

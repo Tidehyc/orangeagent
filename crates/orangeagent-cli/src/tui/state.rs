@@ -1,9 +1,10 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use orangeagent_ai::{CostBreakdown, PricingCatalog, TokenUsage};
 use orangeagent_core::{AgentEvent, TurnOutcome};
+use orangeagent_harness::{AskUserAnswer, AskUserRequest, PendingQuestion};
 use orangeagent_sandbox::{ApprovalDecision, ApprovalRequest, PendingApproval};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -19,7 +20,30 @@ pub enum TurnPhase {
     Idle,
     Streaming { turn_id: String, iteration: usize },
     AwaitingApproval,
+    AwaitingQuestion,
     SelectingTree,
+}
+
+/// Interactive draft state for the active [`AskUserRequest`] modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionModalDraft {
+    pub cursor: usize,
+    pub selected: BTreeSet<usize>,
+    pub custom_mode: bool,
+    pub custom_input: String,
+    pub custom_cursor: usize,
+}
+
+impl QuestionModalDraft {
+    fn for_request(req: &AskUserRequest) -> Self {
+        Self {
+            cursor: 0,
+            selected: BTreeSet::new(),
+            custom_mode: req.options.is_empty() && req.allow_custom_input,
+            custom_input: String::new(),
+            custom_cursor: 0,
+        }
+    }
 }
 
 /// Interactive state for the `/tree` & `/branch` session tree selector modal.
@@ -137,6 +161,8 @@ pub struct TuiState {
     pub tool_cards: Vec<ToolCard>,
     pub tools_expanded: bool,
     pending_approvals: VecDeque<PendingApproval>,
+    pending_questions: VecDeque<PendingQuestion>,
+    question_draft: Option<QuestionModalDraft>,
     tree_modal: Option<TreeModalState>,
     pub active_leaf_id: Option<String>,
     pub shadow_git_enabled: bool,
@@ -181,6 +207,8 @@ impl TuiState {
             tool_cards: Vec::new(),
             tools_expanded: false,
             pending_approvals: VecDeque::new(),
+            pending_questions: VecDeque::new(),
+            question_draft: None,
             tree_modal: None,
             active_leaf_id: None,
             shadow_git_enabled: false,
@@ -235,6 +263,24 @@ impl TuiState {
         self.pending_approvals.len()
     }
 
+    pub fn current_question(&self) -> Option<&AskUserRequest> {
+        self.pending_questions.front().map(|q| &q.request)
+    }
+
+    pub fn question_draft(&self) -> Option<&QuestionModalDraft> {
+        self.question_draft.as_ref()
+    }
+
+    pub fn pending_question_count(&self) -> usize {
+        self.pending_questions.len()
+    }
+
+    pub fn has_active_modal(&self) -> bool {
+        !self.pending_approvals.is_empty()
+            || !self.pending_questions.is_empty()
+            || self.tree_modal.is_some()
+    }
+
     pub fn set_active_leaf(&mut self, leaf_id: Option<String>) {
         self.active_leaf_id = leaf_id;
     }
@@ -273,10 +319,8 @@ impl TuiState {
                 .get(selected)
                 .is_some_and(|n| n.resolved_checkpoint_sha.is_some());
 
-        if !matches!(self.phase, TurnPhase::SelectingTree) {
-            self.suspended_phase = Some(self.phase.clone());
-            self.phase = TurnPhase::SelectingTree;
-        }
+        self.capture_suspended_phase();
+        self.phase = TurnPhase::SelectingTree;
         self.tree_modal = Some(TreeModalState {
             view_mode,
             compact_nodes,
@@ -289,10 +333,8 @@ impl TuiState {
 
     /// Enqueue a [`PendingApproval`] from `ApprovalBroker` and display the modal.
     pub fn push_approval(&mut self, pending: PendingApproval) {
-        if self.pending_approvals.is_empty() && !matches!(self.phase, TurnPhase::AwaitingApproval) {
-            self.suspended_phase = Some(self.phase.clone());
-            self.phase = TurnPhase::AwaitingApproval;
-        }
+        self.capture_suspended_phase();
+        self.phase = TurnPhase::AwaitingApproval;
         self.pending_approvals.push_back(pending);
     }
 
@@ -325,11 +367,69 @@ impl TuiState {
             .push(Line::from(Span::styled(label, style)));
 
         let _ = pending.respond(decision);
+        self.restore_phase_after_modal();
+        true
+    }
 
+    /// Enqueue a [`PendingQuestion`] from `AskUserBroker` and display the question modal.
+    pub fn push_question(&mut self, pending: PendingQuestion) {
+        self.capture_suspended_phase();
+        if self.pending_questions.is_empty() {
+            self.question_draft = Some(QuestionModalDraft::for_request(&pending.request));
+        }
+        self.pending_questions.push_back(pending);
         if self.pending_approvals.is_empty() {
+            self.phase = TurnPhase::AwaitingQuestion;
+        }
+    }
+
+    /// Resolve the front pending question with `answer`, returning `true` if one existed.
+    pub fn resolve_current_question(&mut self, answer: AskUserAnswer) -> bool {
+        let Some(pending) = self.pending_questions.pop_front() else {
+            return false;
+        };
+
+        let summary = format_question_resolution(&pending.request.question, &answer);
+        let style = if answer.cancelled {
+            self.theme.warning_style()
+        } else {
+            self.theme.success_style()
+        };
+        self.pending_scrollback
+            .push(Line::from(Span::styled(summary, style)));
+
+        let _ = pending.respond(answer);
+        self.question_draft = self
+            .pending_questions
+            .front()
+            .map(|next| QuestionModalDraft::for_request(&next.request));
+        self.restore_phase_after_modal();
+        true
+    }
+
+    fn capture_suspended_phase(&mut self) {
+        if self.suspended_phase.is_none()
+            && !matches!(
+                self.phase,
+                TurnPhase::AwaitingApproval
+                    | TurnPhase::AwaitingQuestion
+                    | TurnPhase::SelectingTree
+            )
+        {
+            self.suspended_phase = Some(self.phase.clone());
+        }
+    }
+
+    fn restore_phase_after_modal(&mut self) {
+        if !self.pending_approvals.is_empty() {
+            self.phase = TurnPhase::AwaitingApproval;
+        } else if !self.pending_questions.is_empty() {
+            self.phase = TurnPhase::AwaitingQuestion;
+        } else if self.tree_modal.is_some() {
+            self.phase = TurnPhase::SelectingTree;
+        } else {
             self.phase = self.suspended_phase.take().unwrap_or(TurnPhase::Idle);
         }
-        true
     }
 
     /// Process an [`AgentEvent`] emitted by `AgentLoop`.
@@ -347,10 +447,10 @@ impl TuiState {
                     turn_id,
                     iteration: 1,
                 };
-                if self.pending_approvals.is_empty() {
-                    self.phase = next_phase;
-                } else {
+                if self.has_active_modal() {
                     self.suspended_phase = Some(next_phase);
+                } else {
+                    self.phase = next_phase;
                 }
             }
             AgentEvent::IterationStarted { iteration } => {
@@ -489,10 +589,10 @@ impl TuiState {
         self.pending_scrollback.push(footer);
         self.pending_scrollback.push(Line::from(""));
 
-        if self.pending_approvals.is_empty() {
-            self.phase = TurnPhase::Idle;
-        } else {
+        if self.has_active_modal() {
             self.suspended_phase = Some(TurnPhase::Idle);
+        } else {
+            self.phase = TurnPhase::Idle;
         }
     }
 
@@ -500,6 +600,9 @@ impl TuiState {
     pub fn on_key_event(&mut self, key: KeyEvent) -> TuiAction {
         if let Some(req) = self.current_approval().cloned() {
             return self.handle_approval_key(key, &req);
+        }
+        if let Some(req) = self.current_question().cloned() {
+            return self.handle_question_key(key, &req);
         }
         if self.tree_modal.is_some() {
             return self.handle_tree_key(key);
@@ -649,12 +752,188 @@ impl TuiState {
         TuiAction::None
     }
 
+    fn handle_question_key(&mut self, key: KeyEvent, req: &AskUserRequest) -> TuiAction {
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c' | 'C'))
+        {
+            self.resolve_current_question(AskUserAnswer::cancelled());
+            return if self.is_streaming() {
+                TuiAction::CancelTurn
+            } else {
+                TuiAction::None
+            };
+        }
+
+        let in_custom = self.question_draft.as_ref().is_some_and(|d| d.custom_mode);
+        if in_custom {
+            self.handle_question_custom_key(key, req)
+        } else {
+            self.handle_question_option_key(key, req)
+        }
+    }
+
+    fn handle_question_custom_key(&mut self, key: KeyEvent, req: &AskUserRequest) -> TuiAction {
+        match key.code {
+            KeyCode::Esc => {
+                if !req.options.is_empty()
+                    && let Some(draft) = self.question_draft.as_mut()
+                {
+                    draft.custom_mode = false;
+                    return TuiAction::None;
+                }
+                self.resolve_current_question(AskUserAnswer::cancelled());
+            }
+            KeyCode::Enter => {
+                let Some(draft) = self.question_draft.as_ref() else {
+                    return TuiAction::None;
+                };
+                let custom_text = draft.custom_input.trim().to_owned();
+                let selected: Vec<String> = if req.multi_select {
+                    draft
+                        .selected
+                        .iter()
+                        .filter_map(|&idx| req.options.get(idx).map(|o| o.label.clone()))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if custom_text.is_empty() && selected.is_empty() {
+                    self.status_notice = Some("Type an answer or press Esc to cancel.".to_owned());
+                    return TuiAction::None;
+                }
+                let answer = AskUserAnswer {
+                    selected,
+                    custom_text: (!custom_text.is_empty()).then_some(custom_text),
+                    cancelled: false,
+                };
+                self.resolve_current_question(answer);
+            }
+            KeyCode::Backspace => {
+                if let Some(draft) = self.question_draft.as_mut()
+                    && draft.custom_cursor > 0
+                {
+                    let idx = char_to_byte_idx(&draft.custom_input, draft.custom_cursor - 1);
+                    let end = char_to_byte_idx(&draft.custom_input, draft.custom_cursor);
+                    draft.custom_input.drain(idx..end);
+                    draft.custom_cursor -= 1;
+                }
+            }
+            KeyCode::Left => {
+                if let Some(draft) = self.question_draft.as_mut() {
+                    draft.custom_cursor = draft.custom_cursor.saturating_sub(1);
+                }
+            }
+            KeyCode::Right => {
+                if let Some(draft) = self.question_draft.as_mut() {
+                    let max_chars = draft.custom_input.chars().count();
+                    draft.custom_cursor = (draft.custom_cursor + 1).min(max_chars);
+                }
+            }
+            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(draft) = self.question_draft.as_mut() {
+                    let byte_idx = char_to_byte_idx(&draft.custom_input, draft.custom_cursor);
+                    draft.custom_input.insert(byte_idx, ch);
+                    draft.custom_cursor += 1;
+                }
+            }
+            _ => {}
+        }
+        TuiAction::None
+    }
+
+    fn handle_question_option_key(&mut self, key: KeyEvent, req: &AskUserRequest) -> TuiAction {
+        let row_count = req.options.len() + usize::from(req.allow_custom_input);
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(draft) = self.question_draft.as_mut() {
+                    draft.cursor = draft.cursor.saturating_sub(1);
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some(draft) = self.question_draft.as_mut()
+                    && row_count > 0
+                {
+                    draft.cursor = (draft.cursor + 1).min(row_count - 1);
+                }
+            }
+            KeyCode::Char(' ') => {
+                if let Some(draft) = self.question_draft.as_mut() {
+                    if req.allow_custom_input && draft.cursor == req.options.len() {
+                        draft.custom_mode = true;
+                    } else if req.multi_select
+                        && draft.cursor < req.options.len()
+                        && !draft.selected.remove(&draft.cursor)
+                    {
+                        draft.selected.insert(draft.cursor);
+                    }
+                }
+            }
+            KeyCode::Char('c' | 'C') if req.allow_custom_input => {
+                if let Some(draft) = self.question_draft.as_mut() {
+                    draft.custom_mode = true;
+                }
+            }
+            KeyCode::Char(digit @ '1'..='9') => {
+                let idx = (digit as usize) - ('1' as usize);
+                if let Some(opt) = req.options.get(idx) {
+                    if req.multi_select {
+                        if let Some(draft) = self.question_draft.as_mut() {
+                            draft.cursor = idx;
+                            if !draft.selected.remove(&idx) {
+                                draft.selected.insert(idx);
+                            }
+                        }
+                    } else {
+                        self.resolve_current_question(AskUserAnswer::single(opt.label.clone()));
+                    }
+                }
+            }
+            KeyCode::Enter => {
+                let Some(draft) = self.question_draft.as_mut() else {
+                    return TuiAction::None;
+                };
+                if req.allow_custom_input && draft.cursor == req.options.len() {
+                    draft.custom_mode = true;
+                    return TuiAction::None;
+                }
+                if !req.multi_select {
+                    if let Some(opt) = req.options.get(draft.cursor) {
+                        self.resolve_current_question(AskUserAnswer::single(opt.label.clone()));
+                    }
+                    return TuiAction::None;
+                }
+                let mut chosen: Vec<String> = draft
+                    .selected
+                    .iter()
+                    .filter_map(|&idx| req.options.get(idx).map(|o| o.label.clone()))
+                    .collect();
+                if chosen.is_empty()
+                    && let Some(opt) = req.options.get(draft.cursor)
+                {
+                    chosen.push(opt.label.clone());
+                }
+                let custom = draft.custom_input.trim().to_owned();
+                let answer = AskUserAnswer {
+                    selected: chosen,
+                    custom_text: (!custom.is_empty()).then_some(custom),
+                    cancelled: false,
+                };
+                self.resolve_current_question(answer);
+            }
+            KeyCode::Esc => {
+                self.resolve_current_question(AskUserAnswer::cancelled());
+            }
+            _ => {}
+        }
+        TuiAction::None
+    }
+
     fn handle_tree_key(&mut self, key: KeyEvent) -> TuiAction {
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('c' | 'C'))
         {
             self.tree_modal = None;
-            self.phase = self.suspended_phase.take().unwrap_or(TurnPhase::Idle);
+            self.restore_phase_after_modal();
             return TuiAction::None;
         }
 
@@ -692,7 +971,7 @@ impl TuiState {
                 let Some(modal) = self.tree_modal.take() else {
                     return TuiAction::None;
                 };
-                self.phase = self.suspended_phase.take().unwrap_or(TurnPhase::Idle);
+                self.restore_phase_after_modal();
                 let Some(node) = modal.selected_node().cloned() else {
                     return TuiAction::None;
                 };
@@ -709,7 +988,7 @@ impl TuiState {
             }
             KeyCode::Esc | KeyCode::Char('q' | 'Q') => {
                 self.tree_modal = None;
-                self.phase = self.suspended_phase.take().unwrap_or(TurnPhase::Idle);
+                self.restore_phase_after_modal();
                 TuiAction::None
             }
             _ => TuiAction::None,
@@ -883,6 +1162,18 @@ fn looks_like_entry_id(token: &str) -> bool {
     !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
 }
 
+fn format_question_resolution(question: &str, answer: &AskUserAnswer) -> String {
+    let q_short = truncate_chars(question, 48);
+    if answer.cancelled {
+        return format!("[question] dismissed: {q_short}");
+    }
+    let mut parts = answer.selected.clone();
+    if let Some(custom) = &answer.custom_text {
+        parts.push(format!("custom:{custom}"));
+    }
+    format!("[question] {q_short} -> {}", parts.join(", "))
+}
+
 fn format_turn_footer(
     outcome: &TurnOutcome,
     pricing: &PricingCatalog,
@@ -952,6 +1243,22 @@ fn summarize_tool_args(name: &str, args: &serde_json::Value) -> String {
             .get("pattern")
             .and_then(serde_json::Value::as_str)
             .map_or_else(String::new, |p| truncate_chars(p, 40)),
+        "subagent" => {
+            let mode = args
+                .get("mode")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("read_only");
+            let text = args
+                .get("label")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| args.get("task").and_then(serde_json::Value::as_str))
+                .unwrap_or("");
+            format!("[{mode}] {}", truncate_chars(text, 34))
+        }
+        "ask_user" => args
+            .get("question")
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(String::new, |q| truncate_chars(q, 44)),
         _ => truncate_chars(&args.to_string(), 40),
     }
 }
@@ -1241,6 +1548,93 @@ mod tests {
                 .status_notice
                 .as_deref()
                 .is_some_and(|n| n.contains("Cannot open /tree"))
+        );
+    }
+
+    fn spawn_test_question(
+        broker: orangeagent_harness::AskUserBroker,
+        question: &str,
+        options: Vec<&str>,
+        multi_select: bool,
+        allow_custom_input: bool,
+    ) -> tokio::task::JoinHandle<orangeagent_harness::AskUserOutcome> {
+        use orangeagent_harness::{AskUserId, QuestionOption};
+
+        let q = question.to_owned();
+        let opts = options.into_iter().map(QuestionOption::new).collect();
+        tokio::spawn(async move {
+            broker
+                .ask(
+                    AskUserRequest {
+                        id: AskUserId(0),
+                        turn_id: "t1".into(),
+                        call_id: "c1".into(),
+                        question: q,
+                        options: opts,
+                        multi_select,
+                        allow_custom_input,
+                    },
+                    CancellationToken::new(),
+                )
+                .await
+        })
+    }
+
+    #[tokio::test]
+    async fn ask_user_modal_single_select_multi_select_custom_and_escape() {
+        use orangeagent_harness::{AskUserBroker, AskUserOutcome};
+
+        let (broker, mut rx) = AskUserBroker::channel();
+        let mut state = TuiState::new("claude-sonnet-4-6", "/ws", None);
+
+        // 1. Single-select via number shortcut '2'
+        let h1 = spawn_test_question(broker.clone(), "Target?", vec!["Rust", "Go"], false, true);
+        state.push_question(rx.recv().await.expect("q1"));
+        assert_eq!(state.phase, TurnPhase::AwaitingQuestion);
+        state.on_key_event(KeyEvent::from(KeyCode::Char('2')));
+        assert_eq!(state.phase, TurnPhase::Idle);
+        assert_eq!(
+            h1.await.expect("h1"),
+            AskUserOutcome::Answered(AskUserAnswer::single("Go"))
+        );
+
+        // 2. Multi-select via Space + Enter
+        let h2 = spawn_test_question(
+            broker.clone(),
+            "Checks?",
+            vec!["fmt", "clippy", "test"],
+            true,
+            true,
+        );
+        state.push_question(rx.recv().await.expect("q2"));
+        state.on_key_event(KeyEvent::from(KeyCode::Char(' ')));
+        state.on_key_event(KeyEvent::from(KeyCode::Down));
+        state.on_key_event(KeyEvent::from(KeyCode::Down));
+        state.on_key_event(KeyEvent::from(KeyCode::Char(' ')));
+        state.on_key_event(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(
+            h2.await.expect("h2"),
+            AskUserOutcome::Answered(AskUserAnswer::multi(vec!["fmt".into(), "test".into()]))
+        );
+
+        // 3. Custom text mode + Esc fallback
+        let h3 = spawn_test_question(broker.clone(), "Name?", vec![], false, true);
+        state.push_question(rx.recv().await.expect("q3"));
+        for ch in "auth_v2".chars() {
+            state.on_key_event(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        state.on_key_event(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(
+            h3.await.expect("h3"),
+            AskUserOutcome::Answered(AskUserAnswer::custom("auth_v2"))
+        );
+
+        let h4 = spawn_test_question(broker, "Continue?", vec!["Yes"], false, false);
+        state.push_question(rx.recv().await.expect("q4"));
+        state.on_key_event(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(
+            h4.await.expect("h4"),
+            AskUserOutcome::Answered(AskUserAnswer::cancelled())
         );
     }
 }

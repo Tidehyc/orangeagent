@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io::{self, Stdout};
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,8 +12,13 @@ use orangeagent_ai::{LlmProvider, Message};
 use orangeagent_core::{
     AgentEvent, AgentLoop, CompositeHook, LoopConfig, SteerQueue, ToolRegistry, TurnOutcome,
 };
-use orangeagent_harness::{WorkspaceContext, register_core_tools};
+use orangeagent_harness::{
+    AskUserBroker, AskUserTool, BackgroundSubagentReport, BackgroundSubagentSink, PendingQuestion,
+    SubagentHooksFactory, SubagentRuntimeConfig, SubagentTool, WorkspaceContext, WorktreeManager,
+    register_agent_tools, register_core_tools,
+};
 use orangeagent_sandbox::ApprovalBroker;
+use orangeagent_spine::{OriginPools, PoolConfig};
 use ratatui::backend::CrosstermBackend;
 use ratatui::text::{Line, Span};
 use ratatui::{Terminal, TerminalOptions, Viewport};
@@ -24,8 +30,10 @@ use tokio_util::sync::CancellationToken;
 use crate::approval_hook::ApprovalGuardHook;
 use crate::cli::TuiArgs;
 use crate::runner::{
-    DEFAULT_SYSTEM_PROMPT, build_provider_from_params, make_turn_id, outcome_usage,
+    DEFAULT_SYSTEM_PROMPT, build_provider_from_params, build_role_model_profile, make_turn_id,
+    outcome_usage,
 };
+use crate::subagent_bridge::TuiSubagentSink;
 use crate::tui::state::{TuiAction, TuiState};
 use crate::tui::time_machine::{
     BranchRequest, TimeMachine, TreeViewMode, default_data_dir, extract_tracked_files,
@@ -81,7 +89,14 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
     let session_label = Some(time_machine.session_path().display().to_string());
 
     let (broker, mut approval_rx) = ApprovalBroker::channel();
+    let (ask_broker, mut question_rx) = AskUserBroker::channel();
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<AgentEvent>();
+    let (subagent_tx, mut subagent_rx) = mpsc::unbounded_channel::<BackgroundSubagentReport>();
+    let pools = OriginPools::new(PoolConfig::default());
+    let subagent_sink: Arc<dyn BackgroundSubagentSink> =
+        Arc::new(TuiSubagentSink::new(pools, subagent_tx));
+    let worktree_manager = Arc::new(WorktreeManager::with_defaults(workspace.root()));
+    let bg_subagent_cancel = CancellationToken::new();
     let steer = Arc::new(SteerQueue::new());
 
     let system_prompt = args
@@ -128,9 +143,14 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
             workspace,
             provider,
             broker,
+            ask_broker,
+            worktree_manager,
+            subagent_sink,
+            bg_subagent_cancel,
             steer,
             event_tx,
             model: args.model.clone(),
+            explore_model: args.explore_model.clone(),
             system_prompt,
             max_iterations,
             session_id,
@@ -139,6 +159,8 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
         &mut time_machine,
         &mut event_rx,
         &mut approval_rx,
+        &mut question_rx,
+        &mut subagent_rx,
     )
     .await;
 
@@ -158,14 +180,20 @@ struct EventLoopCtx {
     workspace: WorkspaceContext,
     provider: Arc<dyn LlmProvider>,
     broker: ApprovalBroker,
+    ask_broker: AskUserBroker,
+    worktree_manager: Arc<WorktreeManager>,
+    subagent_sink: Arc<dyn BackgroundSubagentSink>,
+    bg_subagent_cancel: CancellationToken,
     steer: Arc<SteerQueue>,
     event_tx: mpsc::UnboundedSender<AgentEvent>,
     model: String,
+    explore_model: Option<String>,
     system_prompt: String,
     max_iterations: usize,
     session_id: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     state: &mut TuiState,
@@ -174,10 +202,13 @@ async fn run_event_loop(
     time_machine: &mut TimeMachine,
     event_rx: &mut mpsc::UnboundedReceiver<AgentEvent>,
     approval_rx: &mut mpsc::UnboundedReceiver<orangeagent_sandbox::PendingApproval>,
+    question_rx: &mut mpsc::UnboundedReceiver<PendingQuestion>,
+    subagent_rx: &mut mpsc::UnboundedReceiver<BackgroundSubagentReport>,
 ) -> Result<(), String> {
     let mut term_events = EventStream::new();
     let mut active_turn: Option<JoinHandle<TurnCompletion>> = None;
     let mut active_cancel: Option<CancellationToken> = None;
+    let mut pending_bg_reports: VecDeque<BackgroundSubagentReport> = VecDeque::new();
     let mut spinner_interval = tokio::time::interval(Duration::from_millis(100));
     spinner_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -215,6 +246,12 @@ async fn run_event_loop(
             Some(pending) = approval_rx.recv() => {
                 state.push_approval(pending);
             }
+            Some(question) = question_rx.recv() => {
+                state.push_question(question);
+            }
+            Some(report) = subagent_rx.recv() => {
+                on_background_subagent_report(state, &ctx, active_turn.is_some(), &mut pending_bg_reports, report);
+            }
             join_res = await_turn(&mut active_turn), if active_turn.is_some() => {
                 active_cancel = None;
                 while let Ok(ev) = event_rx.try_recv() {
@@ -227,8 +264,75 @@ async fn run_event_loop(
             }
         }
 
+        if active_turn.is_none()
+            && !state.has_active_modal()
+            && let Some(report) = pending_bg_reports.pop_front()
+        {
+            launch_turn(
+                &ctx,
+                messages,
+                time_machine,
+                report.format_for_injection(),
+                &mut active_turn,
+                &mut active_cancel,
+            )
+            .await;
+        }
+
         drain_and_render(terminal, state)?;
     }
+}
+
+fn on_background_subagent_report(
+    state: &mut TuiState,
+    ctx: &EventLoopCtx,
+    turn_active: bool,
+    pending_bg_reports: &mut VecDeque<BackgroundSubagentReport>,
+    report: BackgroundSubagentReport,
+) {
+    let label = report.label.as_deref().unwrap_or(&report.task_id);
+    state.push_scrollback_line(Line::from(Span::styled(
+        format!(
+            "[subagent] {label} {} ({}ms)",
+            report.status, report.elapsed_ms
+        ),
+        if report.is_error {
+            state.theme.warning_style()
+        } else {
+            state.theme.info_style()
+        },
+    )));
+    if turn_active {
+        ctx.steer.push(report.format_for_injection());
+    } else {
+        pending_bg_reports.push_back(report);
+    }
+}
+
+async fn launch_turn(
+    ctx: &EventLoopCtx,
+    messages: &[Message],
+    time_machine: &mut TimeMachine,
+    prompt: String,
+    active_turn: &mut Option<JoinHandle<TurnCompletion>>,
+    active_cancel: &mut Option<CancellationToken>,
+) {
+    let baseline_sha = if time_machine.branch_has_checkpoint() {
+        None
+    } else {
+        time_machine
+            .capture_checkpoint("pre-turn-baseline", Vec::new())
+            .await
+    };
+    let cancel = CancellationToken::new();
+    *active_cancel = Some(cancel.clone());
+    *active_turn = Some(spawn_turn_task(
+        ctx,
+        messages.to_vec(),
+        prompt,
+        baseline_sha,
+        cancel,
+    ));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -246,22 +350,15 @@ async fn handle_tui_action(
         TuiAction::None => {}
         TuiAction::SubmitTurn(prompt) => {
             if active_turn.is_none() {
-                let baseline_sha = if time_machine.branch_has_checkpoint() {
-                    None
-                } else {
-                    time_machine
-                        .capture_checkpoint("pre-turn-baseline", Vec::new())
-                        .await
-                };
-                let cancel = CancellationToken::new();
-                *active_cancel = Some(cancel.clone());
-                *active_turn = Some(spawn_turn_task(
+                launch_turn(
                     ctx,
-                    messages.clone(),
+                    messages,
+                    time_machine,
                     prompt,
-                    baseline_sha,
-                    cancel,
-                ));
+                    active_turn,
+                    active_cancel,
+                )
+                .await;
             }
         }
         TuiAction::SteerTurn(text) => {
@@ -290,6 +387,7 @@ async fn handle_tui_action(
             }
         }
         TuiAction::Quit => {
+            ctx.bg_subagent_cancel.cancel();
             if let Some(cancel) = active_cancel.as_ref() {
                 cancel.cancel();
             }
@@ -435,9 +533,14 @@ fn spawn_turn_task(
     let workspace = ctx.workspace.clone();
     let provider = Arc::clone(&ctx.provider);
     let broker = ctx.broker.clone();
+    let ask_broker = ctx.ask_broker.clone();
+    let worktree_manager = Arc::clone(&ctx.worktree_manager);
+    let subagent_sink = Arc::clone(&ctx.subagent_sink);
+    let bg_subagent_cancel = ctx.bg_subagent_cancel.clone();
     let steer = Arc::clone(&ctx.steer);
     let event_tx = ctx.event_tx.clone();
     let model = ctx.model.clone();
+    let explore_model = ctx.explore_model.clone();
     let system_prompt = ctx.system_prompt.clone();
     let max_iterations = ctx.max_iterations;
     let session_id = ctx.session_id.clone();
@@ -448,6 +551,30 @@ fn spawn_turn_task(
 
         let mut registry = ToolRegistry::new();
         register_core_tools(&mut registry, workspace.clone());
+
+        let hook_session = session_id.clone();
+        let hook_broker = broker.clone();
+        let hooks_factory: SubagentHooksFactory = Arc::new(move |ws_root, child_cancel| {
+            let mut sub_hooks = CompositeHook::new();
+            sub_hooks.push(Arc::new(ApprovalGuardHook::new(
+                hook_session.clone(),
+                ws_root.to_path_buf(),
+                hook_broker.clone(),
+                child_cancel,
+            )));
+            sub_hooks
+        });
+
+        let profile = build_role_model_profile(&model, explore_model.as_deref());
+        let subagent = SubagentTool::new(
+            SubagentRuntimeConfig::new(workspace.clone(), Arc::clone(&provider), profile)
+                .with_worktree_manager(worktree_manager)
+                .with_background_sink(subagent_sink)
+                .with_background_cancel(bg_subagent_cancel)
+                .with_write_hooks_factory(hooks_factory),
+        );
+        let ask_user = AskUserTool::new(ask_broker);
+        register_agent_tools(&mut registry, subagent, ask_user);
 
         let mut hooks = CompositeHook::new();
         hooks.push(Arc::new(ApprovalGuardHook::new(
@@ -595,6 +722,43 @@ mod tests {
         cassette.save_jsonl(cassette_path).expect("save cassette");
     }
 
+    fn build_test_event_loop_ctx(
+        workspace: WorkspaceContext,
+        provider: Arc<dyn LlmProvider>,
+        session_id: String,
+    ) -> (
+        EventLoopCtx,
+        mpsc::UnboundedReceiver<orangeagent_sandbox::PendingApproval>,
+        mpsc::UnboundedReceiver<AgentEvent>,
+    ) {
+        let (broker, approval_rx) = ApprovalBroker::channel();
+        let (ask_broker, _question_rx) = AskUserBroker::channel();
+        let (subagent_tx, _subagent_rx) = mpsc::unbounded_channel();
+        let subagent_sink: Arc<dyn BackgroundSubagentSink> = Arc::new(TuiSubagentSink::new(
+            OriginPools::new(PoolConfig::default()),
+            subagent_tx,
+        ));
+        let worktree_manager = Arc::new(WorktreeManager::with_defaults(workspace.root()));
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let ctx = EventLoopCtx {
+            workspace,
+            provider,
+            broker,
+            ask_broker,
+            worktree_manager,
+            subagent_sink,
+            bg_subagent_cancel: CancellationToken::new(),
+            steer: Arc::new(SteerQueue::new()),
+            event_tx,
+            model: "claude-sonnet-4-6".into(),
+            explore_model: None,
+            system_prompt: DEFAULT_SYSTEM_PROMPT.into(),
+            max_iterations: 10,
+            session_id,
+        };
+        (ctx, approval_rx, event_rx)
+    }
+
     #[tokio::test]
     async fn offline_vcr_turn_with_approval_hook_renders_into_inline_test_backend() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -606,21 +770,8 @@ mod tests {
             VcrProvider::replay_file(ProviderFamily::OpenAiChat, &cassette_path, false)
                 .expect("replay"),
         );
-        let (broker, mut approval_rx) = ApprovalBroker::channel();
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-        let steer = Arc::new(SteerQueue::new());
-
-        let ctx = EventLoopCtx {
-            workspace,
-            provider,
-            broker,
-            steer,
-            event_tx,
-            model: "claude-sonnet-4-6".into(),
-            system_prompt: DEFAULT_SYSTEM_PROMPT.into(),
-            max_iterations: 10,
-            session_id: "tui-e2e".into(),
-        };
+        let (ctx, mut approval_rx, mut event_rx) =
+            build_test_event_loop_ctx(workspace, provider, "tui-e2e".into());
 
         let mut state = TuiState::new("claude-sonnet-4-6", dir.path().display().to_string(), None);
         let mut terminal = Terminal::with_options(
@@ -815,26 +966,12 @@ mod tests {
             VcrProvider::replay_file(ProviderFamily::OpenAiChat, &cassette_path, false)
                 .expect("replay"),
         );
-        let (broker, _approval_rx) = ApprovalBroker::channel();
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-        let steer = Arc::new(SteerQueue::new());
-
         let mut tm = TimeMachine::open_for_tui(&ws, None, &data_dir).expect("time machine");
         let mut messages = tm.load_active_messages().expect("msgs");
         let mut state = TuiState::new("claude-sonnet-4-6", ws.display().to_string(), None);
         state.set_shadow_git_enabled(tm.has_shadow_git());
-
-        let ctx = EventLoopCtx {
-            workspace,
-            provider,
-            broker,
-            steer,
-            event_tx,
-            model: "claude-sonnet-4-6".into(),
-            system_prompt: DEFAULT_SYSTEM_PROMPT.into(),
-            max_iterations: 10,
-            session_id: tm.session_id(),
-        };
+        let (ctx, _approval_rx, mut event_rx) =
+            build_test_event_loop_ctx(workspace, provider, tm.session_id());
 
         let base_sha = tm.capture_checkpoint("baseline", Vec::new()).await;
         run_vcr_turn_helper(
