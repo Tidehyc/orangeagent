@@ -1,6 +1,40 @@
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use orangeagent_ai::ProviderFamily;
+
+/// Supported LLM wire protocol families.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum ProviderArg {
+    #[default]
+    OpenaiChat,
+    OpenaiResponses,
+    Anthropic,
+    Gemini,
+}
+
+impl ProviderArg {
+    /// Convert to [`ProviderFamily`].
+    #[must_use]
+    pub fn family(self) -> ProviderFamily {
+        match self {
+            Self::OpenaiChat => ProviderFamily::OpenAiChat,
+            Self::OpenaiResponses => ProviderFamily::OpenAiResponses,
+            Self::Anthropic => ProviderFamily::Anthropic,
+            Self::Gemini => ProviderFamily::Gemini,
+        }
+    }
+
+    /// Default API base URL for this provider family.
+    #[must_use]
+    pub fn default_base_url(self) -> &'static str {
+        match self {
+            Self::OpenaiChat | Self::OpenaiResponses => "https://api.openai.com/v1",
+            Self::Anthropic => "https://api.anthropic.com",
+            Self::Gemini => "https://generativelanguage.googleapis.com/v1beta",
+        }
+    }
+}
 
 /// Pure-Rust Coding Agent & Harness CLI.
 #[derive(Debug, Parser)]
@@ -39,17 +73,21 @@ pub struct TuiArgs {
     #[arg(long, env = "ORANGEAGENT_EXPLORE_MODEL")]
     pub explore_model: Option<String>,
 
-    /// OpenAI Chat Completions compatible base URL.
-    #[arg(
-        long,
-        env = "ORANGEAGENT_BASE_URL",
-        default_value = "https://api.openai.com/v1"
-    )]
-    pub base_url: String,
+    /// LLM wire protocol family (`openai-chat`, `openai-responses`, `anthropic`, `gemini`).
+    #[arg(long, value_enum, env = "ORANGEAGENT_PROVIDER", default_value_t = ProviderArg::OpenaiChat)]
+    pub provider: ProviderArg,
 
-    /// Bearer API key (falls back to `OPENAI_API_KEY` if omitted).
+    /// Provider base URL (defaults to each provider's official endpoint).
+    #[arg(long, env = "ORANGEAGENT_BASE_URL")]
+    pub base_url: Option<String>,
+
+    /// Bearer / provider API key (falls back to `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY`).
     #[arg(long, env = "ORANGEAGENT_API_KEY")]
     pub api_key: Option<String>,
+
+    /// Enable optional post-write LSP diagnostics (`<=300ms` timeout).
+    #[arg(long, env = "ORANGEAGENT_LSP", default_value_t = false)]
+    pub lsp: bool,
 
     /// Optional custom system prompt (overrides the static default prompt).
     #[arg(long)]
@@ -102,17 +140,21 @@ pub struct RunArgs {
     #[arg(long, env = "ORANGEAGENT_EXPLORE_MODEL")]
     pub explore_model: Option<String>,
 
-    /// OpenAI Chat Completions compatible base URL.
-    #[arg(
-        long,
-        env = "ORANGEAGENT_BASE_URL",
-        default_value = "https://api.openai.com/v1"
-    )]
-    pub base_url: String,
+    /// LLM wire protocol family (`openai-chat`, `openai-responses`, `anthropic`, `gemini`).
+    #[arg(long, value_enum, env = "ORANGEAGENT_PROVIDER", default_value_t = ProviderArg::OpenaiChat)]
+    pub provider: ProviderArg,
 
-    /// Bearer API key (falls back to `OPENAI_API_KEY` if omitted).
+    /// Provider base URL (defaults to each provider's official endpoint).
+    #[arg(long, env = "ORANGEAGENT_BASE_URL")]
+    pub base_url: Option<String>,
+
+    /// Bearer / provider API key (falls back to `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY`).
     #[arg(long, env = "ORANGEAGENT_API_KEY")]
     pub api_key: Option<String>,
+
+    /// Enable optional post-write LSP diagnostics (`<=300ms` timeout).
+    #[arg(long, env = "ORANGEAGENT_LSP", default_value_t = false)]
+    pub lsp: bool,
 
     /// Optional custom system prompt (overrides the static default prompt).
     #[arg(long)]
@@ -180,7 +222,41 @@ mod tests {
                 assert_eq!(run.prompt, "hello");
                 assert_eq!(run.model, "gpt-4o");
                 assert_eq!(run.workspace, PathBuf::from("/tmp"));
+                assert_eq!(run.provider, ProviderArg::OpenaiChat);
+                assert!(!run.lsp);
                 assert!(run.json);
+            }
+            None => panic!("expected Run subcommand"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_provider_and_lsp_flags() {
+        let cli = Cli::try_parse_from([
+            "orangeagent",
+            "--provider",
+            "gemini",
+            "--lsp",
+            "-m",
+            "gemini-2.5-pro",
+        ])
+        .expect("parse gemini + lsp flags");
+        assert_eq!(cli.tui.provider, ProviderArg::Gemini);
+        assert_eq!(cli.tui.provider.family(), ProviderFamily::Gemini);
+        assert!(cli.tui.lsp);
+
+        let run_cli = Cli::try_parse_from([
+            "orangeagent",
+            "run",
+            "--provider",
+            "openai-responses",
+            "check",
+        ])
+        .expect("parse run openai-responses");
+        match run_cli.command {
+            Some(Commands::Run(run)) => {
+                assert_eq!(run.provider, ProviderArg::OpenaiResponses);
+                assert_eq!(run.provider.family(), ProviderFamily::OpenAiResponses);
             }
             None => panic!("expected Run subcommand"),
         }

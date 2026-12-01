@@ -5,23 +5,24 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use orangeagent_ai::{
-    LlmProvider, Message, ModelTarget, OpenAiChatConfig, OpenAiChatProvider, ProviderFamily, Role,
-    RoleModelProfile, TokenUsage, VcrProvider,
+    AnthropicConfig, AnthropicProvider, GeminiConfig, GeminiProvider, LlmProvider, Message,
+    ModelTarget, OpenAiChatConfig, OpenAiChatProvider, OpenAiResponsesConfig,
+    OpenAiResponsesProvider, ProviderFamily, Role, RoleModelProfile, TokenUsage, VcrProvider,
 };
 use orangeagent_core::{
     AgentLoop, CompositeHook, LoopConfig, SteerQueue, ToolRegistry, TurnOutcome,
 };
 use orangeagent_harness::{
-    AskUserBroker, AskUserTool, ChannelSubagentSink, DEFAULT_MCP_LAZY_THRESHOLD, McpClientManager,
-    McpConfig, SubagentHooksFactory, SubagentRuntimeConfig, SubagentTool, WorkspaceContext,
-    WorkspaceExtensions, WorktreeManager, register_agent_tools, register_core_tools,
-    register_mcp_tools,
+    AskUserBroker, AskUserTool, ChannelSubagentSink, DEFAULT_MCP_LAZY_THRESHOLD, LspConfig,
+    LspDiagnosticsHook, LspManager, McpClientManager, McpConfig, SubagentHooksFactory,
+    SubagentRuntimeConfig, SubagentTool, WorkspaceContext, WorkspaceExtensions, WorktreeManager,
+    register_agent_tools, register_core_tools, register_mcp_tools,
 };
 use orangeagent_spine::JsonlSessionStore;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::cli::RunArgs;
+use crate::cli::{ProviderArg, RunArgs};
 use crate::render::{OutputMode, render_event_stream};
 
 /// Static, cache-friendly default system prompt.
@@ -44,6 +45,7 @@ pub struct RunReport {
 }
 
 /// Execute a single `orangeagent run` turn end-to-end across all workspace crates.
+#[allow(clippy::too_many_lines)]
 pub async fn execute_run<WOut, WErr>(
     args: &RunArgs,
     stdout: WOut,
@@ -65,7 +67,8 @@ where
     let external_hooks = extensions.hook_runner().map(Arc::new);
 
     let provider = build_provider_from_params(
-        &args.base_url,
+        args.provider,
+        args.base_url.as_deref(),
         args.api_key.as_deref(),
         args.vcr_replay.as_deref(),
         args.vcr_record.as_deref(),
@@ -80,6 +83,7 @@ where
     let steer = SteerQueue::new();
     let bg_cancel = cancel.child_token();
     let subagent = build_run_subagent(
+        args.provider.family(),
         &args.model,
         args.explore_model.as_deref(),
         &workspace,
@@ -119,6 +123,9 @@ where
     let mut hooks = CompositeHook::new();
     if let Some(ext) = external_hooks {
         hooks.push(ext);
+    }
+    if let Some(lsp_mgr) = build_optional_lsp_manager(args.lsp, workspace.root()) {
+        hooks.push(Arc::new(LspDiagnosticsHook::new(lsp_mgr)));
     }
     let agent = AgentLoop::new(provider, registry, hooks, config);
 
@@ -203,7 +210,20 @@ pub(crate) async fn connect_optional_mcp(
     }
 }
 
+pub(crate) fn build_optional_lsp_manager(
+    enabled: bool,
+    workspace_root: &Path,
+) -> Option<Arc<LspManager>> {
+    enabled.then(|| {
+        Arc::new(LspManager::new(LspConfig::default_for_workspace(
+            workspace_root,
+        )))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_run_subagent(
+    family: ProviderFamily,
     model: &str,
     explore_model: Option<&str>,
     workspace: &WorkspaceContext,
@@ -212,7 +232,7 @@ fn build_run_subagent(
     bg_cancel: CancellationToken,
     external_hooks: Option<Arc<orangeagent_harness::ExternalHooksRunner>>,
 ) -> SubagentTool {
-    let profile = build_role_model_profile(model, explore_model);
+    let profile = build_role_model_profile(family, model, explore_model);
     let wt_manager = Arc::new(WorktreeManager::with_defaults(workspace.root()));
     let bg_sink = Arc::new(ChannelSubagentSink::new(2, Some(steer.clone()), None));
     let mut sub_cfg = SubagentRuntimeConfig::new(workspace.clone(), Arc::clone(provider), profile)
@@ -231,14 +251,15 @@ fn build_run_subagent(
 }
 
 pub(crate) fn build_role_model_profile(
+    family: ProviderFamily,
     main_model: &str,
     explore_model: Option<&str>,
 ) -> RoleModelProfile {
-    let main = ModelTarget::new(ProviderFamily::OpenAiChat, main_model);
+    let main = ModelTarget::new(family, main_model);
     let explore_subagent = explore_model
         .map(str::trim)
         .filter(|m| !m.is_empty())
-        .map(|m| ModelTarget::new(ProviderFamily::OpenAiChat, m));
+        .map(|m| ModelTarget::new(family, m));
     RoleModelProfile {
         main,
         explore_subagent,
@@ -248,38 +269,89 @@ pub(crate) fn build_role_model_profile(
 }
 
 pub(crate) fn build_provider_from_params(
-    base_url: &str,
+    provider_arg: ProviderArg,
+    base_url: Option<&str>,
     api_key: Option<&str>,
     vcr_replay: Option<&Path>,
     vcr_record: Option<&Path>,
     vcr_strict_hash: bool,
 ) -> Result<Arc<dyn LlmProvider>, String> {
+    let family = provider_arg.family();
     if let Some(cassette_path) = vcr_replay {
         let provider =
-            VcrProvider::replay_file(ProviderFamily::OpenAiChat, cassette_path, vcr_strict_hash)
-                .map_err(|err| {
-                    format!(
-                        "failed to load VCR cassette `{}`: {err}",
-                        cassette_path.display()
-                    )
-                })?;
+            VcrProvider::replay_file(family, cassette_path, vcr_strict_hash).map_err(|err| {
+                format!(
+                    "failed to load VCR cassette `{}`: {err}",
+                    cassette_path.display()
+                )
+            })?;
         return Ok(Arc::new(provider));
     }
 
-    let resolved_key = api_key
-        .map(ToOwned::to_owned)
-        .or_else(|| std::env::var("OPENAI_API_KEY").ok())
-        .filter(|k| !k.trim().is_empty());
+    let resolved_url = base_url
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| provider_arg.default_base_url());
+    let resolved_key = resolve_api_key(provider_arg, api_key);
 
-    let live = OpenAiChatProvider::new(OpenAiChatConfig::new(base_url, resolved_key))
-        .map_err(|err| format!("failed to initialize OpenAI Chat provider: {err}"))?;
-    let live_arc: Arc<dyn LlmProvider> = Arc::new(live);
+    let live_arc: Arc<dyn LlmProvider> = match provider_arg {
+        ProviderArg::OpenaiChat => {
+            let live =
+                OpenAiChatProvider::new(OpenAiChatConfig::new(resolved_url, resolved_key))
+                    .map_err(|err| format!("failed to initialize OpenAI Chat provider: {err}"))?;
+            Arc::new(live)
+        }
+        ProviderArg::OpenaiResponses => {
+            let key = resolved_key.ok_or_else(|| {
+                "missing API key for OpenAI Responses (set --api-key or OPENAI_API_KEY)".to_string()
+            })?;
+            Arc::new(OpenAiResponsesProvider::new(
+                OpenAiResponsesConfig::new(key).with_base_url(resolved_url),
+            ))
+        }
+        ProviderArg::Anthropic => {
+            let key = resolved_key.ok_or_else(|| {
+                "missing API key for Anthropic (set --api-key or ANTHROPIC_API_KEY)".to_string()
+            })?;
+            let live =
+                AnthropicProvider::new(AnthropicConfig::new(key).with_base_url(resolved_url))
+                    .map_err(|err| format!("failed to initialize Anthropic provider: {err}"))?;
+            Arc::new(live)
+        }
+        ProviderArg::Gemini => {
+            let key = resolved_key.ok_or_else(|| {
+                "missing API key for Gemini (set --api-key or GEMINI_API_KEY)".to_string()
+            })?;
+            Arc::new(GeminiProvider::new(
+                GeminiConfig::new(key).with_base_url(resolved_url),
+            ))
+        }
+    };
 
     if let Some(record_path) = vcr_record {
         Ok(Arc::new(VcrProvider::record(live_arc, record_path)))
     } else {
         Ok(live_arc)
     }
+}
+
+fn resolve_api_key(provider: ProviderArg, explicit: Option<&str>) -> Option<String> {
+    if let Some(key) = explicit.map(str::trim).filter(|k| !k.is_empty()) {
+        return Some(key.to_string());
+    }
+    let env_names: &[&str] = match provider {
+        ProviderArg::OpenaiChat | ProviderArg::OpenaiResponses => &["OPENAI_API_KEY"],
+        ProviderArg::Anthropic => &["ANTHROPIC_API_KEY"],
+        ProviderArg::Gemini => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+    };
+    for name in env_names {
+        if let Ok(val) = std::env::var(name)
+            && !val.trim().is_empty()
+        {
+            return Some(val);
+        }
+    }
+    None
 }
 
 pub(crate) fn open_session_store(
@@ -395,8 +467,10 @@ mod tests {
             workspace: workspace.to_path_buf(),
             model: "test-model".into(),
             explore_model: None,
-            base_url: "http://localhost:0/v1".into(),
+            provider: ProviderArg::OpenaiChat,
+            base_url: Some("http://localhost:0/v1".into()),
             api_key: None,
+            lsp: false,
             system: None,
             max_iterations: 20,
             session: None,

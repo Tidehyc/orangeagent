@@ -8,16 +8,16 @@ use crossterm::event::{Event, EventStream, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use futures::StreamExt as _;
-use orangeagent_ai::{LlmProvider, Message};
+use orangeagent_ai::{LlmProvider, Message, ProviderFamily};
 use orangeagent_core::{
     AgentEvent, AgentLoop, CompositeHook, LoopConfig, SteerQueue, ToolRegistry, TurnOutcome,
 };
 use orangeagent_harness::{
     AskUserBroker, AskUserTool, BackgroundSubagentReport, BackgroundSubagentSink,
-    DEFAULT_MCP_LAZY_THRESHOLD, ExternalHooksRunner, McpClientManager, PendingQuestion,
-    SubagentHooksFactory, SubagentRuntimeConfig, SubagentTool, WorkspaceContext,
-    WorkspaceExtensions, WorktreeManager, register_agent_tools, register_core_tools,
-    register_mcp_tools,
+    DEFAULT_MCP_LAZY_THRESHOLD, ExternalHooksRunner, LspDiagnosticsHook, LspManager,
+    McpClientManager, PendingQuestion, SubagentHooksFactory, SubagentRuntimeConfig, SubagentTool,
+    WorkspaceContext, WorkspaceExtensions, WorktreeManager, register_agent_tools,
+    register_core_tools, register_mcp_tools,
 };
 use orangeagent_sandbox::ApprovalBroker;
 use orangeagent_spine::{OriginPools, PoolConfig};
@@ -32,8 +32,8 @@ use tokio_util::sync::CancellationToken;
 use crate::approval_hook::ApprovalGuardHook;
 use crate::cli::TuiArgs;
 use crate::runner::{
-    DEFAULT_SYSTEM_PROMPT, build_provider_from_params, build_role_model_profile,
-    connect_optional_mcp, make_turn_id, outcome_usage,
+    DEFAULT_SYSTEM_PROMPT, build_optional_lsp_manager, build_provider_from_params,
+    build_role_model_profile, connect_optional_mcp, make_turn_id, outcome_usage,
 };
 use crate::subagent_bridge::TuiSubagentSink;
 use crate::tui::state::{TuiAction, TuiState};
@@ -70,17 +70,20 @@ struct TurnCompletion {
 ///
 /// Strictly avoids Alternate Screen and mouse capture so native terminal
 /// scrollback, search, and text selection continue to work normally.
+#[allow(clippy::too_many_lines)]
 pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
     let workspace = WorkspaceContext::new(&args.workspace)
         .map_err(|err| format!("invalid workspace `{}`: {err}", args.workspace.display()))?;
 
     let provider = build_provider_from_params(
-        &args.base_url,
+        args.provider,
+        args.base_url.as_deref(),
         args.api_key.as_deref(),
         args.vcr_replay.as_deref(),
         args.vcr_record.as_deref(),
         args.vcr_strict_hash,
     )?;
+    let lsp_manager = build_optional_lsp_manager(args.lsp, workspace.root());
 
     let data_dir = args.data_dir.clone().unwrap_or_else(default_data_dir);
     let extensions = WorkspaceExtensions::discover(workspace.root(), Some(&data_dir));
@@ -158,9 +161,11 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
             subagent_sink,
             bg_subagent_cancel,
             external_hooks,
+            lsp_manager,
             mcp_manager,
             steer,
             event_tx,
+            provider_family: args.provider.family(),
             model: args.model.clone(),
             explore_model: args.explore_model.clone(),
             system_prompt,
@@ -238,9 +243,11 @@ struct EventLoopCtx {
     subagent_sink: Arc<dyn BackgroundSubagentSink>,
     bg_subagent_cancel: CancellationToken,
     external_hooks: Option<Arc<ExternalHooksRunner>>,
+    lsp_manager: Option<Arc<LspManager>>,
     mcp_manager: Option<Arc<McpClientManager>>,
     steer: Arc<SteerQueue>,
     event_tx: mpsc::UnboundedSender<AgentEvent>,
+    provider_family: ProviderFamily,
     model: String,
     explore_model: Option<String>,
     system_prompt: String,
@@ -596,9 +603,11 @@ fn spawn_turn_task(
     let subagent_sink = Arc::clone(&ctx.subagent_sink);
     let bg_subagent_cancel = ctx.bg_subagent_cancel.clone();
     let external_hooks = ctx.external_hooks.clone();
+    let lsp_manager = ctx.lsp_manager.clone();
     let mcp_manager = ctx.mcp_manager.clone();
     let steer = Arc::clone(&ctx.steer);
     let event_tx = ctx.event_tx.clone();
+    let provider_family = ctx.provider_family;
     let model = ctx.model.clone();
     let explore_model = ctx.explore_model.clone();
     let system_prompt = ctx.system_prompt.clone();
@@ -629,7 +638,7 @@ fn spawn_turn_task(
             sub_hooks
         });
 
-        let profile = build_role_model_profile(&model, explore_model.as_deref());
+        let profile = build_role_model_profile(provider_family, &model, explore_model.as_deref());
         let subagent = SubagentTool::new(
             SubagentRuntimeConfig::new(workspace.clone(), Arc::clone(&provider), profile)
                 .with_worktree_manager(worktree_manager)
@@ -647,6 +656,9 @@ fn spawn_turn_task(
         let mut hooks = CompositeHook::new();
         if let Some(ext) = external_hooks {
             hooks.push(ext);
+        }
+        if let Some(lsp_mgr) = lsp_manager {
+            hooks.push(Arc::new(LspDiagnosticsHook::new(lsp_mgr)));
         }
         hooks.push(Arc::new(ApprovalGuardHook::new(
             session_id,
@@ -820,9 +832,11 @@ mod tests {
             subagent_sink,
             bg_subagent_cancel: CancellationToken::new(),
             external_hooks: None,
+            lsp_manager: None,
             mcp_manager: None,
             steer: Arc::new(SteerQueue::new()),
             event_tx,
+            provider_family: ProviderFamily::Anthropic,
             model: "claude-sonnet-4-6".into(),
             explore_model: None,
             system_prompt: DEFAULT_SYSTEM_PROMPT.into(),

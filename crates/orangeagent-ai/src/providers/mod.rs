@@ -1,5 +1,7 @@
 pub mod anthropic;
+pub mod gemini;
 pub mod openai_chat;
+pub mod openai_responses;
 
 use std::pin::Pin;
 
@@ -9,7 +11,9 @@ use reqwest::header::{HeaderMap, RETRY_AFTER};
 use tokio_util::sync::CancellationToken;
 
 pub use anthropic::{AnthropicConfig, AnthropicProvider};
+pub use gemini::{GeminiConfig, GeminiProvider};
 pub use openai_chat::{OpenAiChatConfig, OpenAiChatProvider};
+pub use openai_responses::{OpenAiResponsesConfig, OpenAiResponsesProvider};
 
 use crate::{AiError, ProviderFamily, ProviderRequest, StreamEvent};
 

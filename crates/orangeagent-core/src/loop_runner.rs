@@ -567,6 +567,7 @@ impl AgentLoop {
             },
         );
 
+        let args_snapshot = args.clone();
         let tool: Option<Arc<dyn Tool>> = self.registry.get(&call.name);
         let mut output = match tool {
             Some(tool) => {
@@ -588,6 +589,7 @@ impl AgentLoop {
                 tool_name: Some(call.name.clone()),
                 payload: json!({
                     "call_id": call.id,
+                    "arguments": args_snapshot,
                     "content": output.content,
                     "is_error": output.is_error,
                 }),

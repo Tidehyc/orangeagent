@@ -19,8 +19,9 @@ pub use pricing::{
     CostBreakdown, EMBEDDED_MODELS_DEV_SNAPSHOT, MODELS_DEV_API_URL, ModelPricing, PricingCatalog,
 };
 pub use providers::{
-    AnthropicConfig, AnthropicProvider, EventStream, LlmProvider, OpenAiChatConfig,
-    OpenAiChatProvider, stream_from_events,
+    AnthropicConfig, AnthropicProvider, EventStream, GeminiConfig, GeminiProvider, LlmProvider,
+    OpenAiChatConfig, OpenAiChatProvider, OpenAiResponsesConfig, OpenAiResponsesProvider,
+    stream_from_events,
 };
 pub use router::{ModelRole, ModelTarget, RoleModelProfile};
 pub use types::{
