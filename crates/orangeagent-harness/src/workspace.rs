@@ -57,6 +57,7 @@ impl ReadFileTracker {
 #[derive(Debug, Clone)]
 pub struct WorkspaceContext {
     root: PathBuf,
+    extra_read_roots: Vec<PathBuf>,
     read_tracker: ReadFileTracker,
 }
 
@@ -66,26 +67,53 @@ impl WorkspaceContext {
         let canonical_root = std::fs::canonicalize(root)?;
         Ok(Self {
             root: canonical_root,
+            extra_read_roots: Vec::new(),
             read_tracker: ReadFileTracker::new(),
         })
+    }
+
+    /// Grant read-only access (for [`crate::ReadTool`] / `resolve_existing_path`) to additional
+    /// trusted directories such as `~/.orangeagent/skills`. Write/edit targets remain strictly
+    /// confined to [`WorkspaceContext::root`].
+    #[must_use]
+    pub fn with_extra_read_roots(mut self, roots: impl IntoIterator<Item = PathBuf>) -> Self {
+        for raw in roots {
+            if let Ok(canon) = std::fs::canonicalize(&raw)
+                && canon != self.root
+                && !self.extra_read_roots.contains(&canon)
+            {
+                self.extra_read_roots.push(canon);
+            }
+        }
+        self
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
 
+    pub fn extra_read_roots(&self) -> &[PathBuf] {
+        &self.extra_read_roots
+    }
+
     pub fn read_tracker(&self) -> &ReadFileTracker {
         &self.read_tracker
     }
 
-    /// Resolve an existing file or directory path, strictly enforcing workspace containment.
+    /// Resolve an existing file or directory path, strictly enforcing workspace (or approved
+    /// extra read root) containment.
     ///
-    /// Rejects symlink escapes and `..` traversal outside [`WorkspaceContext::root`].
+    /// Rejects symlink escapes and `..` traversal outside permitted roots.
     pub fn resolve_existing_path(&self, raw: &str) -> Result<PathBuf, String> {
         let candidate = self.join_raw(raw);
         let canonical = std::fs::canonicalize(&candidate)
             .map_err(|err| format!("failed to access path `{raw}`: {err}"))?;
-        if !canonical.starts_with(&self.root) {
+        let allowed = canonical.starts_with(&self.root)
+            || self
+                .extra_read_roots
+                .iter()
+                .any(|extra| canonical.starts_with(extra));
+        if !allowed {
             return Err(format!(
                 "path `{raw}` escapes workspace root `{}`",
                 self.root.display()
@@ -251,5 +279,30 @@ mod tests {
                 .matches_current(&resolved, b"hello world")
         );
         assert!(!ctx.read_tracker().matches_current(&resolved, b"modified"));
+    }
+
+    #[test]
+    fn extra_read_roots_allow_reading_while_blocking_writes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws_dir = dir.path().join("ws");
+        let skills_dir = dir.path().join("global-skills");
+        std::fs::create_dir_all(&ws_dir).expect("mkdir ws");
+        std::fs::create_dir_all(&skills_dir).expect("mkdir skills");
+        let skill_file = skills_dir.join("SKILL.md");
+        std::fs::write(&skill_file, "# Skill\n").expect("write skill");
+
+        let ctx = WorkspaceContext::new(&ws_dir)
+            .expect("ws")
+            .with_extra_read_roots([skills_dir.clone()]);
+        let read_path = ctx
+            .resolve_existing_path(&skill_file.display().to_string())
+            .expect("extra read root should be readable");
+        assert!(read_path.ends_with("SKILL.md"));
+
+        assert!(
+            ctx.resolve_target_path(&skill_file.display().to_string())
+                .is_err(),
+            "extra read root must never grant write access"
+        );
     }
 }

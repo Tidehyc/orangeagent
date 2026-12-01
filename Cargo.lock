@@ -1168,6 +1168,7 @@ dependencies = [
  "nix",
  "orangeagent-ai",
  "orangeagent-core",
+ "reqwest",
  "serde",
  "serde_json",
  "similar",

@@ -1,19 +1,32 @@
 //! `orangeagent-harness` — Concrete coding tools (`read`, `grep`, `glob`, `write`, `edit`, `bash`,
 //! and later `subagent`, `ask_user`) bound to a sandboxed workspace root.
 
+pub mod hooks;
+pub mod instructions;
 pub mod shadow_git;
+pub mod skills;
 pub mod tools;
 pub mod workspace;
 pub mod worktree;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use orangeagent_core::ToolRegistry;
 
+pub use hooks::{
+    ExternalHookConfig, ExternalHookRule, ExternalHooksRunner, HookFailMode, HookTransport,
+    expand_env_vars_with, parse_hook_json_decision, parse_http_hook_response,
+};
+pub use instructions::{
+    InstructionBundle, InstructionDiscoveryConfig, InstructionDocument, InstructionScope,
+    persist_user_preference_rule,
+};
 pub use shadow_git::{
     DriftKind, DriftedFile, ShadowCheckpoint, ShadowGit, ShadowGitConfig, SnapshotOutcome,
     WorkspaceDriftReport,
 };
+pub use skills::{SkillCatalog, SkillDiscoveryConfig, SkillMetadata, SkillScope};
 pub use tools::ask_user::{
     AskUserAnswer, AskUserBroker, AskUserId, AskUserOutcome, AskUserRequest, AskUserTool,
     PendingQuestion, QuestionOption,
@@ -58,4 +71,69 @@ pub fn register_agent_tools(
 ) {
     registry.register(Arc::new(subagent));
     registry.register(Arc::new(ask_user));
+}
+
+/// Discovered `AGENTS.md` / `SKILL.md` / external hooks bundle for a workspace session.
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceExtensions {
+    pub workspace_root: PathBuf,
+    pub instructions: InstructionBundle,
+    pub skills: SkillCatalog,
+    pub hooks: ExternalHookConfig,
+}
+
+impl WorkspaceExtensions {
+    /// Discover hierarchical instructions, progressive skills, and external lifecycle hooks.
+    pub fn discover(workspace_root: &Path, user_config_dir: Option<&Path>) -> Self {
+        let mut inst_cfg = InstructionDiscoveryConfig::new(workspace_root);
+        let mut skill_cfg = SkillDiscoveryConfig::new(workspace_root);
+        if let Some(dir) = user_config_dir {
+            inst_cfg = inst_cfg.with_user_config_dir(dir);
+            skill_cfg = skill_cfg.with_user_config_dir(dir);
+        }
+        Self {
+            workspace_root: workspace_root.to_path_buf(),
+            instructions: InstructionBundle::discover(&inst_cfg),
+            skills: SkillCatalog::discover(&skill_cfg),
+            hooks: ExternalHookConfig::discover(workspace_root, user_config_dir),
+        }
+    }
+
+    /// Extend `workspace` with read-only access to discovered global skill directories.
+    #[must_use]
+    pub fn apply_read_roots(&self, workspace: WorkspaceContext) -> WorkspaceContext {
+        let roots = self.skills.skill_read_roots();
+        if roots.is_empty() {
+            workspace
+        } else {
+            workspace.with_extra_read_roots(roots.iter().cloned())
+        }
+    }
+
+    /// Compose static system prompt sections. Returns `base_prompt` unchanged when no
+    /// instructions or skills were discovered, preserving cache/test parity.
+    pub fn compose_system_prompt(&self, base_prompt: &str) -> String {
+        let mut out = base_prompt.to_owned();
+        if let Some(inst_section) = self.instructions.render_system_prompt_section() {
+            out.push_str("\n\n");
+            out.push_str(&inst_section);
+        }
+        if let Some(skill_section) = self.skills.render_system_prompt_section() {
+            out.push_str("\n\n");
+            out.push_str(&skill_section);
+        }
+        out
+    }
+
+    /// Build an [`ExternalHooksRunner`] if at least one external hook rule was discovered.
+    pub fn hook_runner(&self) -> Option<ExternalHooksRunner> {
+        if self.hooks.is_empty() {
+            None
+        } else {
+            Some(ExternalHooksRunner::new(
+                &self.workspace_root,
+                self.hooks.rules.clone(),
+            ))
+        }
+    }
 }

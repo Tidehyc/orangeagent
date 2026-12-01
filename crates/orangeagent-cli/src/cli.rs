@@ -126,6 +126,10 @@ pub struct RunArgs {
     #[arg(short, long)]
     pub session: Option<PathBuf>,
 
+    /// Base directory for OrangeAgent state (`AGENTS.md`, `skills`, `hooks.json`).
+    #[arg(long, env = "ORANGEAGENT_DATA_DIR")]
+    pub data_dir: Option<PathBuf>,
+
     /// Emit newline-delimited JSON (`AgentEvent` JSONL) to stdout for headless evaluation.
     #[arg(long)]
     pub json: bool,

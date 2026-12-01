@@ -12,8 +12,9 @@ use orangeagent_core::{
     AgentLoop, CompositeHook, LoopConfig, SteerQueue, ToolRegistry, TurnOutcome,
 };
 use orangeagent_harness::{
-    AskUserBroker, AskUserTool, ChannelSubagentSink, SubagentRuntimeConfig, SubagentTool,
-    WorkspaceContext, WorktreeManager, register_agent_tools, register_core_tools,
+    AskUserBroker, AskUserTool, ChannelSubagentSink, SubagentHooksFactory, SubagentRuntimeConfig,
+    SubagentTool, WorkspaceContext, WorkspaceExtensions, WorktreeManager, register_agent_tools,
+    register_core_tools,
 };
 use orangeagent_spine::JsonlSessionStore;
 use tokio::sync::mpsc;
@@ -54,6 +55,13 @@ where
 {
     let workspace = WorkspaceContext::new(&args.workspace)
         .map_err(|err| format!("invalid workspace `{}`: {err}", args.workspace.display()))?;
+    let data_dir = args
+        .data_dir
+        .clone()
+        .unwrap_or_else(crate::tui::time_machine::default_data_dir);
+    let extensions = WorkspaceExtensions::discover(workspace.root(), Some(&data_dir));
+    let workspace = extensions.apply_read_roots(workspace);
+    let external_hooks = extensions.hook_runner().map(Arc::new);
 
     let provider = build_provider_from_params(
         &args.base_url,
@@ -71,12 +79,19 @@ where
     let profile = build_role_model_profile(&args.model, args.explore_model.as_deref());
     let wt_manager = Arc::new(WorktreeManager::with_defaults(workspace.root()));
     let bg_sink = Arc::new(ChannelSubagentSink::new(2, Some(steer.clone()), None));
-    let subagent = SubagentTool::new(
-        SubagentRuntimeConfig::new(workspace.clone(), Arc::clone(&provider), profile)
-            .with_worktree_manager(wt_manager)
-            .with_background_sink(bg_sink)
-            .with_background_cancel(bg_cancel.clone()),
-    );
+    let mut sub_cfg = SubagentRuntimeConfig::new(workspace.clone(), Arc::clone(&provider), profile)
+        .with_worktree_manager(wt_manager)
+        .with_background_sink(bg_sink)
+        .with_background_cancel(bg_cancel.clone());
+    if let Some(ext) = external_hooks.clone() {
+        let factory: SubagentHooksFactory = Arc::new(move |_ws_root, _cancel| {
+            let mut ch = CompositeHook::new();
+            ch.push(Arc::clone(&ext) as Arc<dyn orangeagent_core::AgentHook>);
+            ch
+        });
+        sub_cfg = sub_cfg.with_write_hooks_factory(factory);
+    }
+    let subagent = SubagentTool::new(sub_cfg);
     let ask_user = AskUserTool::new(AskUserBroker::non_interactive(
         "orangeagent run is non-interactive",
     ));
@@ -101,11 +116,15 @@ where
     config.system = Some(
         args.system
             .clone()
-            .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_owned()),
+            .unwrap_or_else(|| extensions.compose_system_prompt(DEFAULT_SYSTEM_PROMPT)),
     );
     config.max_iterations = args.max_iterations.max(1);
 
-    let agent = AgentLoop::new(provider, registry, CompositeHook::new(), config);
+    let mut hooks = CompositeHook::new();
+    if let Some(ext) = external_hooks {
+        hooks.push(ext);
+    }
+    let agent = AgentLoop::new(provider, registry, hooks, config);
 
     let mode = if args.json {
         OutputMode::JsonLines
@@ -327,6 +346,7 @@ mod tests {
             system: None,
             max_iterations: 20,
             session: None,
+            data_dir: Some(workspace.join(".orangeagent-test-data")),
             json: true,
             vcr_replay: Some(cassette.to_path_buf()),
             vcr_record: None,
@@ -762,5 +782,86 @@ mod tests {
         assert!(jsonl.contains("\"name\":\"ask_user\""));
         assert!(jsonl.contains("\"is_error\":true"));
         assert!(jsonl.contains("non-interactive"));
+    }
+
+    #[tokio::test]
+    async fn headless_run_loads_agents_skills_and_enforces_shell_hook_exit_2() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        let skill_dir = ws.join(".orangeagent").join("skills").join("demo");
+        let claude_dir = ws.join(".claude");
+        std::fs::create_dir_all(&skill_dir).expect("mkdir skill");
+        std::fs::create_dir_all(&claude_dir).expect("mkdir .claude");
+
+        std::fs::write(ws.join("AGENTS.md"), "Repo rule: prefer cargo check.\n")
+            .expect("write AGENTS.md");
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo-skill\ndescription: Demo skill description\n---\n\nHIDDEN_BODY_ONLY\n",
+        )
+        .expect("write SKILL.md");
+        std::fs::write(
+            claude_dir.join("settings.json"),
+            json!({
+                "hooks": {
+                    "PreToolUse": [{
+                        "matcher": "bash",
+                        "hooks": [{
+                            "type": "command",
+                            "command": "echo 'blocked by repo hook' >&2; exit 2"
+                        }]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .expect("write settings.json");
+
+        let cassette_path = dir.path().join("hook_block.jsonl");
+        VcrCassette {
+            interactions: vec![
+                interaction_with_events(vec![
+                    StreamEvent::ToolCallStart {
+                        index: 0,
+                        id: "call_bash".into(),
+                        name: "bash".into(),
+                    },
+                    StreamEvent::ToolCallArgsDelta {
+                        index: 0,
+                        json_fragment: json!({ "command": "echo should_not_run" }).to_string(),
+                    },
+                    StreamEvent::Done {
+                        reason: FinishReason::ToolCalls,
+                    },
+                ]),
+                interaction_with_events(vec![
+                    StreamEvent::TextDelta {
+                        text: "Command was blocked by hook.".into(),
+                    },
+                    StreamEvent::Done {
+                        reason: FinishReason::Stop,
+                    },
+                ]),
+            ],
+        }
+        .save_jsonl(&cassette_path)
+        .expect("save cassette");
+
+        let mut args = base_args(&ws, &cassette_path);
+        args.prompt = "Run bash".into();
+        let stdout = SharedBuf::default();
+        let report = execute_run(
+            &args,
+            stdout.clone(),
+            SharedBuf::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("execute_run");
+
+        assert!(matches!(report.outcome, TurnOutcome::Completed { .. }));
+        let jsonl = stdout.as_text();
+        assert!(jsonl.contains("\"is_error\":true"));
+        assert!(jsonl.contains("blocked by repo hook"));
     }
 }

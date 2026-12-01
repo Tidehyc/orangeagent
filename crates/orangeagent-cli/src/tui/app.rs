@@ -13,9 +13,10 @@ use orangeagent_core::{
     AgentEvent, AgentLoop, CompositeHook, LoopConfig, SteerQueue, ToolRegistry, TurnOutcome,
 };
 use orangeagent_harness::{
-    AskUserBroker, AskUserTool, BackgroundSubagentReport, BackgroundSubagentSink, PendingQuestion,
-    SubagentHooksFactory, SubagentRuntimeConfig, SubagentTool, WorkspaceContext, WorktreeManager,
-    register_agent_tools, register_core_tools,
+    AskUserBroker, AskUserTool, BackgroundSubagentReport, BackgroundSubagentSink,
+    ExternalHooksRunner, PendingQuestion, SubagentHooksFactory, SubagentRuntimeConfig,
+    SubagentTool, WorkspaceContext, WorkspaceExtensions, WorktreeManager, register_agent_tools,
+    register_core_tools,
 };
 use orangeagent_sandbox::ApprovalBroker;
 use orangeagent_spine::{OriginPools, PoolConfig};
@@ -81,6 +82,9 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
     )?;
 
     let data_dir = args.data_dir.clone().unwrap_or_else(default_data_dir);
+    let extensions = WorkspaceExtensions::discover(workspace.root(), Some(&data_dir));
+    let workspace = extensions.apply_read_roots(workspace);
+    let external_hooks = extensions.hook_runner().map(Arc::new);
     let mut time_machine =
         TimeMachine::open_for_tui(workspace.root(), args.session.as_deref(), &data_dir)?;
     let mut messages = time_machine.load_active_messages()?;
@@ -102,7 +106,7 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
     let system_prompt = args
         .system
         .clone()
-        .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_owned());
+        .unwrap_or_else(|| extensions.compose_system_prompt(DEFAULT_SYSTEM_PROMPT));
     let max_iterations = args.max_iterations.max(1);
     let viewport_height = args.viewport_height.clamp(8, 24);
 
@@ -126,9 +130,7 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
     state.set_shadow_git_enabled(time_machine.has_shadow_git());
 
     let term_width = terminal.size().map_or(80, |size| size.width);
-    for line in build_welcome_card(&state, messages.len(), term_width) {
-        state.push_scrollback_line(line);
-    }
+    push_startup_scrollback(&extensions, &mut state, messages.len(), term_width);
     let initial_lines = state.drain_scrollback();
     flush_scrollback(&mut terminal, &initial_lines)
         .map_err(|err| format!("failed to render startup banner: {err}"))?;
@@ -147,6 +149,7 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
             worktree_manager,
             subagent_sink,
             bg_subagent_cancel,
+            external_hooks,
             steer,
             event_tx,
             model: args.model.clone(),
@@ -168,6 +171,31 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
     loop_res
 }
 
+fn push_startup_scrollback(
+    extensions: &WorkspaceExtensions,
+    state: &mut TuiState,
+    message_count: usize,
+    term_width: u16,
+) {
+    for line in build_welcome_card(state, message_count, term_width) {
+        state.push_scrollback_line(line);
+    }
+    if !extensions.instructions.is_empty()
+        || !extensions.skills.is_empty()
+        || !extensions.hooks.is_empty()
+    {
+        state.push_scrollback_line(Line::from(Span::styled(
+            format!(
+                "[extensions] instructions: {} · skills: {} · hooks: {}",
+                extensions.instructions.documents.len(),
+                extensions.skills.skills.len(),
+                extensions.hooks.rules.len(),
+            ),
+            state.theme.dim(),
+        )));
+    }
+}
+
 fn cleanup_inline_viewport<B: ratatui::backend::Backend>(
     terminal: &mut Terminal<B>,
 ) -> io::Result<()> {
@@ -184,6 +212,7 @@ struct EventLoopCtx {
     worktree_manager: Arc<WorktreeManager>,
     subagent_sink: Arc<dyn BackgroundSubagentSink>,
     bg_subagent_cancel: CancellationToken,
+    external_hooks: Option<Arc<ExternalHooksRunner>>,
     steer: Arc<SteerQueue>,
     event_tx: mpsc::UnboundedSender<AgentEvent>,
     model: String,
@@ -537,6 +566,7 @@ fn spawn_turn_task(
     let worktree_manager = Arc::clone(&ctx.worktree_manager);
     let subagent_sink = Arc::clone(&ctx.subagent_sink);
     let bg_subagent_cancel = ctx.bg_subagent_cancel.clone();
+    let external_hooks = ctx.external_hooks.clone();
     let steer = Arc::clone(&ctx.steer);
     let event_tx = ctx.event_tx.clone();
     let model = ctx.model.clone();
@@ -554,8 +584,12 @@ fn spawn_turn_task(
 
         let hook_session = session_id.clone();
         let hook_broker = broker.clone();
+        let sub_ext_hooks = external_hooks.clone();
         let hooks_factory: SubagentHooksFactory = Arc::new(move |ws_root, child_cancel| {
             let mut sub_hooks = CompositeHook::new();
+            if let Some(ext) = &sub_ext_hooks {
+                sub_hooks.push(Arc::clone(ext) as Arc<dyn orangeagent_core::AgentHook>);
+            }
             sub_hooks.push(Arc::new(ApprovalGuardHook::new(
                 hook_session.clone(),
                 ws_root.to_path_buf(),
@@ -577,6 +611,9 @@ fn spawn_turn_task(
         register_agent_tools(&mut registry, subagent, ask_user);
 
         let mut hooks = CompositeHook::new();
+        if let Some(ext) = external_hooks {
+            hooks.push(ext);
+        }
         hooks.push(Arc::new(ApprovalGuardHook::new(
             session_id,
             workspace.root().to_path_buf(),
@@ -748,6 +785,7 @@ mod tests {
             worktree_manager,
             subagent_sink,
             bg_subagent_cancel: CancellationToken::new(),
+            external_hooks: None,
             steer: Arc::new(SteerQueue::new()),
             event_tx,
             model: "claude-sonnet-4-6".into(),
