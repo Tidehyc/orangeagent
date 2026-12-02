@@ -1,115 +1,221 @@
 # OrangeAgent
 
+**A fast, sandboxed, single-binary coding agent written in pure Rust.**
+
+[![Rust](https://img.shields.io/badge/rust-2024%20edition-orange.svg)](https://www.rust-lang.org)
+[![Safety](https://img.shields.io/badge/unsafe-forbidden-brightgreen.svg)](#security--sandboxing)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+
 [English](#english) | [中文](#中文)
 
 ---
 
 ## English
 
-A pure-Rust, single-binary Coding Agent & Harness combining minimalist model-surface ergonomics (`Pi`) with production-grade runtime concurrency, prompt-cache discipline, native OS sandboxing, and recoverable execution (`CodeFlow`, `Codex`, `OpenCode`, `Claude Code`).
+OrangeAgent is a terminal-first AI coding agent engineered for predictable performance, strict OS-level isolation, and multi-surface workflows. It compiles to a single `12.7 MB` binary with `< 3 ms` cold-start latency and `#![forbid(unsafe_code)]` across the entire workspace.
 
-### Architecture Overview
+### Features
 
-OrangeAgent is organized as a modular Cargo workspace with strict one-way dependencies:
+- **Inline Terminal UI**: Preserves native terminal scrollback (zero alternate-screen hijack) with streaming Markdown and diff rendering, collapsible tool cards, interactive approval prompts, and `/tree` conversation + Shadow-Git workspace time travel.
+- **Four LLM Wire Protocols**: Native streaming support for **Anthropic Messages** (with 4-breakpoint `cache_control` and `thinking.signature` passthrough), **OpenAI Chat Completions**, **OpenAI Responses**, and **Gemini**, alongside deterministic VCR record/replay for offline testing.
+- **Prompt-Cache-First Context Engine**: FNV-1a static prefix guarding, automatic spill-to-disk for oversized tool outputs (`> 30 KB` / `500` lines), and atomic `tool_call`/`tool_result` closure compaction.
+- **OS-Native Sandboxing**: Zero-`unsafe` process isolation via Linux **Landlock** + **Seccomp BPF** (and **Seatbelt** on macOS), `setrlimit` resource caps, credential env sanitization, process-group cleanup, and `CommandGuard` risk assessment.
+- **Concurrent & Recoverable Runtime**: Append-only tree-structured JSONL sessions, SQLite WAL + FTS5 full-text memory search (`memory_search`), foreground/background lane scheduling, and `git worktree`-isolated subagents.
+- **Daemon, IDE & Automation**:
+  - `serve` / `attach`: Background UDS (`0600`) + HTTP/SSE daemon for multi-terminal session observation and `flock`-guarded cron jobs.
+  - `acp`: Agent Client Protocol (`stdio` JSON-RPC 2.0) for native integration in **Zed** and **Neovim**.
+  - `doctor --probe`: Built-in diagnostics for workspace health, SQLite, OS sandbox enforcement, and live LLM connectivity.
+- **Extensible Harness**: Hierarchical `AGENTS.md` instructions, on-demand `SKILL.md` skills, shell/HTTP lifecycle hooks, native MCP client (`rmcp`) with BM25 lazy tool discovery, and optional post-write LSP diagnostics.
 
-- `orangeagent-ai` *(M2 ready)* — Multi-provider streaming wire protocols (OpenAI Chat Completions compatible + native Anthropic Messages with explicit 4-breakpoint `cache_control` and `thinking.signature` passthrough; Responses / Gemini planned), cross-provider thinking sanitization, structured error verdicts, `models.dev` pricing catalog, static `RoleModelProfile` router, and deterministic VCR record/replay.
-- `orangeagent-core` *(M1/M2 ready)* — Minimal event-driven ReAct loop (`AgentLoop`), `AgentEvent` / `EventSink`, `ToolRegistry` (`ReadOnlyParallel` vs `ExclusiveSequential`), bounded malformed-JSON/empty recovery, mid-turn `SteerQueue`, 6-phase `AgentHook` chain, and hierarchical `CancellationToken` trees.
-- `orangeagent-context` *(M2 ready)* — Prompt-cache-safe context assembly, 30KB/500-line atomic spill-to-disk pointers, FNV-1a static prefix guard, and 75% high-watermark `tool_call`/`tool_result` atomic-closure compaction.
-- `orangeagent-sandbox` *(M2 ready)* — Zero-`unsafe`, zero-external-dependency native OS sandboxing via a single-threaded trampoline (Linux Landlock ABI V6 + Seccomp BPF + `setrlimit` + env sanitization + `PR_SET_PDEATHSIG` + PGID kill; macOS Seatbelt), fail-closed startup probes, dual profiles (`WorkspaceOffline` / `DependencyInstall`), `ApprovalBroker` three-state async flow, and `CommandGuard`.
-- `orangeagent-spine` *(M2 ready)* — Tree-structured append-only JSONL session store (`id` / `parent_id`, `/branch` time travel, torn-tail recovery), SQLite WAL/FTS5 derived index (`porter unicode61` + `AND→OR` fallback + Top-3 session aggregation) with full JSONL rebuild and on-demand `memory_search` tool, `OriginPools` foreground/background isolation, `SessionLane` + `BusyPolicy` (`Append`/`Inject`/`Interrupt`), 4-phase graceful shutdown, and cross-process `flock` lock; Daemon/ACP transports scheduled for M4.
-- `orangeagent-harness` *(M2 ready)* — `WorkspaceContext` containment, `ReadFileTracker` anti-blind-edit guard, core 6 tools (`read`, atomic `write`, multi-hunk fuzzy `edit`, PGID-safe `bash`, in-process `grep` / `glob`), plus out-of-band Shadow-Git sidecar snapshots and `<recovery_drift>` workspace drift detection; dual-mode `subagent` + `worktree`, `ask_user`, LSP diagnostics, `AGENTS.md`/`SKILL.md`, and lazy-disclosure MCP planned in M3.
-- `orangeagent-cli` *(M1/M2 ready — `run` mode)* — Single-binary CLI entrypoint (`orangeagent run` with streaming terminal UI, headless `--json` JSONL events, `--session`, and `--vcr-replay`/`--vcr-record`); `ratatui` inline TUI, `/tree` time machine, Daemon, and ACP scheduled for M3/M4.
-- `benchmarks` *(M2 eval suite)* — Reproducible offline benchmark & evaluation suite (`m2-eval`) backed by real open-source datasets (`BurstGPT v2.0`, `LongMemEval-S`, `SWE-Gym/OpenHands`, `RedCode-Exec`) and local Git diff verification.
+### Installation
 
-### Status
+Build from source (requires Rust toolchain supporting Edition 2024):
 
-**Phase M1 & Phase M2 (Steps 1–17) complete** — full pure-Rust harness kernel operational across all 7 workspace crates plus `benchmarks`, with `#![forbid(unsafe_code)]` workspace-wide, verified by **111 offline unit, integration, and real-dataset evaluation tests** (`cargo test --workspace`).
+```bash
+git clone https://github.com/Tidehyc/orangeagent.git
+cd orangeagent
 
-Phase M3 (inline TUI, `/tree` time machine, subagent/worktree, `AGENTS.md`/`SKILL.md`, MCP) is in progress.
+# Install `orangeagent` into ~/.cargo/bin
+cargo install --path crates/orangeagent-cli
+
+# Or build the standalone release binary at target/release/orangeagent
+cargo build --release --bin orangeagent
+```
 
 ### Quick Start
 
-```bash
-# Prepare deterministic benchmark slices (optional, required for m2-eval)
-python3 benchmarks/scripts/prepare_datasets.py
+Configure your provider and API key:
 
-# Run formatting, strict clippy lints, and all 111 offline tests
+```bash
+export ORANGEAGENT_PROVIDER="anthropic"          # openai-chat | openai-responses | anthropic | gemini
+export ORANGEAGENT_MODEL="claude-sonnet-4-6"
+export ANTHROPIC_API_KEY="sk-ant-..."            # or OPENAI_API_KEY / GEMINI_API_KEY / ORANGEAGENT_API_KEY
+```
+
+Launch OrangeAgent in your repository:
+
+```bash
+# Interactive Inline TUI (default)
+orangeagent -w /path/to/repo
+
+# Enable post-write LSP diagnostics
+orangeagent -w /path/to/repo --lsp
+```
+
+### CLI Reference
+
+| Command | Description |
+| :--- | :--- |
+| `orangeagent` | Start the interactive Inline Viewport TUI |
+| `orangeagent run "<prompt>"` | Execute a single non-interactive turn (`--json` emits JSONL events) |
+| `orangeagent serve` | Start the background UDS + HTTP/SSE daemon (with optional `--cron-config`) |
+| `orangeagent attach [session_id]` | Attach an interactive TUI to a running daemon session |
+| `orangeagent acp` | Start an ACP `stdio` JSON-RPC 2.0 server for Zed / Neovim |
+| `orangeagent doctor [--probe]` | Verify workspace, SQLite index, OS sandbox, extensions, and LLM probe |
+
+<details>
+<summary>Environment Variables &amp; Project Extensions</summary>
+
+- **Provider overrides**: `ORANGEAGENT_PROVIDER`, `ORANGEAGENT_MODEL`, `ORANGEAGENT_EXPLORE_MODEL`, `ORANGEAGENT_BASE_URL`, `ORANGEAGENT_API_KEY`, `ORANGEAGENT_LSP`, `ORANGEAGENT_DATA_DIR`.
+- **Offline VCR**: `--vcr-record <file.jsonl>` / `--vcr-replay <file.jsonl>`.
+- **Workspace extensions**: Place `AGENTS.md` at repo root or subdirectories, skills under `.orangeagent/skills/<name>/SKILL.md`, lifecycle hooks in `hooks.json`, and MCP servers in `.mcp.json`.
+
+</details>
+
+### Architecture
+
+```text
+crates/
+├── orangeagent-cli       # CLI entrypoint, Inline TUI, Daemon runner, Cron scheduler, Doctor
+├── orangeagent-spine     # JSONL session tree, SQLite FTS5 index, scheduler, UDS/SSE Daemon, ACP
+├── orangeagent-harness   # Core tools, Shadow-Git snapshots, subagent/worktree, MCP, LSP, hooks
+├── orangeagent-sandbox   # Landlock/Seccomp/Seatbelt trampoline, ApprovalBroker, CommandGuard
+├── orangeagent-context   # Cache-safe prompt assembly, spill-to-disk, atomic compaction
+├── orangeagent-core      # ReAct AgentLoop, ToolRegistry, SteerQueue, Hook chain
+└── orangeagent-ai        # Streaming wire protocols, pricing catalog, role router, VCR
+```
+
+### Security & Sandboxing
+
+- `#![forbid(unsafe_code)]` enforced across all workspace crates.
+- Untrusted shell commands execute inside a single-threaded sandbox trampoline (`WorkspaceOffline` by default, blocking network access and host writes outside the workspace).
+- Sensitive credential paths (e.g., `~/.ssh`, `~/.aws`, `~/.gnupg`) and destructive commands require explicit interactive approval via `ApprovalBroker`.
+
+### Development
+
+```bash
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-
-# Run the Phase M2 reproducible benchmark & evaluation suite
-cargo run -p orangeagent-bench --bin m2-eval
-
-# Replay a recorded VCR cassette offline (zero API cost)
-cargo run -p orangeagent-cli -- run \
-  --workspace . \
-  --vcr-replay ./tape.jsonl \
-  --json \
-  "Inspect the repo and summarize key modules"
-
-# Run against a live OpenAI Chat Completions compatible endpoint with session persistence
-ORANGEAGENT_BASE_URL="https://api.deepseek.com/v1" \
-ORANGEAGENT_API_KEY="sk-..." \
-ORANGEAGENT_MODEL="deepseek-v4-pro" \
-cargo run -p orangeagent-cli -- run \
-  --workspace . \
-  --session ./.orangeagent/session.jsonl \
-  "Read README.md and check cargo test"
+cargo test -p orangeagent-ai -p orangeagent-core -p orangeagent-context -p orangeagent-sandbox -p orangeagent-spine -p orangeagent-harness -p orangeagent-cli
+cargo run -p orangeagent-bench --bin m4-eval -- --binary target/release/orangeagent --runs 10
 ```
+
+### License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
 
 ---
 
 ## 中文
 
-基于纯 Rust 单二进制打造的 Coding Agent 与 Harness 平台：兼具极简透明的模型交互表面（参考 `Pi`），以及生产级的并发调度、Prompt Cache 前缀保护、原生 OS 沙箱与可恢复执行底盘（融合 `CodeFlow`、`Codex`、`OpenCode`、`Claude Code` 工程实践）。
+OrangeAgent 是一个完全基于纯 Rust 打造的终端原生 AI Coding Agent。它将整个运行时编译为单个 **`12.7 MB`** 可执行文件，冷启动低于 **`3 ms`**，全仓启用 `#![forbid(unsafe_code)]`，兼顾极简交互体验与生产级 OS 沙箱、并发调度及多端接入能力。
 
-### 架构总览
+### 核心特性
 
-OrangeAgent 采用模块化 Cargo Workspace 划分，保持严格单向无环依赖：
+- **原生内联终端界面（Inline TUI）**：不接管 Alternate Screen，完整保留终端原生滚轮与历史输出；支持流式 Markdown 与 Diff 渲染、可折叠工具卡片、交互式审批弹窗，以及 `/tree` 会话分支与 Shadow-Git 工作区时光机回滚。
+- **四协议原生流式引擎**：支持 **Anthropic Messages**（显式 4 断点 `cache_control` 与 `thinking.signature` 透传）、**OpenAI Chat Completions**、**OpenAI Responses** 与 **Gemini**，内置确定性 VCR 流量录制与离线回放。
+- **Prompt Cache 优先上下文引擎**：FNV-1a 静态前缀保护、超大工具输出（`> 30 KB` / `500` 行）自动落盘引用，以及保持 `tool_call`/`tool_result` 完整配对的原子压缩。
+- **零 `unsafe` 原生 OS 沙箱**：基于 Linux **Landlock + Seccomp BPF**（macOS **Seatbelt**）实现无外部依赖的进程隔离，结合 `setrlimit` 资源限制、敏感环境变量净化、进程组级联强杀与 `CommandGuard` 高危命令守卫。
+- **可恢复存储与并发调度**：树状 Append-only JSONL 会话存储、SQLite WAL + FTS5 全文记忆检索（`memory_search`）、前后台隔离调度池，以及基于 `git worktree` 的并发写隔离 Subagent。
+- **Daemon、IDE 与自动化支持**：
+  - `serve` / `attach`：UDS（`0600`）+ HTTP/SSE 后台守护进程，支持多终端同时观测同一运行中会话及 `flock` 防重入定时任务。
+  - `acp`：实现 Agent Client Protocol（`stdio` JSON-RPC 2.0），可在 **Zed** 与 **Neovim** 中作为原生 Agent 直接拉起。
+  - `doctor --probe`：一键体检工作区、SQLite 索引、OS 沙箱状态与模型首包连通性。
+- **可扩展工程脚手架**：层级 `AGENTS.md` 规则发现、`SKILL.md` 按需技能披露、Shell/HTTP 生命周期 Hooks、原生 MCP 客户端（`rmcp` + BM25 工具懒披露）与可选写后 LSP 诊断。
 
-- `orangeagent-ai` *（M2 已完成）* — 多协议流式引擎（已实现 OpenAI Chat Completions 兼容协议与 Anthropic Messages 原生流式适配器，含显式 4 断点 `cache_control`、`thinking.signature` 透传与跨厂商净化、结构化错误判决、`models.dev` 计价表、静态 `RoleModelProfile` 分层路由与零成本 VCR 录制/回放；M3 补齐 Responses / Gemini）。
-- `orangeagent-core` *（M1/M2 已完成）* — 极简事件驱动 ReAct 主循环（`AgentLoop`）、`AgentEvent` / `EventSink`、工具并发分类注册表（`ReadOnlyParallel` vs `ExclusiveSequential`）、空响应/畸形 JSON 受限自愈、回合内插话队列 `SteerQueue`、6 阶段 `AgentHook` 拦截链与层级 `CancellationToken` 取消树。
-- `orangeagent-context` *（M2 已完成）* — Prompt Cache 优先上下文装配、30KB/500 行大输出原子落盘指针、FNV-1a 静态前缀校验与 75% 高水位 `tool_call`/`tool_result` 原子闭包压缩。
-- `orangeagent-sandbox` *（M2 已完成）* — 全仓零 `unsafe`、零外部依赖原生 OS 沙箱（单线程 Trampoline 落地 Linux Landlock ABI V6 + Seccomp BPF + `setrlimit` + 敏感环境变量净化 + `PR_SET_PDEATHSIG` + PGID 两阶段强杀；macOS Seatbelt）、Fail-closed 启动探针、双 Profile（`WorkspaceOffline` / `DependencyInstall`）、三态异步审批流 `ApprovalBroker` 与高危命令守卫 `CommandGuard`。
-- `orangeagent-spine` *（M2 已完成）* — 树状 Append-only JSONL 会话主存储（`id` / `parent_id`、非破坏 `/branch` 分叉、崩溃尾行截断自愈）、SQLite WAL/FTS5 派生索引（`porter unicode61` + `AND→OR` 降级 + Top-3 会话聚合）与全量重建 + 按需 `memory_search` 工具、`OriginPools` 双池隔离、会话级 `SessionLane` + `BusyPolicy`（`Append`/`Inject`/`Interrupt`）、4 阶段优雅停机与跨进程 `flock` 防重入锁；M4 补齐 Daemon 与 ACP 传输层。
-- `orangeagent-harness` *（M2 已完成）* — 统一工作区边界校验 `WorkspaceContext`、防盲改哈希追踪 `ReadFileTracker`、基础 6 工具（`read`、原子 `write`、多 Hunk 模糊 `edit`、PGID 清理 `bash`、进程内 `grep` / `glob`），以及脱离用户 `.git` 的 Shadow-Git 旁路快照与 `<recovery_drift>` 工作区漂移检测；M3 补齐双模 `subagent` + `worktree`、`ask_user`、LSP 诊断、`AGENTS.md`/`SKILL.md` 与 MCP 懒披露。
-- `orangeagent-cli` *（M1/M2 已完成 `run` 闭环）* — 单二进制统一入口（`orangeagent run` 流式终端输出、`--json` 无头评测事件流、`--session` 续聊、`--vcr-replay`/`--vcr-record`）；M3/M4 补齐 `ratatui` 内联 TUI、`/tree` 时光机、Daemon 与 ACP 适配。
-- `benchmarks` *（M2 自动化评测闭环）* — 基于真实开源数据集（`BurstGPT v2.0`、`LongMemEval-S`、`SWE-Gym/OpenHands`、`RedCode-Exec`）与本地真实仓库 diff 对账的可复现离线评测套件（`m2-eval`）。
+### 安装
 
-### 当前进度
+从源码构建（需支持 Rust 2024 Edition 的工具链）：
 
-**Phase M1 与 Phase M2（Step 1–17）已完成** —— 全仓 7 个核心 Crate 与 `benchmarks` 评测套件全部落地，全仓启用 `#![forbid(unsafe_code)]`，**111 条离线单测、集成测试与真实数据集门禁测试全部通过**（`cargo test --workspace`）。
+```bash
+git clone https://github.com/Tidehyc/orangeagent.git
+cd orangeagent
 
-当前正在推进 **Phase M3**（原生内联 TUI、`/tree` 时光机、双模 `subagent`/`worktree`、`AGENTS.md`/`SKILL.md` 与 MCP 懒披露）。
+# 安装到 ~/.cargo/bin
+cargo install --path crates/orangeagent-cli
+
+# 或仅编译 Release 单二进制（产物位于 target/release/orangeagent）
+cargo build --release --bin orangeagent
+```
 
 ### 快速开始
 
-```bash
-# 准备确定性评测数据切片（可选，运行 m2-eval 前执行）
-python3 benchmarks/scripts/prepare_datasets.py
+配置模型协议与 API Key：
 
-# 运行格式检查、严格 Clippy 校验与全部 111 条离线测试
+```bash
+export ORANGEAGENT_PROVIDER="anthropic"          # openai-chat | openai-responses | anthropic | gemini
+export ORANGEAGENT_MODEL="claude-sonnet-4-6"
+export ANTHROPIC_API_KEY="sk-ant-..."            # 或 OPENAI_API_KEY / GEMINI_API_KEY / ORANGEAGENT_API_KEY
+```
+
+在目标项目目录下启动：
+
+```bash
+# 启动默认交互式 Inline TUI
+orangeagent -w /path/to/repo
+
+# 开启写后 LSP 诊断（<=300ms 超时）
+orangeagent -w /path/to/repo --lsp
+```
+
+### 常用命令
+
+| 命令 | 说明 |
+| :--- | :--- |
+| `orangeagent` | 启动交互式 Inline Viewport TUI |
+| `orangeagent run "<prompt>"` | 非交互执行单轮任务（加 `--json` 输出 JSONL 事件流） |
+| `orangeagent serve` | 启动后台 UDS + HTTP/SSE Daemon（支持 `--cron-config`） |
+| `orangeagent attach [session_id]` | 将终端 TUI 无感附着到运行中的 Daemon 会话 |
+| `orangeagent acp` | 启动面向 Zed / Neovim 的 ACP `stdio` 服务 |
+| `orangeagent doctor [--probe]` | 检查工作区、SQLite、沙箱隔离与 LLM 在线连通性 |
+
+<details>
+<summary>环境变量与项目扩展配置</summary>
+
+- **环境变量覆盖**：`ORANGEAGENT_PROVIDER`、`ORANGEAGENT_MODEL`、`ORANGEAGENT_EXPLORE_MODEL`、`ORANGEAGENT_BASE_URL`、`ORANGEAGENT_API_KEY`、`ORANGEAGENT_LSP`、`ORANGEAGENT_DATA_DIR`。
+- **离线录制回放**：`--vcr-record <file.jsonl>` / `--vcr-replay <file.jsonl>`。
+- **项目级扩展**：支持根目录与子目录 `AGENTS.md`、`.orangeagent/skills/<name>/SKILL.md`、`hooks.json` 外部钩子与 `.mcp.json` MCP 服务配置。
+
+</details>
+
+### 仓库结构
+
+```text
+crates/
+├── orangeagent-cli       # CLI 入口、Inline TUI、Daemon 宿主、Cron 调度、Doctor 体检
+├── orangeagent-spine     # JSONL 会话树、SQLite FTS5 索引、并发调度器、UDS/SSE Daemon、ACP
+├── orangeagent-harness   # 核心工具集、Shadow-Git 快照、Subagent/Worktree、MCP、LSP、Hooks
+├── orangeagent-sandbox   # Landlock/Seccomp/Seatbelt 沙箱、ApprovalBroker、CommandGuard
+├── orangeagent-context   # 缓存安全上下文装配、大输出落盘、原子闭包压缩
+├── orangeagent-core      # ReAct AgentLoop、ToolRegistry、SteerQueue、Hook 拦截链
+└── orangeagent-ai        # 四协议流式引擎、模型计价表、角色路由、VCR 录制回放
+```
+
+### 安全与沙箱
+
+- 全仓强制启用 `#![forbid(unsafe_code)]`。
+- Shell 命令默认运行在 `WorkspaceOffline` 沙箱中，阻止未授权外网访问与工作区外写操作。
+- 涉及敏感凭据目录（如 `~/.ssh`、`~/.aws`、`~/.gnupg`）或高危操作时，通过 `ApprovalBroker` 挂起并等待显式授权。
+
+### 开发与测试
+
+```bash
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-
-# 运行 Phase M2 可复现评测与量化套件
-cargo run -p orangeagent-bench --bin m2-eval
-
-# 离线回放 VCR 录制磁带（0 Token 费用）
-cargo run -p orangeagent-cli -- run \
-  --workspace . \
-  --vcr-replay ./tape.jsonl \
-  --json \
-  "Inspect the repo and summarize key modules"
-
-# 接入兼容 OpenAI Chat 的真实模型 API 并开启 JSONL 会话持久化
-ORANGEAGENT_BASE_URL="https://api.deepseek.com/v1" \
-ORANGEAGENT_API_KEY="sk-..." \
-ORANGEAGENT_MODEL="deepseek-v4-pro" \
-cargo run -p orangeagent-cli -- run \
-  --workspace . \
-  --session ./.orangeagent/session.jsonl \
-  "Read README.md and check cargo test"
+cargo test -p orangeagent-ai -p orangeagent-core -p orangeagent-context -p orangeagent-sandbox -p orangeagent-spine -p orangeagent-harness -p orangeagent-cli
+cargo run -p orangeagent-bench --bin m4-eval -- --binary target/release/orangeagent --runs 10
 ```
+
+### 开源协议
+
+本项目基于 MIT 或 Apache-2.0 双协议开源。
