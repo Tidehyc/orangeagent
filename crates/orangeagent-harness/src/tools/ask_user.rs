@@ -107,6 +107,18 @@ pub struct PendingQuestion {
 }
 
 impl PendingQuestion {
+    /// Create a [`PendingQuestion`] paired with its one-shot answer receiver.
+    pub fn channel(request: AskUserRequest) -> (Self, oneshot::Receiver<AskUserAnswer>) {
+        let (tx, rx) = oneshot::channel();
+        (
+            Self {
+                request,
+                responder: tx,
+            },
+            rx,
+        )
+    }
+
     pub fn respond(self, answer: AskUserAnswer) -> Result<(), AskUserAnswer> {
         self.responder.send(answer)
     }

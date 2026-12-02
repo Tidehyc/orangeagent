@@ -13,14 +13,20 @@ use orangeagent_core::{
     AgentEvent, AgentLoop, CompositeHook, LoopConfig, SteerQueue, ToolRegistry, TurnOutcome,
 };
 use orangeagent_harness::{
-    AskUserBroker, AskUserTool, BackgroundSubagentReport, BackgroundSubagentSink,
-    DEFAULT_MCP_LAZY_THRESHOLD, ExternalHooksRunner, LspDiagnosticsHook, LspManager,
-    McpClientManager, PendingQuestion, SubagentHooksFactory, SubagentRuntimeConfig, SubagentTool,
-    WorkspaceContext, WorkspaceExtensions, WorktreeManager, register_agent_tools,
-    register_core_tools, register_mcp_tools,
+    AskUserBroker, AskUserId, AskUserRequest, AskUserTool, BackgroundSubagentReport,
+    BackgroundSubagentSink, DEFAULT_MCP_LAZY_THRESHOLD, ExternalHooksRunner, LspDiagnosticsHook,
+    LspManager, McpClientManager, PendingQuestion, QuestionOption, SubagentHooksFactory,
+    SubagentRuntimeConfig, SubagentTool, WorkspaceContext, WorkspaceExtensions, WorktreeManager,
+    register_agent_tools, register_core_tools, register_mcp_tools,
 };
-use orangeagent_sandbox::ApprovalBroker;
-use orangeagent_spine::{OriginPools, PoolConfig};
+use orangeagent_sandbox::{
+    ApprovalBroker, ApprovalDecision, ApprovalId, ApprovalRequest, PendingApproval, RiskCategory,
+};
+use orangeagent_spine::transport::{
+    ApprovalChoiceDto, DaemonClient, DaemonEndpoint, DaemonEvent, PendingApprovalInfo,
+    PendingQuestionInfo, QuestionReply,
+};
+use orangeagent_spine::{BusyPolicy, OriginPools, PoolConfig};
 use ratatui::backend::CrosstermBackend;
 use ratatui::text::{Line, Span};
 use ratatui::{Terminal, TerminalOptions, Viewport};
@@ -30,7 +36,8 @@ use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
 use crate::approval_hook::ApprovalGuardHook;
-use crate::cli::TuiArgs;
+use crate::cli::{AttachArgs, TuiArgs};
+use crate::daemon::default_socket_path;
 use crate::runner::{
     DEFAULT_SYSTEM_PROMPT, build_optional_lsp_manager, build_provider_from_params,
     build_role_model_profile, connect_optional_mcp, make_turn_id, outcome_usage,
@@ -706,6 +713,302 @@ fn drain_and_render(
         .draw(|frame| render_frame(state, frame))
         .map_err(|err| format!("failed to draw inline frame: {err}"))?;
     Ok(())
+}
+
+/// Attach the `ratatui` Inline Viewport TUI to a running `orangeagent serve` daemon session.
+#[allow(clippy::too_many_lines)]
+pub async fn run_attached_tui(args: &AttachArgs) -> Result<(), String> {
+    let client = if let Some(url) = &args.url {
+        DaemonClient::new(DaemonEndpoint::parse(url))
+    } else {
+        let sock = args
+            .socket
+            .clone()
+            .unwrap_or_else(|| default_socket_path(args.data_dir.as_deref()));
+        DaemonClient::unix(sock)
+    };
+
+    let snapshot = if let Some(id) = &args.session_id {
+        client
+            .get_session(id)
+            .await
+            .map_err(|err| format!("failed to attach to session `{id}`: {err}"))?
+    } else {
+        let existing = client
+            .list_sessions()
+            .await
+            .map_err(|err| format!("failed to list daemon sessions: {err}"))?;
+        if let Some(first) = existing.first() {
+            client
+                .get_session(&first.session_id)
+                .await
+                .map_err(|err| format!("failed to load session `{}`: {err}", first.session_id))?
+        } else {
+            client
+                .create_session(None)
+                .await
+                .map_err(|err| format!("failed to create daemon session: {err}"))?
+        }
+    };
+
+    let session_id = snapshot.session_id.clone();
+    let mut event_stream = client
+        .subscribe_events(&session_id, snapshot.last_seq)
+        .await
+        .map_err(|err| format!("failed to subscribe to daemon events: {err}"))?;
+
+    let viewport_height = args.viewport_height.clamp(8, 24);
+    let _guard =
+        TerminalGuard::enter().map_err(|err| format!("failed to enter raw mode: {err}"))?;
+    let backend = CrosstermBackend::new(io::stdout());
+    let mut terminal = Terminal::with_options(
+        backend,
+        TerminalOptions {
+            viewport: Viewport::Inline(viewport_height),
+        },
+    )
+    .map_err(|err| format!("failed to initialize inline viewport terminal: {err}"))?;
+
+    let mut state = TuiState::new(
+        &snapshot.model,
+        &snapshot.workspace_root,
+        Some(format!("daemon:{session_id}")),
+    );
+    state.set_active_leaf(snapshot.active_leaf_id.clone());
+
+    let term_width = terminal.size().map_or(80, |size| size.width);
+    for line in build_welcome_card(&state, snapshot.messages.len(), term_width) {
+        state.push_scrollback_line(line);
+    }
+    state.push_scrollback_line(Line::from(Span::styled(
+        format!(
+            "Attached to daemon session `{session_id}` (seq={}, {} history messages)",
+            snapshot.last_seq,
+            snapshot.messages.len()
+        ),
+        state.theme.info_style(),
+    )));
+    for approval in &snapshot.pending_approvals {
+        enqueue_remote_approval(&client, &session_id, &mut state, approval);
+    }
+    for question in &snapshot.pending_questions {
+        enqueue_remote_question(&client, &session_id, &mut state, question);
+    }
+    drain_and_render(&mut terminal, &mut state)?;
+
+    let mut term_events = EventStream::new();
+    let mut spinner_interval = tokio::time::interval(Duration::from_millis(100));
+    spinner_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+    let loop_result: Result<(), String> = loop {
+        tokio::select! {
+            maybe_term = term_events.next() => {
+                match maybe_term {
+                    Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
+                        match state.on_key_event(key) {
+                            TuiAction::None => {}
+                            TuiAction::SubmitTurn(prompt) => {
+                                if let Err(err) = client.submit_turn(&session_id, prompt, BusyPolicy::Append).await {
+                                    state.push_scrollback_line(Line::from(Span::styled(
+                                        format!("[daemon error] {err}"),
+                                        state.theme.error_style(),
+                                    )));
+                                }
+                            }
+                            TuiAction::SteerTurn(text) => {
+                                if let Err(err) = client.submit_turn(&session_id, text, BusyPolicy::Inject).await {
+                                    state.push_scrollback_line(Line::from(Span::styled(
+                                        format!("[daemon error] {err}"),
+                                        state.theme.error_style(),
+                                    )));
+                                }
+                            }
+                            TuiAction::CancelTurn => {
+                                if let Err(err) = client.interrupt_turn(&session_id).await {
+                                    state.push_scrollback_line(Line::from(Span::styled(
+                                        format!("[daemon error] {err}"),
+                                        state.theme.error_style(),
+                                    )));
+                                }
+                            }
+                            TuiAction::OpenTree { .. }
+                            | TuiAction::SwitchBranch(_)
+                            | TuiAction::RestoreSafety { .. } => {
+                                state.push_scrollback_line(Line::from(Span::styled(
+                                    "[daemon] /tree and /branch are only available in local TUI mode",
+                                    state.theme.muted(),
+                                )));
+                            }
+                            TuiAction::Quit => break Ok(()),
+                        }
+                    }
+                    Some(Err(err)) => break Err(format!("terminal event stream error: {err}")),
+                    None => break Ok(()),
+                    _ => {}
+                }
+            }
+            maybe_ev = event_stream.next_event() => {
+                match maybe_ev {
+                    Ok(Some(seq_ev)) => {
+                        apply_daemon_event(&client, &session_id, &mut state, seq_ev.event);
+                    }
+                    Ok(None) => {
+                        if let Ok(new_stream) = client
+                            .subscribe_events(&session_id, event_stream.last_seq())
+                            .await
+                        {
+                            event_stream = new_stream;
+                        } else {
+                            state.push_scrollback_line(Line::from(Span::styled(
+                                "[daemon] event stream closed",
+                                state.theme.warning_style(),
+                            )));
+                            drain_and_render(&mut terminal, &mut state)?;
+                            break Ok(());
+                        }
+                    }
+                    Err(err) => break Err(format!("daemon SSE error: {err}")),
+                }
+            }
+            _ = spinner_interval.tick(), if state.is_streaming() => {
+                state.on_tick();
+            }
+        }
+
+        drain_and_render(&mut terminal, &mut state)?;
+    };
+
+    let _ = cleanup_inline_viewport(&mut terminal);
+    loop_result
+}
+
+fn apply_daemon_event(
+    client: &DaemonClient,
+    session_id: &str,
+    state: &mut TuiState,
+    event: DaemonEvent,
+) {
+    match event {
+        DaemonEvent::UserMessage { text, .. } => {
+            state.push_scrollback_line(Line::from(vec![
+                Span::styled("you> ", state.theme.brand_accent()),
+                Span::raw(text),
+            ]));
+        }
+        DaemonEvent::Agent { event } => {
+            state.on_agent_event(event);
+        }
+        DaemonEvent::ApprovalRequested { approval } => {
+            enqueue_remote_approval(client, session_id, state, &approval);
+        }
+        DaemonEvent::ApprovalResolved {
+            approval_id,
+            choice,
+        } => {
+            state.dismiss_approval_by_id(approval_id, &choice);
+        }
+        DaemonEvent::QuestionRequested { question } => {
+            enqueue_remote_question(client, session_id, state, &question);
+        }
+        DaemonEvent::QuestionResolved {
+            question_id,
+            cancelled,
+        } => {
+            state.dismiss_question_by_id(question_id, cancelled);
+        }
+        DaemonEvent::TurnCompleted { active_leaf_id, .. } => {
+            state.set_active_leaf(active_leaf_id);
+        }
+        DaemonEvent::SessionError { message } => {
+            state.push_scrollback_line(Line::from(Span::styled(
+                format!("[daemon error] {message}"),
+                state.theme.error_style(),
+            )));
+        }
+    }
+}
+
+fn enqueue_remote_approval(
+    client: &DaemonClient,
+    session_id: &str,
+    state: &mut TuiState,
+    info: &PendingApprovalInfo,
+) {
+    let category = match info.category.as_str() {
+        "OutsideWorkspaceWrite" => RiskCategory::OutsideWorkspaceWrite,
+        "CredentialPathAccess" => RiskCategory::CredentialPathAccess,
+        "NetworkEscalation" => RiskCategory::NetworkEscalation,
+        "GitForceOperation" => RiskCategory::GitForceOperation,
+        "RemoteCodeExecution" => RiskCategory::RemoteCodeExecution,
+        "PrivilegeEscalation" => RiskCategory::PrivilegeEscalation,
+        _ => RiskCategory::DestructiveCommand,
+    };
+    let req = ApprovalRequest {
+        id: ApprovalId(info.id),
+        session_id: info.session_id.clone(),
+        category,
+        rule_key: info.rule_key.clone(),
+        summary: info.summary.clone(),
+        detail: info.detail.clone(),
+    };
+    let (pending, rx) = PendingApproval::channel(req);
+    state.push_approval(pending);
+
+    let client = client.clone();
+    let session_id = session_id.to_owned();
+    let approval_id = info.id;
+    tokio::spawn(async move {
+        if let Ok(decision) = rx.await {
+            let dto = match decision {
+                ApprovalDecision::ApproveOnce => ApprovalChoiceDto::ApproveOnce,
+                ApprovalDecision::ApproveForSession { rule_key } => {
+                    ApprovalChoiceDto::ApproveForSession { rule_key }
+                }
+                ApprovalDecision::Deny { reason } => ApprovalChoiceDto::Deny { reason },
+            };
+            let _ = client.reply_approval(&session_id, approval_id, dto).await;
+        }
+    });
+}
+
+fn enqueue_remote_question(
+    client: &DaemonClient,
+    session_id: &str,
+    state: &mut TuiState,
+    info: &PendingQuestionInfo,
+) {
+    let req = AskUserRequest {
+        id: AskUserId(info.id),
+        turn_id: info.turn_id.clone(),
+        call_id: info.call_id.clone(),
+        question: info.question.clone(),
+        options: info
+            .options
+            .iter()
+            .map(|opt| QuestionOption {
+                label: opt.label.clone(),
+                description: opt.description.clone(),
+            })
+            .collect(),
+        multi_select: info.multi_select,
+        allow_custom_input: info.allow_custom_input,
+    };
+    let (pending, rx) = PendingQuestion::channel(req);
+    state.push_question(pending);
+
+    let client = client.clone();
+    let session_id = session_id.to_owned();
+    let question_id = info.id;
+    tokio::spawn(async move {
+        if let Ok(answer) = rx.await {
+            let reply = QuestionReply {
+                selected: answer.selected,
+                custom_text: answer.custom_text,
+                cancelled: answer.cancelled,
+            };
+            let _ = client.reply_question(&session_id, question_id, reply).await;
+        }
+    });
 }
 
 #[cfg(test)]

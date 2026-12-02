@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 
 use clap::Parser as _;
-use orangeagent_cli::{Cli, Commands, execute_run, exit_code_for_outcome, tui};
+use orangeagent_cli::{Cli, Commands, execute_run, exit_code_for_outcome, run_serve, tui};
 use tokio_util::sync::CancellationToken;
 
 #[tokio::main]
@@ -26,6 +26,30 @@ async fn main() -> ExitCode {
                 }
             }
         }
+        Some(Commands::Serve(args)) => {
+            let cancel = CancellationToken::new();
+            let cancel_for_signal = cancel.clone();
+            tokio::spawn(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    cancel_for_signal.cancel();
+                }
+            });
+
+            match run_serve(&args, cancel).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("orangeagent serve error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some(Commands::Attach(args)) => match tui::run_attached_tui(&args).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("orangeagent attach error: {err}");
+                ExitCode::FAILURE
+            }
+        },
         None => match tui::run_tui(&cli.tui).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {

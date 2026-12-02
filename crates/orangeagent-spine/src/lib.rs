@@ -9,6 +9,7 @@ pub mod memory_search;
 pub mod pools;
 pub mod scheduler;
 pub mod session;
+pub mod transport;
 pub mod turn;
 
 pub use lock::{LockLease, ProcessFileLock};

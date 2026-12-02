@@ -1,0 +1,806 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use orangeagent_ai::{LlmProvider, Message, ProviderFamily, TokenUsage};
+use orangeagent_core::{
+    AgentEvent, AgentLoop, CompositeHook, LoopConfig, ToolRegistry, TurnOutcome,
+};
+use orangeagent_harness::{
+    AskUserAnswer, AskUserBroker, AskUserTool, ChannelSubagentSink, DEFAULT_MCP_LAZY_THRESHOLD,
+    ExternalHooksRunner, LspDiagnosticsHook, LspManager, McpClientManager, PendingQuestion,
+    SubagentHooksFactory, SubagentRuntimeConfig, SubagentTool, WorkspaceContext,
+    WorkspaceExtensions, WorktreeManager, register_agent_tools, register_core_tools,
+    register_mcp_tools,
+};
+use orangeagent_sandbox::{ApprovalBroker, ApprovalDecision, PendingApproval};
+use orangeagent_spine::transport::{
+    ApprovalChoiceDto, ApprovalReply, CreateSessionRequest, DaemonBackend, DaemonConfig,
+    DaemonEvent, DaemonHttpError, DaemonServer, HealthResponse, PendingApprovalInfo,
+    PendingQuestionInfo, QuestionOptionDto, QuestionReply, SequencedEvent, SessionEventHub,
+    SessionSnapshot, SessionSummary, SubmitTurnRequest, SubmitTurnResponse,
+};
+use orangeagent_spine::{
+    JsonlSessionStore, SchedulerConfig, SpineScheduler, TurnContext, TurnExecutor, TurnRequest,
+};
+use tokio::sync::{broadcast, mpsc};
+use tokio_util::sync::CancellationToken;
+
+use crate::approval_hook::ApprovalGuardHook;
+use crate::cli::ServeArgs;
+use crate::runner::{
+    DEFAULT_SYSTEM_PROMPT, build_optional_lsp_manager, build_provider_from_params,
+    build_role_model_profile, connect_optional_mcp, open_session_store, outcome_usage,
+    persist_turn_messages,
+};
+use crate::tui::time_machine::default_data_dir;
+
+struct ManagedSession {
+    session_id: String,
+    hub: Arc<SessionEventHub>,
+    store: Arc<Mutex<JsonlSessionStore>>,
+    usage: Arc<Mutex<TokenUsage>>,
+    active_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    approval_broker: ApprovalBroker,
+    ask_broker: AskUserBroker,
+}
+
+impl ManagedSession {
+    fn open(
+        session_id: String,
+        session_path: &std::path::Path,
+        workspace_root: &std::path::Path,
+    ) -> Result<Self, String> {
+        let store = open_session_store(session_path, workspace_root)?;
+        let hub = Arc::new(SessionEventHub::new());
+        let (approval_broker, approval_rx) = ApprovalBroker::channel();
+        let (ask_broker, question_rx) = AskUserBroker::channel();
+
+        spawn_approval_forwarder(Arc::clone(&hub), approval_rx);
+        spawn_question_forwarder(Arc::clone(&hub), question_rx);
+
+        Ok(Self {
+            session_id,
+            hub,
+            store: Arc::new(Mutex::new(store)),
+            usage: Arc::new(Mutex::new(TokenUsage::default())),
+            active_cancel: Arc::new(Mutex::new(None)),
+            approval_broker,
+            ask_broker,
+        })
+    }
+}
+
+fn spawn_approval_forwarder(
+    hub: Arc<SessionEventHub>,
+    mut rx: mpsc::UnboundedReceiver<PendingApproval>,
+) {
+    tokio::spawn(async move {
+        while let Some(pending) = rx.recv().await {
+            let info = PendingApprovalInfo {
+                id: pending.request.id.0,
+                session_id: pending.request.session_id.clone(),
+                category: format!("{:?}", pending.request.category),
+                rule_key: pending.request.rule_key.clone(),
+                summary: pending.request.summary.clone(),
+                detail: pending.request.detail.clone(),
+            };
+            let reply_rx = hub.register_approval(info);
+            tokio::spawn(async move {
+                let decision = match reply_rx.await {
+                    Ok(reply) => match reply.decision {
+                        ApprovalChoiceDto::ApproveOnce => ApprovalDecision::ApproveOnce,
+                        ApprovalChoiceDto::ApproveForSession { rule_key } => {
+                            ApprovalDecision::ApproveForSession { rule_key }
+                        }
+                        ApprovalChoiceDto::Deny { reason } => ApprovalDecision::Deny { reason },
+                    },
+                    Err(_) => ApprovalDecision::Deny {
+                        reason: "approval cancelled".to_owned(),
+                    },
+                };
+                let _ = pending.respond(decision);
+            });
+        }
+    });
+}
+
+fn spawn_question_forwarder(
+    hub: Arc<SessionEventHub>,
+    mut rx: mpsc::UnboundedReceiver<PendingQuestion>,
+) {
+    tokio::spawn(async move {
+        while let Some(pending) = rx.recv().await {
+            let info = PendingQuestionInfo {
+                id: pending.request.id.0,
+                turn_id: pending.request.turn_id.clone(),
+                call_id: pending.request.call_id.clone(),
+                question: pending.request.question.clone(),
+                options: pending
+                    .request
+                    .options
+                    .iter()
+                    .map(|opt| QuestionOptionDto {
+                        label: opt.label.clone(),
+                        description: opt.description.clone(),
+                    })
+                    .collect(),
+                multi_select: pending.request.multi_select,
+                allow_custom_input: pending.request.allow_custom_input,
+            };
+            let reply_rx = hub.register_question(info);
+            tokio::spawn(async move {
+                let answer = match reply_rx.await {
+                    Ok(reply) => AskUserAnswer {
+                        selected: reply.selected,
+                        custom_text: reply.custom_text,
+                        cancelled: reply.cancelled,
+                    },
+                    Err(_) => AskUserAnswer::cancelled(),
+                };
+                let _ = pending.respond(answer);
+            });
+        }
+    });
+}
+
+struct DaemonRuntimeConfig {
+    workspace: WorkspaceContext,
+    model: String,
+    explore_model: Option<String>,
+    provider_family: ProviderFamily,
+    provider: Arc<dyn LlmProvider>,
+    system_prompt: String,
+    max_iterations: usize,
+    external_hooks: Option<Arc<ExternalHooksRunner>>,
+    mcp_manager: Option<Arc<McpClientManager>>,
+    lsp_manager: Option<Arc<LspManager>>,
+    worktree_manager: Arc<WorktreeManager>,
+    sessions: Arc<Mutex<HashMap<String, Arc<ManagedSession>>>>,
+}
+
+struct DaemonTurnExecutor {
+    runtime: Arc<DaemonRuntimeConfig>,
+}
+
+#[async_trait]
+impl TurnExecutor for DaemonTurnExecutor {
+    #[allow(clippy::too_many_lines)]
+    async fn execute(&self, ctx: TurnContext) -> TurnOutcome {
+        let session = {
+            let guard = self
+                .runtime
+                .sessions
+                .lock()
+                .expect("daemon sessions mutex poisoned");
+            guard.get(&ctx.session_id).cloned()
+        };
+        let Some(session) = session else {
+            return TurnOutcome::Failed {
+                error: format!("unknown daemon session `{}`", ctx.session_id),
+                iterations: 0,
+                total_usage: TokenUsage::default(),
+            };
+        };
+
+        {
+            let mut active = session
+                .active_cancel
+                .lock()
+                .expect("active_cancel mutex poisoned");
+            *active = Some(ctx.cancel.clone());
+        }
+
+        session.hub.publish(DaemonEvent::UserMessage {
+            turn_id: ctx.turn_id.clone(),
+            text: ctx.text.clone(),
+        });
+
+        let mut messages: Vec<Message> = {
+            let store = session.store.lock().expect("session store mutex poisoned");
+            match store.branch_messages(None) {
+                Ok(msgs) => msgs,
+                Err(err) => {
+                    let msg = format!("failed to load session history: {err}");
+                    *session
+                        .active_cancel
+                        .lock()
+                        .expect("active_cancel mutex poisoned") = None;
+                    session.hub.publish(DaemonEvent::SessionError {
+                        message: msg.clone(),
+                    });
+                    return TurnOutcome::Failed {
+                        error: msg,
+                        iterations: 0,
+                        total_usage: TokenUsage::default(),
+                    };
+                }
+            }
+        };
+        let initial_len = messages.len();
+        messages.push(Message::user(&ctx.text));
+
+        let mut registry = ToolRegistry::new();
+        register_core_tools(&mut registry, self.runtime.workspace.clone());
+        if let Some(mcp) = &self.runtime.mcp_manager {
+            let _ = register_mcp_tools(&mut registry, Arc::clone(mcp), DEFAULT_MCP_LAZY_THRESHOLD);
+        }
+
+        let subagent_sink = Arc::new(ChannelSubagentSink::new(2, Some(ctx.steer.clone()), None));
+        let bg_cancel = ctx.cancel.child_token();
+        let profile = build_role_model_profile(
+            self.runtime.provider_family,
+            &self.runtime.model,
+            self.runtime.explore_model.as_deref(),
+        );
+        let hook_session = session.session_id.clone();
+        let hook_broker = session.approval_broker.clone();
+        let sub_ext_hooks = self.runtime.external_hooks.clone();
+        let hooks_factory: SubagentHooksFactory = Arc::new(move |ws_root, child_cancel| {
+            let mut sub_hooks = CompositeHook::new();
+            if let Some(ext) = &sub_ext_hooks {
+                sub_hooks.push(Arc::clone(ext) as Arc<dyn orangeagent_core::AgentHook>);
+            }
+            sub_hooks.push(Arc::new(ApprovalGuardHook::new(
+                hook_session.clone(),
+                ws_root.to_path_buf(),
+                hook_broker.clone(),
+                child_cancel,
+            )));
+            sub_hooks
+        });
+        let subagent = SubagentTool::new(
+            SubagentRuntimeConfig::new(
+                self.runtime.workspace.clone(),
+                Arc::clone(&self.runtime.provider),
+                profile,
+            )
+            .with_worktree_manager(Arc::clone(&self.runtime.worktree_manager))
+            .with_background_sink(subagent_sink)
+            .with_background_cancel(bg_cancel)
+            .with_write_hooks_factory(hooks_factory),
+        );
+        let ask_user = AskUserTool::new(session.ask_broker.clone());
+        register_agent_tools(&mut registry, subagent, ask_user);
+
+        let mut hooks = CompositeHook::new();
+        hooks.push(Arc::new(ApprovalGuardHook::new(
+            session.session_id.clone(),
+            self.runtime.workspace.root(),
+            session.approval_broker.clone(),
+            ctx.cancel.clone(),
+        )));
+        if let Some(ext) = &self.runtime.external_hooks {
+            hooks.push(Arc::clone(ext) as Arc<dyn orangeagent_core::AgentHook>);
+        }
+        if let Some(lsp) = &self.runtime.lsp_manager {
+            hooks.push(Arc::new(LspDiagnosticsHook::new(Arc::clone(lsp))));
+        }
+
+        let mut config = LoopConfig::new(&self.runtime.model);
+        config.system = Some(self.runtime.system_prompt.clone());
+        config.max_iterations = self.runtime.max_iterations;
+
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
+        let hub_for_events = Arc::clone(&session.hub);
+        let forward_handle = tokio::spawn(async move {
+            while let Some(event) = ev_rx.recv().await {
+                hub_for_events.publish(DaemonEvent::Agent { event });
+            }
+        });
+
+        let agent_loop =
+            AgentLoop::new(Arc::clone(&self.runtime.provider), registry, hooks, config);
+        let outcome = agent_loop
+            .run_turn(
+                &ctx.turn_id,
+                &mut messages,
+                &ctx.steer,
+                Some(&ev_tx),
+                ctx.cancel,
+            )
+            .await;
+        drop(ev_tx);
+
+        let _ = forward_handle.await;
+
+        {
+            let mut active = session
+                .active_cancel
+                .lock()
+                .expect("active_cancel mutex poisoned");
+            *active = None;
+        }
+
+        let turn_usage = outcome_usage(&outcome);
+        {
+            let mut total = session.usage.lock().expect("usage mutex poisoned");
+            total.accumulate(&turn_usage);
+        }
+
+        let active_leaf_id = {
+            let mut store = session.store.lock().expect("session store mutex poisoned");
+            if let Err(err) = persist_turn_messages(
+                &mut store,
+                &messages,
+                initial_len,
+                &ctx.turn_id,
+                turn_usage,
+                None,
+                None,
+            ) {
+                session.hub.publish(DaemonEvent::SessionError {
+                    message: format!("failed to persist turn messages: {err}"),
+                });
+            }
+            store.active_leaf_id().map(ToOwned::to_owned)
+        };
+
+        session.hub.publish(DaemonEvent::TurnCompleted {
+            turn_id: ctx.turn_id,
+            outcome: outcome.clone(),
+            active_leaf_id,
+        });
+
+        outcome
+    }
+}
+
+/// Production [`DaemonBackend`] backed by [`SpineScheduler`], `AgentLoop`, and
+/// `JsonlSessionStore`.
+pub struct CliDaemonBackend {
+    runtime: Arc<DaemonRuntimeConfig>,
+    data_dir: PathBuf,
+    scheduler: SpineScheduler,
+}
+
+impl CliDaemonBackend {
+    pub async fn from_serve_args(args: &ServeArgs) -> Result<Arc<Self>, String> {
+        let workspace = WorkspaceContext::new(&args.workspace)
+            .map_err(|err| format!("invalid workspace `{}`: {err}", args.workspace.display()))?;
+        let data_dir = args.data_dir.clone().unwrap_or_else(default_data_dir);
+        let extensions = WorkspaceExtensions::discover(workspace.root(), Some(&data_dir));
+        let workspace = extensions.apply_read_roots(workspace);
+        let external_hooks = extensions.hook_runner().map(Arc::new);
+        let provider = build_provider_from_params(
+            args.provider,
+            args.base_url.as_deref(),
+            args.api_key.as_deref(),
+            args.vcr_replay.as_deref(),
+            args.vcr_record.as_deref(),
+            args.vcr_strict_hash,
+        )?;
+        let lsp_manager = build_optional_lsp_manager(args.lsp, workspace.root());
+        let mcp_manager = connect_optional_mcp(workspace.root(), &data_dir).await;
+        let system_prompt = args
+            .system
+            .clone()
+            .unwrap_or_else(|| extensions.compose_system_prompt(DEFAULT_SYSTEM_PROMPT));
+        let worktree_manager = Arc::new(WorktreeManager::with_defaults(workspace.root()));
+
+        let runtime = Arc::new(DaemonRuntimeConfig {
+            workspace,
+            model: args.model.clone(),
+            explore_model: args.explore_model.clone(),
+            provider_family: args.provider.family(),
+            provider,
+            system_prompt,
+            max_iterations: args.max_iterations.max(1),
+            external_hooks,
+            mcp_manager,
+            lsp_manager,
+            worktree_manager,
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+        });
+
+        let executor = Arc::new(DaemonTurnExecutor {
+            runtime: Arc::clone(&runtime),
+        });
+        let scheduler = SpineScheduler::new(executor, SchedulerConfig::default());
+
+        Ok(Arc::new(Self {
+            runtime,
+            data_dir,
+            scheduler,
+        }))
+    }
+
+    pub async fn shutdown(&self) {
+        self.scheduler.shutdown(Some(Duration::from_secs(5))).await;
+    }
+
+    fn session_path(&self, session_id: &str) -> PathBuf {
+        self.data_dir
+            .join("sessions")
+            .join(format!("{session_id}.jsonl"))
+    }
+
+    fn get_or_load_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Arc<ManagedSession>, DaemonHttpError> {
+        validate_session_id(session_id)?;
+        {
+            let guard = self
+                .runtime
+                .sessions
+                .lock()
+                .expect("daemon sessions mutex poisoned");
+            if let Some(existing) = guard.get(session_id) {
+                return Ok(Arc::clone(existing));
+            }
+        }
+
+        let path = self.session_path(session_id);
+        let session = Arc::new(
+            ManagedSession::open(session_id.to_owned(), &path, self.runtime.workspace.root())
+                .map_err(DaemonHttpError::internal)?,
+        );
+        let mut guard = self
+            .runtime
+            .sessions
+            .lock()
+            .expect("daemon sessions mutex poisoned");
+        let entry = guard
+            .entry(session_id.to_owned())
+            .or_insert_with(|| Arc::clone(&session));
+        Ok(Arc::clone(entry))
+    }
+
+    fn get_existing_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Arc<ManagedSession>, DaemonHttpError> {
+        validate_session_id(session_id)?;
+        let guard = self
+            .runtime
+            .sessions
+            .lock()
+            .expect("daemon sessions mutex poisoned");
+        guard
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| DaemonHttpError::not_found(format!("session `{session_id}` not found")))
+    }
+
+    fn build_snapshot(&self, sess: &ManagedSession) -> Result<SessionSnapshot, DaemonHttpError> {
+        let (status, last_seq, pending_approvals, pending_questions) = sess.hub.state_snapshot();
+        let (active_leaf_id, messages) = {
+            let store = sess.store.lock().expect("session store mutex poisoned");
+            let leaf = store.active_leaf_id().map(ToOwned::to_owned);
+            let msgs = store
+                .branch_messages(None)
+                .map_err(|err| DaemonHttpError::internal(format!("load messages: {err}")))?;
+            (leaf, msgs)
+        };
+        let usage = *sess.usage.lock().expect("usage mutex poisoned");
+        Ok(SessionSnapshot {
+            session_id: sess.session_id.clone(),
+            workspace_root: self.runtime.workspace.root().display().to_string(),
+            model: self.runtime.model.clone(),
+            active_leaf_id,
+            status,
+            last_seq,
+            messages,
+            usage,
+            pending_approvals,
+            pending_questions,
+        })
+    }
+}
+
+#[async_trait]
+impl DaemonBackend for CliDaemonBackend {
+    async fn health(&self) -> HealthResponse {
+        let active_sessions = self
+            .runtime
+            .sessions
+            .lock()
+            .expect("daemon sessions mutex poisoned")
+            .len();
+        let stats = self.scheduler.pool_stats();
+        HealthResponse {
+            status: "ok".to_owned(),
+            pid: std::process::id(),
+            active_sessions,
+            user_in_flight: stats.user_in_flight,
+            system_in_flight: stats.system_in_flight,
+        }
+    }
+
+    async fn list_sessions(&self) -> Result<Vec<SessionSummary>, DaemonHttpError> {
+        let sessions: Vec<Arc<ManagedSession>> = {
+            let guard = self
+                .runtime
+                .sessions
+                .lock()
+                .expect("daemon sessions mutex poisoned");
+            guard.values().cloned().collect()
+        };
+        let mut summaries = Vec::with_capacity(sessions.len());
+        for sess in sessions {
+            let (status, last_seq, _, _) = sess.hub.state_snapshot();
+            let message_count = {
+                let store = sess.store.lock().expect("session store mutex poisoned");
+                store.branch_messages(None).map_or(0, |m| m.len())
+            };
+            summaries.push(SessionSummary {
+                session_id: sess.session_id.clone(),
+                workspace_root: self.runtime.workspace.root().display().to_string(),
+                model: self.runtime.model.clone(),
+                status,
+                last_seq,
+                message_count,
+            });
+        }
+        summaries.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+        Ok(summaries)
+    }
+
+    async fn create_session(
+        &self,
+        req: CreateSessionRequest,
+    ) -> Result<SessionSnapshot, DaemonHttpError> {
+        let session_id = req.session_id.unwrap_or_else(generate_session_id);
+        let sess = self.get_or_load_session(&session_id)?;
+        self.build_snapshot(&sess)
+    }
+
+    async fn get_session(&self, session_id: &str) -> Result<SessionSnapshot, DaemonHttpError> {
+        let sess = self.get_or_load_session(session_id)?;
+        self.build_snapshot(&sess)
+    }
+
+    async fn subscribe_events(
+        &self,
+        session_id: &str,
+        after_seq: u64,
+    ) -> Result<(Vec<SequencedEvent>, broadcast::Receiver<SequencedEvent>), DaemonHttpError> {
+        let sess = self.get_existing_session(session_id)?;
+        Ok(sess.hub.subscribe_from(after_seq))
+    }
+
+    async fn submit_turn(
+        &self,
+        session_id: &str,
+        req: SubmitTurnRequest,
+    ) -> Result<SubmitTurnResponse, DaemonHttpError> {
+        if req.text.trim().is_empty() {
+            return Err(DaemonHttpError::bad_request("turn text must not be empty"));
+        }
+        let _ = self.get_or_load_session(session_id)?;
+        let turn_req = TurnRequest::user(session_id, req.text).with_busy_policy(req.busy_policy);
+        let handle = self
+            .scheduler
+            .submit(turn_req)
+            .map_err(|err| DaemonHttpError::conflict(err.to_string()))?;
+        tokio::spawn(async move {
+            let _ = handle.wait().await;
+        });
+        Ok(SubmitTurnResponse {
+            session_id: session_id.to_owned(),
+            accepted: true,
+        })
+    }
+
+    async fn interrupt_turn(&self, session_id: &str) -> Result<(), DaemonHttpError> {
+        let sess = self.get_existing_session(session_id)?;
+        let cancel = sess
+            .active_cancel
+            .lock()
+            .expect("active_cancel mutex poisoned")
+            .clone();
+        if let Some(token) = cancel {
+            token.cancel();
+        }
+        Ok(())
+    }
+
+    async fn reply_approval(
+        &self,
+        session_id: &str,
+        approval_id: u64,
+        reply: ApprovalReply,
+    ) -> Result<(), DaemonHttpError> {
+        let sess = self.get_existing_session(session_id)?;
+        sess.hub.resolve_approval(approval_id, reply)
+    }
+
+    async fn reply_question(
+        &self,
+        session_id: &str,
+        question_id: u64,
+        reply: QuestionReply,
+    ) -> Result<(), DaemonHttpError> {
+        let sess = self.get_existing_session(session_id)?;
+        sess.hub.resolve_question(question_id, reply)
+    }
+}
+
+fn validate_session_id(session_id: &str) -> Result<(), DaemonHttpError> {
+    if session_id.is_empty()
+        || session_id.len() > 128
+        || !session_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(DaemonHttpError::bad_request(
+            "invalid session_id: must be 1..=128 ASCII alphanumeric, '-' or '_' characters",
+        ));
+    }
+    Ok(())
+}
+
+fn generate_session_id() -> String {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    format!("sess-{millis}")
+}
+
+/// Resolve the default Unix Domain Socket path for `serve` and `attach`.
+pub fn default_socket_path(data_dir: Option<&std::path::Path>) -> PathBuf {
+    let base = data_dir.map_or_else(default_data_dir, std::path::Path::to_path_buf);
+    base.join("orangeagent.sock")
+}
+
+/// Run `orangeagent serve` until `cancel` is triggered.
+pub async fn run_serve(args: &ServeArgs, cancel: CancellationToken) -> Result<(), String> {
+    let data_dir = args.data_dir.clone().unwrap_or_else(default_data_dir);
+    let socket_path = args
+        .socket
+        .clone()
+        .unwrap_or_else(|| default_socket_path(Some(&data_dir)));
+    let lock_path = data_dir.join("daemon.lock");
+
+    let backend = CliDaemonBackend::from_serve_args(args).await?;
+    let handle = DaemonServer::start(
+        backend.clone(),
+        DaemonConfig {
+            socket_path: Some(socket_path.clone()),
+            tcp_addr: args.listen,
+            lock_path: Some(lock_path),
+        },
+    )
+    .await
+    .map_err(|err| format!("failed to start daemon: {err}"))?;
+
+    eprintln!(
+        "orangeagent daemon listening on unix://{}",
+        socket_path.display()
+    );
+    if let Some(addr) = handle.tcp_addr() {
+        eprintln!("orangeagent daemon also listening on http://{addr}");
+    }
+
+    cancel.cancelled().await;
+    eprintln!("orangeagent daemon shutting down...");
+    backend.shutdown().await;
+    handle.shutdown().await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use orangeagent_spine::BusyPolicy;
+    use orangeagent_spine::transport::DaemonClient;
+
+    use super::*;
+    use crate::cli::ProviderArg;
+
+    #[tokio::test]
+    async fn daemon_serve_and_attach_vcr_roundtrip() {
+        let ws = tempfile::tempdir().expect("ws");
+        let data = tempfile::tempdir().expect("data");
+        let cassette_path = data.path().join("cassette.jsonl");
+        let cassette = orangeagent_ai::VcrCassette {
+            interactions: vec![orangeagent_ai::VcrInteraction {
+                request_hash: "any".to_owned(),
+                model: "gpt-4o-mini".to_owned(),
+                initial_error: None,
+                items: vec![
+                    orangeagent_ai::VcrItem::Event {
+                        event: orangeagent_ai::StreamEvent::TextDelta {
+                            text: "Hello from daemon!".to_owned(),
+                        },
+                    },
+                    orangeagent_ai::VcrItem::Event {
+                        event: orangeagent_ai::StreamEvent::Done {
+                            reason: orangeagent_ai::FinishReason::Stop,
+                        },
+                    },
+                ],
+            }],
+        };
+        cassette.save_jsonl(&cassette_path).expect("write cassette");
+
+        let sock_path = data.path().join("test.sock");
+        let lock_path = data.path().join("daemon.lock");
+        let args = ServeArgs {
+            workspace: ws.path().to_path_buf(),
+            model: "gpt-4o-mini".to_owned(),
+            explore_model: None,
+            provider: ProviderArg::OpenaiChat,
+            base_url: None,
+            api_key: None,
+            lsp: false,
+            system: None,
+            max_iterations: 4,
+            data_dir: Some(data.path().to_path_buf()),
+            socket: Some(sock_path.clone()),
+            listen: None,
+            vcr_replay: Some(cassette_path),
+            vcr_record: None,
+            vcr_strict_hash: false,
+        };
+
+        let backend = CliDaemonBackend::from_serve_args(&args)
+            .await
+            .expect("build backend");
+        let handle = DaemonServer::start(
+            backend.clone(),
+            DaemonConfig {
+                socket_path: Some(sock_path.clone()),
+                tcp_addr: None,
+                lock_path: Some(lock_path),
+            },
+        )
+        .await
+        .expect("start server");
+
+        let client_a = DaemonClient::unix(&sock_path);
+        let client_b = DaemonClient::unix(&sock_path);
+
+        let bad_err = client_a
+            .create_session(Some("../evil".to_owned()))
+            .await
+            .expect_err("path traversal session_id must fail");
+        assert!(matches!(
+            bad_err,
+            orangeagent_spine::transport::DaemonClientError::Http { status: 400, .. }
+        ));
+
+        let snap = client_a
+            .create_session(Some("demo".to_owned()))
+            .await
+            .expect("create session");
+        assert_eq!(snap.session_id, "demo");
+
+        let mut stream_a = client_a.subscribe_events("demo", 0).await.expect("sse a");
+        let mut stream_b = client_b.subscribe_events("demo", 0).await.expect("sse b");
+
+        client_a
+            .submit_turn("demo", "say hi", BusyPolicy::Append)
+            .await
+            .expect("submit turn");
+
+        let mut completed_a = false;
+        let mut completed_b = false;
+        for _ in 0..20 {
+            if !completed_a
+                && let Some(ev) = stream_a.next_event().await.expect("next a")
+                && matches!(ev.event, DaemonEvent::TurnCompleted { .. })
+            {
+                completed_a = true;
+            }
+            if !completed_b
+                && let Some(ev) = stream_b.next_event().await.expect("next b")
+                && matches!(ev.event, DaemonEvent::TurnCompleted { .. })
+            {
+                completed_b = true;
+            }
+            if completed_a && completed_b {
+                break;
+            }
+        }
+        assert!(completed_a && completed_b);
+
+        let final_snap = client_b.get_session("demo").await.expect("get session");
+        assert!(final_snap.messages.len() >= 2);
+
+        backend.shutdown().await;
+        handle.shutdown().await;
+    }
+}

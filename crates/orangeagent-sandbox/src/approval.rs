@@ -59,6 +59,18 @@ pub struct PendingApproval {
 }
 
 impl PendingApproval {
+    /// Create a [`PendingApproval`] paired with its one-shot decision receiver.
+    pub fn channel(request: ApprovalRequest) -> (Self, oneshot::Receiver<ApprovalDecision>) {
+        let (tx, rx) = oneshot::channel();
+        (
+            Self {
+                request,
+                responder: tx,
+            },
+            rx,
+        )
+    }
+
     pub fn respond(self, decision: ApprovalDecision) -> Result<(), ApprovalDecision> {
         self.responder.send(decision)
     }

@@ -407,6 +407,54 @@ impl TuiState {
         true
     }
 
+    /// Dismiss a pending approval resolved by another attached client.
+    pub fn dismiss_approval_by_id(&mut self, approval_id: u64, choice: &str) -> bool {
+        let Some(pos) = self
+            .pending_approvals
+            .iter()
+            .position(|p| p.request.id.0 == approval_id)
+        else {
+            return false;
+        };
+        let removed = self.pending_approvals.remove(pos);
+        if let Some(pending) = removed {
+            self.pending_scrollback.push(Line::from(Span::styled(
+                format!(
+                    "[approval] resolved remotely ({choice}): {}",
+                    pending.request.summary
+                ),
+                self.theme.info_style(),
+            )));
+        }
+        self.restore_phase_after_modal();
+        true
+    }
+
+    /// Dismiss a pending question resolved by another attached client.
+    pub fn dismiss_question_by_id(&mut self, question_id: u64, cancelled: bool) -> bool {
+        let Some(pos) = self
+            .pending_questions
+            .iter()
+            .position(|p| p.request.id.0 == question_id)
+        else {
+            return false;
+        };
+        let removed = self.pending_questions.remove(pos);
+        if let Some(pending) = removed {
+            let status = if cancelled { "cancelled" } else { "answered" };
+            self.pending_scrollback.push(Line::from(Span::styled(
+                format!("[ask_user] {status} remotely: {}", pending.request.question),
+                self.theme.info_style(),
+            )));
+        }
+        self.question_draft = self
+            .pending_questions
+            .front()
+            .map(|next| QuestionModalDraft::for_request(&next.request));
+        self.restore_phase_after_modal();
+        true
+    }
+
     fn capture_suspended_phase(&mut self) {
         if self.suspended_phase.is_none()
             && !matches!(
