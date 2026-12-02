@@ -63,6 +63,8 @@ pub enum Commands {
     Attach(AttachArgs),
     /// Start an Agent Client Protocol (ACP) stdio JSON-RPC 2.0 server for IDE integration.
     Acp(AcpArgs),
+    /// Run health diagnostics (sandbox, SQLite, extensions, and optional `--probe` LLM check).
+    Doctor(DoctorArgs),
 }
 
 /// Arguments for the default interactive Inline TUI (`orangeagent`).
@@ -247,6 +249,10 @@ pub struct ServeArgs {
     #[arg(long)]
     pub listen: Option<SocketAddr>,
 
+    /// Optional JSON file defining periodic cron jobs (defaults to `<data_dir>/cron.json` if present).
+    #[arg(long)]
+    pub cron_config: Option<PathBuf>,
+
     /// Replay a recorded VCR JSONL cassette offline instead of making network requests.
     #[arg(long, conflicts_with = "vcr_record")]
     pub vcr_replay: Option<PathBuf>,
@@ -333,6 +339,50 @@ pub struct AcpArgs {
     /// Record live provider interactions into a VCR JSONL cassette file.
     #[arg(long, conflicts_with = "vcr_replay")]
     pub vcr_record: Option<PathBuf>,
+
+    /// Enforce strict request-fingerprint matching when replaying a VCR cassette.
+    #[arg(long, default_value_t = false)]
+    pub vcr_strict_hash: bool,
+}
+
+/// Arguments for `orangeagent doctor`.
+#[derive(Debug, Clone, Args)]
+pub struct DoctorArgs {
+    /// Workspace root directory to inspect.
+    #[arg(short, long, default_value = ".")]
+    pub workspace: PathBuf,
+
+    /// Model name used when `--probe` is enabled.
+    #[arg(short, long, env = "ORANGEAGENT_MODEL", default_value = "gpt-4o-mini")]
+    pub model: String,
+
+    /// LLM wire protocol family (`openai-chat`, `openai-responses`, `anthropic`, `gemini`).
+    #[arg(long, value_enum, env = "ORANGEAGENT_PROVIDER", default_value_t = ProviderArg::OpenaiChat)]
+    pub provider: ProviderArg,
+
+    /// Provider base URL (defaults to each provider's official endpoint).
+    #[arg(long, env = "ORANGEAGENT_BASE_URL")]
+    pub base_url: Option<String>,
+
+    /// Bearer / provider API key (falls back to `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY`).
+    #[arg(long, env = "ORANGEAGENT_API_KEY")]
+    pub api_key: Option<String>,
+
+    /// Base directory for OrangeAgent state (`index.sqlite`, `sessions`, `snapshots`).
+    #[arg(long, env = "ORANGEAGENT_DATA_DIR")]
+    pub data_dir: Option<PathBuf>,
+
+    /// Send a minimal 1-token LLM streaming probe to verify provider connectivity.
+    #[arg(long, default_value_t = false)]
+    pub probe: bool,
+
+    /// Emit machine-readable JSON diagnostics.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+
+    /// Replay a recorded VCR JSONL cassette offline for `--probe`.
+    #[arg(long)]
+    pub vcr_replay: Option<PathBuf>,
 
     /// Enforce strict request-fingerprint matching when replaying a VCR cassette.
     #[arg(long, default_value_t = false)]
@@ -479,6 +529,30 @@ mod tests {
                 assert!(acp.lsp);
             }
             _ => panic!("expected Acp subcommand"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_doctor_subcommand() {
+        let cli = Cli::try_parse_from([
+            "orangeagent",
+            "doctor",
+            "--probe",
+            "--json",
+            "--provider",
+            "gemini",
+            "-m",
+            "gemini-2.5-flash",
+        ])
+        .expect("parse doctor subcommand");
+        match cli.command {
+            Some(Commands::Doctor(doc)) => {
+                assert!(doc.probe);
+                assert!(doc.json);
+                assert_eq!(doc.provider, ProviderArg::Gemini);
+                assert_eq!(doc.model, "gemini-2.5-flash");
+            }
+            _ => panic!("expected Doctor subcommand"),
         }
     }
 }

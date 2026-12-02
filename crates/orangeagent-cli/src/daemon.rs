@@ -467,6 +467,20 @@ impl CliDaemonBackend {
         self.scheduler.shutdown(Some(Duration::from_secs(5))).await;
     }
 
+    /// Submit a scheduled `Origin::Cron` turn and await its completion.
+    pub async fn submit_cron_turn(&self, session_id: &str, text: &str) -> Result<(), String> {
+        validate_session_id(session_id).map_err(|err| err.message)?;
+        let _ = self
+            .get_or_load_session(session_id)
+            .map_err(|err| err.message)?;
+        let handle = self
+            .scheduler
+            .submit(TurnRequest::cron(session_id, text))
+            .map_err(|err| err.to_string())?;
+        handle.wait().await.map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
     fn session_path(&self, session_id: &str) -> PathBuf {
         self.data_dir
             .join("sessions")
@@ -731,8 +745,32 @@ pub async fn run_serve(args: &ServeArgs, cancel: CancellationToken) -> Result<()
         eprintln!("orangeagent daemon also listening on http://{addr}");
     }
 
+    let cron_path = args
+        .cron_config
+        .clone()
+        .unwrap_or_else(|| data_dir.join("cron.json"));
+    let cron_handle =
+        match crate::cron::CronScheduler::load_optional(&cron_path, data_dir.join("locks")) {
+            Ok(Some(sched)) => {
+                eprintln!(
+                    "orangeagent cron scheduler active ({})",
+                    cron_path.display()
+                );
+                Some(sched.spawn(backend.clone(), cancel.clone()))
+            }
+            Ok(None) => None,
+            Err(err) => {
+                backend.shutdown().await;
+                handle.shutdown().await;
+                return Err(err);
+            }
+        };
+
     cancel.cancelled().await;
     eprintln!("orangeagent daemon shutting down...");
+    if let Some(cron) = cron_handle {
+        let _ = cron.await;
+    }
     backend.shutdown().await;
     handle.shutdown().await;
     Ok(())
@@ -762,6 +800,7 @@ mod tests {
     use crate::cli::ProviderArg;
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn daemon_serve_and_attach_vcr_roundtrip() {
         let ws = tempfile::tempdir().expect("ws");
         let data = tempfile::tempdir().expect("data");
@@ -802,6 +841,7 @@ mod tests {
             data_dir: Some(data.path().to_path_buf()),
             socket: Some(sock_path.clone()),
             listen: None,
+            cron_config: None,
             vcr_replay: Some(cassette_path),
             vcr_record: None,
             vcr_strict_hash: false,
