@@ -61,6 +61,8 @@ pub enum Commands {
     Serve(ServeArgs),
     /// Attach the Inline Viewport TUI to a running daemon session.
     Attach(AttachArgs),
+    /// Start an Agent Client Protocol (ACP) stdio JSON-RPC 2.0 server for IDE integration.
+    Acp(AcpArgs),
 }
 
 /// Arguments for the default interactive Inline TUI (`orangeagent`).
@@ -281,6 +283,62 @@ pub struct AttachArgs {
     pub viewport_height: u16,
 }
 
+/// Arguments for `orangeagent acp`.
+#[derive(Debug, Clone, Args)]
+pub struct AcpArgs {
+    /// Workspace root directory exposed to coding tools.
+    #[arg(short, long, default_value = ".")]
+    pub workspace: PathBuf,
+
+    /// Model name passed to the provider.
+    #[arg(short, long, env = "ORANGEAGENT_MODEL", default_value = "gpt-4o-mini")]
+    pub model: String,
+
+    /// Optional lighter/faster model used for read-only exploration subagents.
+    #[arg(long, env = "ORANGEAGENT_EXPLORE_MODEL")]
+    pub explore_model: Option<String>,
+
+    /// LLM wire protocol family (`openai-chat`, `openai-responses`, `anthropic`, `gemini`).
+    #[arg(long, value_enum, env = "ORANGEAGENT_PROVIDER", default_value_t = ProviderArg::OpenaiChat)]
+    pub provider: ProviderArg,
+
+    /// Provider base URL (defaults to each provider's official endpoint).
+    #[arg(long, env = "ORANGEAGENT_BASE_URL")]
+    pub base_url: Option<String>,
+
+    /// Bearer / provider API key (falls back to `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY`).
+    #[arg(long, env = "ORANGEAGENT_API_KEY")]
+    pub api_key: Option<String>,
+
+    /// Enable optional post-write LSP diagnostics (`<=300ms` timeout).
+    #[arg(long, env = "ORANGEAGENT_LSP", default_value_t = false)]
+    pub lsp: bool,
+
+    /// Optional custom system prompt (overrides the static default prompt).
+    #[arg(long)]
+    pub system: Option<String>,
+
+    /// Maximum ReAct iterations per turn before aborting.
+    #[arg(long, default_value_t = 25)]
+    pub max_iterations: usize,
+
+    /// Base directory for OrangeAgent state (sessions, snapshots).
+    #[arg(long, env = "ORANGEAGENT_DATA_DIR")]
+    pub data_dir: Option<PathBuf>,
+
+    /// Replay a recorded VCR JSONL cassette offline instead of making network requests.
+    #[arg(long, conflicts_with = "vcr_record")]
+    pub vcr_replay: Option<PathBuf>,
+
+    /// Record live provider interactions into a VCR JSONL cassette file.
+    #[arg(long, conflicts_with = "vcr_replay")]
+    pub vcr_record: Option<PathBuf>,
+
+    /// Enforce strict request-fingerprint matching when replaying a VCR cassette.
+    #[arg(long, default_value_t = false)]
+    pub vcr_strict_hash: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,6 +454,31 @@ mod tests {
                 assert_eq!(attach.viewport_height, 16);
             }
             _ => panic!("expected Attach subcommand"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_acp_subcommand() {
+        let acp_cli = Cli::try_parse_from([
+            "orangeagent",
+            "acp",
+            "-w",
+            "/tmp/repo",
+            "--provider",
+            "anthropic",
+            "-m",
+            "claude-sonnet-4-6",
+            "--lsp",
+        ])
+        .expect("parse acp subcommand");
+        match acp_cli.command {
+            Some(Commands::Acp(acp)) => {
+                assert_eq!(acp.workspace, PathBuf::from("/tmp/repo"));
+                assert_eq!(acp.provider, ProviderArg::Anthropic);
+                assert_eq!(acp.model, "claude-sonnet-4-6");
+                assert!(acp.lsp);
+            }
+            _ => panic!("expected Acp subcommand"),
         }
     }
 }

@@ -1,5 +1,8 @@
+pub mod acp;
 pub mod daemon;
 pub mod in_process;
+
+pub use acp::{AcpError, serve_acp_stdio};
 
 pub use daemon::{
     ApprovalChoiceDto, ApprovalReply, CreateSessionRequest, DaemonBackend, DaemonClient,

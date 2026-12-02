@@ -20,7 +20,7 @@ use orangeagent_spine::transport::{
     ApprovalChoiceDto, ApprovalReply, CreateSessionRequest, DaemonBackend, DaemonConfig,
     DaemonEvent, DaemonHttpError, DaemonServer, HealthResponse, PendingApprovalInfo,
     PendingQuestionInfo, QuestionOptionDto, QuestionReply, SequencedEvent, SessionEventHub,
-    SessionSnapshot, SessionSummary, SubmitTurnRequest, SubmitTurnResponse,
+    SessionSnapshot, SessionSummary, SubmitTurnRequest, SubmitTurnResponse, serve_acp_stdio,
 };
 use orangeagent_spine::{
     JsonlSessionStore, SchedulerConfig, SpineScheduler, TurnContext, TurnExecutor, TurnRequest,
@@ -29,7 +29,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::approval_hook::ApprovalGuardHook;
-use crate::cli::ServeArgs;
+use crate::cli::{AcpArgs, ProviderArg, ServeArgs};
 use crate::runner::{
     DEFAULT_SYSTEM_PROMPT, build_optional_lsp_manager, build_provider_from_params,
     build_role_model_profile, connect_optional_mcp, open_session_store, outcome_usage,
@@ -356,38 +356,94 @@ pub struct CliDaemonBackend {
     scheduler: SpineScheduler,
 }
 
+struct BackendInitParams<'a> {
+    workspace: &'a std::path::Path,
+    model: &'a str,
+    explore_model: Option<&'a str>,
+    provider: ProviderArg,
+    base_url: Option<&'a str>,
+    api_key: Option<&'a str>,
+    lsp: bool,
+    system: Option<&'a str>,
+    max_iterations: usize,
+    data_dir: Option<&'a std::path::Path>,
+    vcr_replay: Option<&'a std::path::Path>,
+    vcr_record: Option<&'a std::path::Path>,
+    vcr_strict_hash: bool,
+}
+
 impl CliDaemonBackend {
     pub async fn from_serve_args(args: &ServeArgs) -> Result<Arc<Self>, String> {
-        let workspace = WorkspaceContext::new(&args.workspace)
-            .map_err(|err| format!("invalid workspace `{}`: {err}", args.workspace.display()))?;
-        let data_dir = args.data_dir.clone().unwrap_or_else(default_data_dir);
+        Self::from_init_params(BackendInitParams {
+            workspace: &args.workspace,
+            model: &args.model,
+            explore_model: args.explore_model.as_deref(),
+            provider: args.provider,
+            base_url: args.base_url.as_deref(),
+            api_key: args.api_key.as_deref(),
+            lsp: args.lsp,
+            system: args.system.as_deref(),
+            max_iterations: args.max_iterations,
+            data_dir: args.data_dir.as_deref(),
+            vcr_replay: args.vcr_replay.as_deref(),
+            vcr_record: args.vcr_record.as_deref(),
+            vcr_strict_hash: args.vcr_strict_hash,
+        })
+        .await
+    }
+
+    pub async fn from_acp_args(args: &AcpArgs) -> Result<Arc<Self>, String> {
+        Self::from_init_params(BackendInitParams {
+            workspace: &args.workspace,
+            model: &args.model,
+            explore_model: args.explore_model.as_deref(),
+            provider: args.provider,
+            base_url: args.base_url.as_deref(),
+            api_key: args.api_key.as_deref(),
+            lsp: args.lsp,
+            system: args.system.as_deref(),
+            max_iterations: args.max_iterations,
+            data_dir: args.data_dir.as_deref(),
+            vcr_replay: args.vcr_replay.as_deref(),
+            vcr_record: args.vcr_record.as_deref(),
+            vcr_strict_hash: args.vcr_strict_hash,
+        })
+        .await
+    }
+
+    async fn from_init_params(params: BackendInitParams<'_>) -> Result<Arc<Self>, String> {
+        let workspace = WorkspaceContext::new(params.workspace)
+            .map_err(|err| format!("invalid workspace `{}`: {err}", params.workspace.display()))?;
+        let data_dir = params
+            .data_dir
+            .map_or_else(default_data_dir, std::path::Path::to_path_buf);
         let extensions = WorkspaceExtensions::discover(workspace.root(), Some(&data_dir));
         let workspace = extensions.apply_read_roots(workspace);
         let external_hooks = extensions.hook_runner().map(Arc::new);
         let provider = build_provider_from_params(
-            args.provider,
-            args.base_url.as_deref(),
-            args.api_key.as_deref(),
-            args.vcr_replay.as_deref(),
-            args.vcr_record.as_deref(),
-            args.vcr_strict_hash,
+            params.provider,
+            params.base_url,
+            params.api_key,
+            params.vcr_replay,
+            params.vcr_record,
+            params.vcr_strict_hash,
         )?;
-        let lsp_manager = build_optional_lsp_manager(args.lsp, workspace.root());
+        let lsp_manager = build_optional_lsp_manager(params.lsp, workspace.root());
         let mcp_manager = connect_optional_mcp(workspace.root(), &data_dir).await;
-        let system_prompt = args
-            .system
-            .clone()
-            .unwrap_or_else(|| extensions.compose_system_prompt(DEFAULT_SYSTEM_PROMPT));
+        let system_prompt = params.system.map_or_else(
+            || extensions.compose_system_prompt(DEFAULT_SYSTEM_PROMPT),
+            ToOwned::to_owned,
+        );
         let worktree_manager = Arc::new(WorktreeManager::with_defaults(workspace.root()));
 
         let runtime = Arc::new(DaemonRuntimeConfig {
             workspace,
-            model: args.model.clone(),
-            explore_model: args.explore_model.clone(),
-            provider_family: args.provider.family(),
+            model: params.model.to_owned(),
+            explore_model: params.explore_model.map(ToOwned::to_owned),
+            provider_family: params.provider.family(),
             provider,
             system_prompt,
-            max_iterations: args.max_iterations.max(1),
+            max_iterations: params.max_iterations.max(1),
             external_hooks,
             mcp_manager,
             lsp_manager,
@@ -682,6 +738,21 @@ pub async fn run_serve(args: &ServeArgs, cancel: CancellationToken) -> Result<()
     Ok(())
 }
 
+/// Run `orangeagent acp` over stdio JSON-RPC 2.0 until EOF or `cancel`.
+pub async fn run_acp(args: &AcpArgs, cancel: CancellationToken) -> Result<(), String> {
+    let backend = CliDaemonBackend::from_acp_args(args).await?;
+    let res = serve_acp_stdio(
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+        backend.clone(),
+        cancel,
+    )
+    .await
+    .map_err(|err| format!("ACP server error: {err}"));
+    backend.shutdown().await;
+    res
+}
+
 #[cfg(test)]
 mod tests {
     use orangeagent_spine::BusyPolicy;
@@ -802,5 +873,119 @@ mod tests {
 
         backend.shutdown().await;
         handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn acp_vcr_roundtrip() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let ws = tempfile::tempdir().expect("ws");
+        let data = tempfile::tempdir().expect("data");
+        let cassette_path = data.path().join("acp_cassette.jsonl");
+        let cassette = orangeagent_ai::VcrCassette {
+            interactions: vec![orangeagent_ai::VcrInteraction {
+                request_hash: "any".to_owned(),
+                model: "gpt-4o-mini".to_owned(),
+                initial_error: None,
+                items: vec![
+                    orangeagent_ai::VcrItem::Event {
+                        event: orangeagent_ai::StreamEvent::TextDelta {
+                            text: "Hello from ACP!".to_owned(),
+                        },
+                    },
+                    orangeagent_ai::VcrItem::Event {
+                        event: orangeagent_ai::StreamEvent::Done {
+                            reason: orangeagent_ai::FinishReason::Stop,
+                        },
+                    },
+                ],
+            }],
+        };
+        cassette.save_jsonl(&cassette_path).expect("write cassette");
+
+        let args = AcpArgs {
+            workspace: ws.path().to_path_buf(),
+            model: "gpt-4o-mini".to_owned(),
+            explore_model: None,
+            provider: ProviderArg::OpenaiChat,
+            base_url: None,
+            api_key: None,
+            lsp: false,
+            system: None,
+            max_iterations: 4,
+            data_dir: Some(data.path().to_path_buf()),
+            vcr_replay: Some(cassette_path),
+            vcr_record: None,
+            vcr_strict_hash: false,
+        };
+        let backend = CliDaemonBackend::from_acp_args(&args)
+            .await
+            .expect("build acp backend");
+
+        let (mut client_tx, server_rx) = tokio::io::duplex(64 * 1024);
+        let (server_tx, client_rx) = tokio::io::duplex(64 * 1024);
+        let cancel = CancellationToken::new();
+        let server_task = tokio::spawn(serve_acp_stdio(
+            server_rx,
+            server_tx,
+            backend.clone(),
+            cancel.clone(),
+        ));
+
+        let mut lines = BufReader::new(client_rx).lines();
+        for msg in [
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": 1 } }),
+            serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": { "sessionId": "acp-demo" } }),
+        ] {
+            client_tx
+                .write_all(format!("{msg}\n").as_bytes())
+                .await
+                .expect("write rpc");
+            client_tx.flush().await.expect("flush rpc");
+            let _ = lines.next_line().await.expect("read resp");
+        }
+
+        let prompt_msg = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": "acp-demo",
+                "prompt": [{ "type": "text", "text": "say hi" }]
+            }
+        });
+        client_tx
+            .write_all(format!("{prompt_msg}\n").as_bytes())
+            .await
+            .expect("write prompt");
+        client_tx.flush().await.expect("flush prompt");
+
+        let mut saw_chunk = false;
+        let mut saw_end_turn = false;
+        for _ in 0..10 {
+            let line = lines
+                .next_line()
+                .await
+                .expect("read line")
+                .expect("some line");
+            let val: serde_json::Value = serde_json::from_str(&line).expect("json");
+            if val.get("method").and_then(|m| m.as_str()) == Some("session/update")
+                && val["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+                && val["params"]["update"]["content"]["text"] == "Hello from ACP!"
+            {
+                saw_chunk = true;
+            }
+            if val.get("id") == Some(&serde_json::json!(3)) {
+                assert_eq!(val["result"]["stopReason"], "end_turn");
+                saw_end_turn = true;
+                break;
+            }
+        }
+        assert!(saw_chunk && saw_end_turn);
+
+        cancel.cancel();
+        let _ = server_task.await;
+        backend.shutdown().await;
     }
 }
