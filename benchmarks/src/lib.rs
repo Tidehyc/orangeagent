@@ -1,6 +1,7 @@
 pub mod bench_scheduler;
 pub mod bench_tools_io;
 pub mod eval_compaction;
+pub mod eval_m4;
 pub mod eval_recovery_drift;
 pub mod eval_security;
 

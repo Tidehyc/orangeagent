@@ -9,6 +9,10 @@ repository.workspace = true
 name = "m2-eval"
 path = "src/bin/m2_eval.rs"
 
+[[bin]]
+name = "m4-eval"
+path = "src/bin/m4_eval.rs"
+
 [dependencies]
 async-trait.workspace = true
 futures.workspace = true
