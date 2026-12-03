@@ -10,6 +10,9 @@ pub enum ContextError {
     #[error("provider error during compaction: {0}")]
     Ai(#[from] AiError),
 
+    #[error("summarizer error: {0}")]
+    Summarizer(String),
+
     #[error("tool_call closure invariant violated: {0}")]
     ClosureViolation(String),
 

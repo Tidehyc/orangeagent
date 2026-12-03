@@ -249,12 +249,26 @@ struct OpenHandsRawFunction {
     arguments: Option<String>,
 }
 
-/// Replay real OpenHands coding trajectories turn-by-turn through `spill_tool_output`,
-/// `compact_if_needed`, `validate_tool_call_closure`, and `DeterministicFallbackSummarizer`.
-#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
-async fn run_openhands_compaction_eval(
+pub(crate) struct PreparedOpenHandsTrajectory {
+    pub instance_id: String,
+    pub system_tokens: u64,
+    pub messages: Vec<Message>,
+    pub edited_files_truth: BTreeSet<String>,
+}
+
+pub(crate) struct PreparedOpenHandsDataset {
+    pub trajectories: Vec<PreparedOpenHandsTrajectory>,
+    pub total_messages: usize,
+    pub total_tool_calls: usize,
+    pub spilled_tool_outputs: usize,
+    pub raw_tool_bytes: usize,
+    pub inlined_tool_bytes_after_spill: usize,
+    pub _spill_dir: tempfile::TempDir,
+}
+
+pub(crate) fn load_prepared_openhands_trajectories(
     jsonl_path: &Path,
-) -> Result<OpenHandsCompactionReport, String> {
+) -> Result<PreparedOpenHandsDataset, String> {
     let raw = std::fs::read_to_string(jsonl_path)
         .map_err(|err| format!("unable to read {}: {err}", jsonl_path.display()))?;
 
@@ -279,28 +293,15 @@ async fn run_openhands_compaction_eval(
 
     let spill_dir = tempfile::tempdir().map_err(|e| format!("tempdir failed: {e}"))?;
     let spill_cfg = SpillConfig::default();
-    let compaction_cfg = CompactionConfig {
-        context_window: 16_000,
-        watermark_ratio: 0.75,
-        protected_tail_ratio: 0.25,
-        min_protected_groups: 2,
-    };
-    let summarizer = DeterministicFallbackSummarizer;
 
-    let mut total_messages_replayed = 0usize;
+    let mut trajectories = Vec::with_capacity(records.len());
+    let mut total_messages = 0usize;
     let mut total_tool_calls = 0usize;
     let mut spilled_tool_outputs = 0usize;
     let mut raw_tool_bytes = 0usize;
     let mut inlined_tool_bytes_after_spill = 0usize;
-    let mut compactions_triggered = 0usize;
-    let mut orphaned_tool_call_ids = 0usize;
-    let mut tokens_before_compactions = 0_u64;
-    let mut tokens_after_compactions = 0_u64;
-    let mut unique_edited_files_total = 0usize;
-    let mut fallback_edited_files_recalled = 0usize;
-    let mut naive_truncation_protocol_errors = 0usize;
 
-    for (traj_idx, rec) in records.iter().enumerate() {
+    for (traj_idx, rec) in records.into_iter().enumerate() {
         let mut system_tokens = 0_u64;
         let mut full_spilled_messages: Vec<Message> = Vec::new();
         let mut edited_files_truth: BTreeSet<String> = BTreeSet::new();
@@ -330,14 +331,66 @@ async fn run_openhands_compaction_eval(
             }
         }
 
-        total_messages_replayed += full_spilled_messages.len();
+        total_messages += full_spilled_messages.len();
+        trajectories.push(PreparedOpenHandsTrajectory {
+            instance_id: rec.instance_id,
+            system_tokens,
+            messages: full_spilled_messages,
+            edited_files_truth,
+        });
+    }
+
+    Ok(PreparedOpenHandsDataset {
+        trajectories,
+        total_messages,
+        total_tool_calls,
+        spilled_tool_outputs,
+        raw_tool_bytes,
+        inlined_tool_bytes_after_spill,
+        _spill_dir: spill_dir,
+    })
+}
+
+/// Replay real OpenHands coding trajectories turn-by-turn through `spill_tool_output`,
+/// `compact_if_needed`, `validate_tool_call_closure`, and `DeterministicFallbackSummarizer`.
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+async fn run_openhands_compaction_eval(
+    jsonl_path: &Path,
+) -> Result<OpenHandsCompactionReport, String> {
+    let dataset = load_prepared_openhands_trajectories(jsonl_path)?;
+    let compaction_cfg = CompactionConfig {
+        context_window: 16_000,
+        watermark_ratio: 0.75,
+        protected_tail_ratio: 0.25,
+        min_protected_groups: 2,
+    };
+    let summarizer = DeterministicFallbackSummarizer;
+
+    let total_messages_replayed = dataset.total_messages;
+    let total_tool_calls = dataset.total_tool_calls;
+    let spilled_tool_outputs = dataset.spilled_tool_outputs;
+    let raw_tool_bytes = dataset.raw_tool_bytes;
+    let inlined_tool_bytes_after_spill = dataset.inlined_tool_bytes_after_spill;
+    let mut compactions_triggered = 0usize;
+    let mut orphaned_tool_call_ids = 0usize;
+    let mut tokens_before_compactions = 0_u64;
+    let mut tokens_after_compactions = 0_u64;
+    let mut unique_edited_files_total = 0usize;
+    let mut fallback_edited_files_recalled = 0usize;
+    let mut naive_truncation_protocol_errors = 0usize;
+    let trajectories_evaluated = dataset.trajectories.len();
+
+    for traj in dataset.trajectories {
+        let system_tokens = traj.system_tokens;
+        let full_spilled_messages = traj.messages;
+        let edited_files_truth = traj.edited_files_truth;
 
         // 1. Evaluate DeterministicFallbackSummarizer on the complete real trajectory.
         if !edited_files_truth.is_empty() {
             let summary = summarizer
                 .summarize(&full_spilled_messages, CancellationToken::new())
                 .await
-                .map_err(|e| format!("fallback summarize {} failed: {e}", rec.instance_id))?;
+                .map_err(|e| format!("fallback summarize {} failed: {e}", traj.instance_id))?;
             let extracted: HashSet<&str> =
                 summary.modified_files.iter().map(String::as_str).collect();
             unique_edited_files_total += edited_files_truth.len();
@@ -396,7 +449,7 @@ async fn run_openhands_compaction_eval(
                     CancellationToken::new(),
                 )
                 .await
-                .map_err(|e| format!("compact_if_needed {} failed: {e}", rec.instance_id))?
+                .map_err(|e| format!("compact_if_needed {} failed: {e}", traj.instance_id))?
                 {
                     CompactionOutcome::Compacted {
                         messages: compacted,
@@ -445,7 +498,7 @@ async fn run_openhands_compaction_eval(
     Ok(OpenHandsCompactionReport {
         dataset_name: "SWE-Gym/OpenHands-Sampled-Trajectories (15 long real coding trajectories)"
             .to_owned(),
-        trajectories_evaluated: records.len(),
+        trajectories_evaluated,
         total_messages_replayed,
         total_tool_calls,
         spilled_tool_outputs,

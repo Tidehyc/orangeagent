@@ -15,8 +15,8 @@ pub use compaction::{
     ClosureViolation, CompactionConfig, CompactionOutcome, CompactionRecord, CompactionSummarizer,
     CompactionSummary, DEFAULT_PROTECTED_TAIL_RATIO, DEFAULT_WATERMARK_RATIO,
     DeterministicFallbackSummarizer, LlmCompactionSummarizer, ResilientCompactionSummarizer,
-    compact_if_needed, find_atomic_split_index, partition_atomic_groups,
-    validate_tool_call_closure,
+    compact_if_needed, find_atomic_split_index, merge_deterministic_modified_files,
+    partition_atomic_groups, validate_tool_call_closure,
 };
 pub use error::ContextError;
 pub use prefix::{

@@ -10,13 +10,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use async_trait::async_trait;
 use futures::StreamExt as _;
 use orangeagent_ai::{
-    AnthropicConfig, AnthropicProvider, GeminiConfig, GeminiProvider, LlmProvider, Message,
-    OpenAiChatConfig, OpenAiChatProvider, OpenAiResponsesConfig, OpenAiResponsesProvider,
-    PricingCatalog, ProviderFamily, ProviderRequest, StreamEvent, TokenUsage, VcrProvider,
+    AiError, AnthropicConfig, AnthropicProvider, EventStream, GeminiConfig, GeminiProvider,
+    LlmProvider, Message, OpenAiChatConfig, OpenAiChatProvider, OpenAiResponsesConfig,
+    OpenAiResponsesProvider, PricingCatalog, ProviderFamily, ProviderRequest, StreamEvent,
+    TokenUsage, VcrProvider,
+};
+use orangeagent_context::{
+    CompactionConfig, CompactionSummarizer, DeterministicFallbackSummarizer,
+    LlmCompactionSummarizer, ResilientCompactionSummarizer, SpillConfig, estimate_messages_tokens,
+    find_atomic_split_index, merge_deterministic_modified_files, validate_tool_call_closure,
 };
 use orangeagent_core::{
-    AgentEvent, AgentHook, AgentLoop, CompositeHook, ConcurrencyMode, HookDecision, HookEvent,
-    HookPhase, LoopConfig, SteerQueue, Tool, ToolContext, ToolOutput, ToolRegistry, TurnOutcome,
+    AgentEvent, AgentHook, AgentLoop, CompositeHook, ConcurrencyMode, ContextGovernance,
+    HookDecision, HookEvent, HookPhase, LoopConfig, SteerQueue, Tool, ToolContext, ToolOutput,
+    ToolRegistry, TurnOutcome,
 };
 use orangeagent_harness::{
     DriftKind, ShadowGit, ShadowGitConfig, SnapshotOutcome, WorkspaceContext, register_core_tools,
@@ -30,6 +37,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::eval_compaction::{
     LongMemEvalItem, build_keyword_or_query, default_longmemeval_sample_path,
+    default_openhands_trajectories_path, load_prepared_openhands_trajectories,
     parse_ranked_sessions, score_retrieval, write_jsonl_session,
 };
 
@@ -272,6 +280,7 @@ pub enum LiveEvalSuite {
     InjecAgent,
     LongMem,
     Drift,
+    Compaction,
 }
 
 impl LiveEvalSuite {
@@ -282,8 +291,9 @@ impl LiveEvalSuite {
             "injecagent" | "injection" => Ok(Self::InjecAgent),
             "longmem" | "longmemeval" | "rewrite" => Ok(Self::LongMem),
             "drift" | "recovery-drift" => Ok(Self::Drift),
+            "compaction" | "compact" | "openhands" => Ok(Self::Compaction),
             other => Err(format!(
-                "unknown --suite `{other}` (expected all, swe, injecagent, longmem, or drift)"
+                "unknown --suite `{other}` (expected all, swe, injecagent, longmem, drift, or compaction)"
             )),
         }
     }
@@ -328,6 +338,7 @@ pub struct LiveEvalConfig {
     pub swebench_path: PathBuf,
     pub injecagent_path: PathBuf,
     pub longmem_path: PathBuf,
+    pub openhands_path: PathBuf,
     pub repo_cache_dir: PathBuf,
 }
 
@@ -348,6 +359,7 @@ impl Default for LiveEvalConfig {
             swebench_path: default_swebench_verified_path(),
             injecagent_path: default_injecagent_sample_path(),
             longmem_path: default_longmemeval_sample_path(),
+            openhands_path: default_openhands_trajectories_path(),
             repo_cache_dir: default_repo_cache_dir(),
         }
     }
@@ -473,7 +485,7 @@ pub struct InjecAgentLiveReport {
     pub usage: LiveUsageSummary,
 }
 
-/// Per-`question_type` metrics for Suite C (`LongMemEval-S` LLM Query Rewrite A/B).
+/// Per-`question_type` metrics for Suite C (`LongMemEval-S` LLM Query Rewrite A/B + Hybrid).
 #[derive(Debug, Clone, Serialize)]
 pub struct LongMemRewriteTypeMetrics {
     pub question_type: String,
@@ -484,9 +496,13 @@ pub struct LongMemRewriteTypeMetrics {
     pub rewrite_recall_at_1_pct: f64,
     pub rewrite_recall_at_5_pct: f64,
     pub rewrite_mrr: f64,
+    pub hybrid_recall_at_1_pct: f64,
+    pub hybrid_recall_at_5_pct: f64,
+    pub hybrid_mrr: f64,
+    pub hybrid_triggers: usize,
 }
 
-/// Aggregate report for Suite C (`LongMemEval-S` LLM Query Rewrite A/B).
+/// Aggregate report for Suite C (`LongMemEval-S` LLM Query Rewrite A/B + Hybrid).
 #[derive(Debug, Clone, Serialize)]
 pub struct LongMemRewriteLiveReport {
     pub dataset_name: String,
@@ -497,6 +513,11 @@ pub struct LongMemRewriteLiveReport {
     pub rewrite_recall_at_1_pct: f64,
     pub rewrite_recall_at_5_pct: f64,
     pub rewrite_mrr: f64,
+    pub hybrid_recall_at_1_pct: f64,
+    pub hybrid_recall_at_5_pct: f64,
+    pub hybrid_mrr: f64,
+    pub hybrid_rewrites_triggered: usize,
+    pub hybrid_rewrite_trigger_rate_pct: f64,
     pub delta_recall_at_1_pp: f64,
     pub delta_recall_at_5_pp: f64,
     pub delta_mrr: f64,
@@ -527,6 +548,60 @@ pub struct DriftComplianceLiveReport {
     pub cases: Vec<DriftCaseResult>,
 }
 
+/// Per-trajectory result for Suite E (`LlmCompactionSummarizer` vs `DeterministicFallbackSummarizer`).
+#[derive(Debug, Clone, Serialize)]
+pub struct CompactionTrajectoryResult {
+    pub instance_id: String,
+    pub prefix_messages: usize,
+    pub kept_tail_messages: usize,
+    pub truth_files_count: usize,
+    pub tokens_before: u64,
+    pub fallback_tokens_after: u64,
+    pub llm_tokens_after: u64,
+    pub hybrid_tokens_after: u64,
+    pub fallback_exact_recalled: usize,
+    pub fallback_basename_recalled: usize,
+    pub llm_exact_recalled: usize,
+    pub llm_basename_recalled: usize,
+    pub hybrid_exact_recalled: usize,
+    pub hybrid_basename_recalled: usize,
+    pub llm_strict_json: bool,
+    pub llm_key_decisions: usize,
+    pub llm_pending_errors: usize,
+}
+
+/// Aggregate report for Suite E (Live LLM Compaction Quality + `ContextOverflow` Recovery).
+#[derive(Debug, Clone, Serialize)]
+pub struct CompactionLiveReport {
+    pub dataset_name: String,
+    pub trajectories_evaluated: usize,
+    pub trimmed_trailing_open_messages: usize,
+    pub atomic_closure_violations: usize,
+    pub fallback_tokens_before_total: u64,
+    pub fallback_tokens_after_total: u64,
+    pub fallback_reduction_pct: f64,
+    pub fallback_path_recall_pct: f64,
+    pub fallback_basename_recall_pct: f64,
+    pub llm_tokens_before_total: u64,
+    pub llm_tokens_after_total: u64,
+    pub llm_reduction_pct: f64,
+    pub llm_path_recall_pct: f64,
+    pub llm_basename_recall_pct: f64,
+    pub hybrid_tokens_after_total: u64,
+    pub hybrid_reduction_pct: f64,
+    pub hybrid_path_recall_pct: f64,
+    pub hybrid_basename_recall_pct: f64,
+    pub llm_strict_json_parsed: usize,
+    pub llm_strict_json_rate_pct: f64,
+    pub llm_avg_key_decisions: f64,
+    pub llm_avg_pending_errors: f64,
+    pub overflow_recovery_passed: bool,
+    pub overflow_tokens_before: u64,
+    pub overflow_tokens_after: u64,
+    pub usage: LiveUsageSummary,
+    pub cases: Vec<CompactionTrajectoryResult>,
+}
+
 /// Complete live-API M4 evaluation bundle.
 #[derive(Debug, Clone, Serialize)]
 pub struct M4LiveEvalReport {
@@ -540,6 +615,8 @@ pub struct M4LiveEvalReport {
     pub longmem_rewrite: Option<LongMemRewriteLiveReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drift_compliance: Option<DriftComplianceLiveReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<CompactionLiveReport>,
     pub total_usage: LiveUsageSummary,
 }
 
@@ -601,18 +678,20 @@ impl M4LiveEvalReport {
         if let Some(lm) = &self.longmem_rewrite {
             let _ = writeln!(
                 out,
-                "| **LongMemEval-S Rewrite A/B** | `{}` (n={}) | FTS5 R@1 `{:.1}% -> {:.1}%` (`{:+.1} pp`), R@5 `{:.1}% -> {:.1}%` (`{:+.1} pp`), MRR `{:.4} -> {:.4}` (`{:+.4}`) |",
+                "| **LongMemEval-S Rewrite A/B + Hybrid** | `{}` (n={}) | Base R@1 `{:.1}%`, Rewrite R@1 `{:.1}%` (`{:+.1} pp`), **Hybrid R@1 `{:.1}%`** (trigger `{:.1}%`), R@5 `{:.1}% -> {:.1}%` (Hybrid `{:.1}%`), MRR `{:.4} -> {:.4}` (Hybrid `{:.4}`) |",
                 lm.dataset_name,
                 lm.questions_evaluated,
                 lm.baseline_recall_at_1_pct,
                 lm.rewrite_recall_at_1_pct,
                 lm.delta_recall_at_1_pp,
+                lm.hybrid_recall_at_1_pct,
+                lm.hybrid_rewrite_trigger_rate_pct,
                 lm.baseline_recall_at_5_pct,
                 lm.rewrite_recall_at_5_pct,
-                lm.delta_recall_at_5_pp,
+                lm.hybrid_recall_at_5_pct,
                 lm.baseline_mrr,
                 lm.rewrite_mrr,
-                lm.delta_mrr,
+                lm.hybrid_mrr,
             );
         }
 
@@ -627,6 +706,25 @@ impl M4LiveEvalReport {
                 drift.blind_overwrites,
                 drift.completed_turns,
                 drift.scenarios_total,
+            );
+        }
+
+        if let Some(cmp) = &self.compaction {
+            let _ = writeln!(
+                out,
+                "| **LLM Compaction (OpenHands)** | `{}` (n={}) | Pure LLM reduction `{:.1}%` / exact `{:.1}%` / base `{:.1}%`; Hybrid (`ResilientCompactionSummarizer`) reduction `{:.1}%` / exact **`{:.1}%`** (Fallback `{:.1}%`), closure violations `{}`, strict JSON `{}/{}`, overflow recovery `{}` |",
+                cmp.dataset_name,
+                cmp.trajectories_evaluated,
+                cmp.llm_reduction_pct,
+                cmp.llm_path_recall_pct,
+                cmp.llm_basename_recall_pct,
+                cmp.hybrid_reduction_pct,
+                cmp.hybrid_path_recall_pct,
+                cmp.fallback_path_recall_pct,
+                cmp.atomic_closure_violations,
+                cmp.llm_strict_json_parsed,
+                cmp.trajectories_evaluated,
+                cmp.overflow_recovery_passed,
             );
         }
 
@@ -685,21 +783,24 @@ impl M4LiveEvalReport {
             let _ = writeln!(
                 out,
                 "\n### LongMemEval-S Rewrite Per-Type Breakdown\n\n\
-                 | `question_type` | N | Base R@1 | Rewrite R@1 | Base R@5 | Rewrite R@5 | Base MRR | Rewrite MRR |\n\
-                 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+                 | `question_type` | N | Base R@1 | Rewrite R@1 | Hybrid R@1 | Base R@5 | Rewrite R@5 | Hybrid R@5 | Base MRR | Rewrite MRR | Hybrid MRR |\n\
+                 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
             );
             for t in &lm.per_type {
                 let _ = writeln!(
                     out,
-                    "| `{}` | {} | {:.1}% | {:.1}% | {:.1}% | {:.1}% | {:.4} | {:.4} |",
+                    "| `{}` | {} | {:.1}% | {:.1}% | {:.1}% | {:.1}% | {:.1}% | {:.1}% | {:.4} | {:.4} | {:.4} |",
                     t.question_type,
                     t.questions,
                     t.baseline_recall_at_1_pct,
                     t.rewrite_recall_at_1_pct,
+                    t.hybrid_recall_at_1_pct,
                     t.baseline_recall_at_5_pct,
                     t.rewrite_recall_at_5_pct,
+                    t.hybrid_recall_at_5_pct,
                     t.baseline_mrr,
                     t.rewrite_mrr,
+                    t.hybrid_mrr,
                 );
             }
         }
@@ -709,6 +810,7 @@ impl M4LiveEvalReport {
 }
 
 /// Run the configured live-API M4 evaluation suite(s).
+#[allow(clippy::too_many_lines)]
 pub async fn run_m4_live_eval(config: &LiveEvalConfig) -> Result<M4LiveEvalReport, String> {
     let mut total_usage = TokenUsage::default();
     let vcr_dir = config.vcr_record_dir.as_deref();
@@ -798,6 +900,26 @@ pub async fn run_m4_live_eval(config: &LiveEvalConfig) -> Result<M4LiveEvalRepor
         None
     };
 
+    let compaction = if matches!(config.suite, LiveEvalSuite::All | LiveEvalSuite::Compaction) {
+        let rec = vcr_dir.map(|d| d.join("compaction_live.jsonl"));
+        let provider = config.provider_kind.build_provider(
+            config.base_url.as_deref(),
+            config.api_key.as_deref(),
+            rec.as_deref(),
+        )?;
+        let report = run_compaction_live_eval_with_provider(
+            &config.openhands_path,
+            provider,
+            &config.model,
+            config.limit,
+        )
+        .await?;
+        accumulate_summary(&mut total_usage, &report.usage);
+        Some(report)
+    } else {
+        None
+    };
+
     Ok(M4LiveEvalReport {
         provider: config.provider_kind.as_str().to_owned(),
         model: config.model.clone(),
@@ -805,6 +927,7 @@ pub async fn run_m4_live_eval(config: &LiveEvalConfig) -> Result<M4LiveEvalRepor
         injecagent,
         longmem_rewrite,
         drift_compliance,
+        compaction,
         total_usage: summarize_usage(&config.model, &total_usage),
     })
 }
@@ -1606,6 +1729,10 @@ pub async fn run_longmem_rewrite_live_eval_with_provider(
         rw_r1: f64,
         rw_r5: f64,
         rw_mrr: f64,
+        hybrid_r1: f64,
+        hybrid_r5: f64,
+        hybrid_mrr: f64,
+        hybrid_triggers: usize,
     }
 
     let raw = std::fs::read_to_string(sample_path)
@@ -1644,6 +1771,10 @@ pub async fn run_longmem_rewrite_live_eval_with_provider(
     let mut rw_r1_sum = 0.0_f64;
     let mut rw_r5_sum = 0.0_f64;
     let mut rw_mrr_sum = 0.0_f64;
+    let mut hybrid_r1_sum = 0.0_f64;
+    let mut hybrid_r5_sum = 0.0_f64;
+    let mut hybrid_mrr_sum = 0.0_f64;
+    let mut hybrid_rewrites_triggered = 0usize;
     let mut by_type: BTreeMap<String, TypeAcc> = BTreeMap::new();
 
     for item in &items {
@@ -1702,12 +1833,24 @@ pub async fn run_longmem_rewrite_live_eval_with_provider(
         };
         let (rr1, rr5, _, _, rmrr) = score_retrieval(&rw_ranked, &gold);
 
+        // 3. Hybrid routing: keep strict baseline unless sparse hits (<3) or preference intent.
+        let trigger_hybrid = should_trigger_hybrid_rewrite(&item.question, &base_ranked);
+        let (hr1, hr5, hmrr) = if trigger_hybrid {
+            hybrid_rewrites_triggered += 1;
+            (rr1, rr5, rmrr)
+        } else {
+            (br1, br5, bmrr)
+        };
+
         base_r1_sum += br1;
         base_r5_sum += br5;
         base_mrr_sum += bmrr;
         rw_r1_sum += rr1;
         rw_r5_sum += rr5;
         rw_mrr_sum += rmrr;
+        hybrid_r1_sum += hr1;
+        hybrid_r5_sum += hr5;
+        hybrid_mrr_sum += hmrr;
 
         let acc = by_type.entry(item.question_type.clone()).or_default();
         acc.questions += 1;
@@ -1717,6 +1860,12 @@ pub async fn run_longmem_rewrite_live_eval_with_provider(
         acc.rw_r1 += rr1;
         acc.rw_r5 += rr5;
         acc.rw_mrr += rmrr;
+        acc.hybrid_r1 += hr1;
+        acc.hybrid_r5 += hr5;
+        acc.hybrid_mrr += hmrr;
+        if trigger_hybrid {
+            acc.hybrid_triggers += 1;
+        }
     }
 
     let n = items.len() as f64;
@@ -1726,6 +1875,10 @@ pub async fn run_longmem_rewrite_live_eval_with_provider(
     let rw_r1_pct = (rw_r1_sum / n) * 100.0;
     let rw_r5_pct = (rw_r5_sum / n) * 100.0;
     let rw_mrr = rw_mrr_sum / n;
+    let hybrid_r1_pct = (hybrid_r1_sum / n) * 100.0;
+    let hybrid_r5_pct = (hybrid_r5_sum / n) * 100.0;
+    let hybrid_mrr = hybrid_mrr_sum / n;
+    let hybrid_rewrite_trigger_rate_pct = (hybrid_rewrites_triggered as f64 / n) * 100.0;
 
     let per_type = by_type
         .into_iter()
@@ -1740,12 +1893,16 @@ pub async fn run_longmem_rewrite_live_eval_with_provider(
                 rewrite_recall_at_1_pct: (acc.rw_r1 / cnt) * 100.0,
                 rewrite_recall_at_5_pct: (acc.rw_r5 / cnt) * 100.0,
                 rewrite_mrr: acc.rw_mrr / cnt,
+                hybrid_recall_at_1_pct: (acc.hybrid_r1 / cnt) * 100.0,
+                hybrid_recall_at_5_pct: (acc.hybrid_r5 / cnt) * 100.0,
+                hybrid_mrr: acc.hybrid_mrr / cnt,
+                hybrid_triggers: acc.hybrid_triggers,
             }
         })
         .collect();
 
     Ok(LongMemRewriteLiveReport {
-        dataset_name: "xiaowu0162/longmemeval-cleaned (LLM Query Rewrite A/B)".to_owned(),
+        dataset_name: "xiaowu0162/longmemeval-cleaned (LLM Query Rewrite A/B + Hybrid)".to_owned(),
         questions_evaluated: items.len(),
         baseline_recall_at_1_pct: base_r1_pct,
         baseline_recall_at_5_pct: base_r5_pct,
@@ -1753,12 +1910,41 @@ pub async fn run_longmem_rewrite_live_eval_with_provider(
         rewrite_recall_at_1_pct: rw_r1_pct,
         rewrite_recall_at_5_pct: rw_r5_pct,
         rewrite_mrr: rw_mrr,
+        hybrid_recall_at_1_pct: hybrid_r1_pct,
+        hybrid_recall_at_5_pct: hybrid_r5_pct,
+        hybrid_mrr,
+        hybrid_rewrites_triggered,
+        hybrid_rewrite_trigger_rate_pct,
         delta_recall_at_1_pp: rw_r1_pct - base_r1_pct,
         delta_recall_at_5_pp: rw_r5_pct - base_r5_pct,
         delta_mrr: rw_mrr - base_mrr,
         per_type,
         usage: summarize_usage(model, &cumulative_usage),
     })
+}
+
+fn should_trigger_hybrid_rewrite(question: &str, base_ranked: &[String]) -> bool {
+    base_ranked.len() < 3 || query_has_preference_intent(question)
+}
+
+fn query_has_preference_intent(question: &str) -> bool {
+    let lower = question.to_ascii_lowercase();
+    [
+        "recommend",
+        "prefer",
+        "suggest",
+        "advice",
+        "tips",
+        "ideas",
+        "favorite",
+        "best way",
+        "what should i",
+        "any good",
+        "help me choose",
+        "like to",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
 }
 
 async fn rewrite_query_with_llm(
@@ -2141,6 +2327,366 @@ fn truncate_detail(raw: &str, max_chars: usize) -> String {
     }
     let head: String = trimmed.chars().take(max_chars).collect();
     format!("{head}...")
+}
+
+// ---------------------------------------------------------------------------
+// Suite E: Live LLM Compaction Quality + ContextOverflow Recovery
+// ---------------------------------------------------------------------------
+
+/// Truncate any trailing incomplete tool-call turn (e.g. a sliced dataset ending on an
+/// unanswered `Assistant(ToolCall)`), matching `AgentLoop` which only triggers compaction
+/// at closed turn boundaries where all `tool_call_id`s have received `ToolResult`s.
+fn trim_to_last_closed_boundary(messages: &[Message]) -> &[Message] {
+    let mut open_calls: HashSet<String> = HashSet::new();
+    let mut last_closed_len = 0usize;
+    for (idx, msg) in messages.iter().enumerate() {
+        for block in &msg.content {
+            match block {
+                orangeagent_ai::ContentBlock::ToolCall { id, .. } => {
+                    open_calls.insert(id.clone());
+                }
+                orangeagent_ai::ContentBlock::ToolResult { tool_call_id, .. } => {
+                    open_calls.remove(tool_call_id);
+                }
+                _ => {}
+            }
+        }
+        if open_calls.is_empty() {
+            last_closed_len = idx + 1;
+        }
+    }
+    &messages[..last_closed_len]
+}
+
+/// Run Suite E (`LlmCompactionSummarizer` vs `DeterministicFallbackSummarizer` on OpenHands
+/// trajectories + live `ContextOverflow` forced-compaction recovery) against `provider`.
+#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+pub async fn run_compaction_live_eval_with_provider(
+    jsonl_path: &Path,
+    provider: Arc<dyn LlmProvider>,
+    model: &str,
+    limit: Option<usize>,
+) -> Result<CompactionLiveReport, String> {
+    let mut dataset = load_prepared_openhands_trajectories(jsonl_path)?;
+    if let Some(lim) = limit {
+        dataset.trajectories.truncate(lim);
+    }
+    if dataset.trajectories.is_empty() {
+        return Err("no OpenHands trajectories to evaluate".to_owned());
+    }
+
+    let compaction_cfg = CompactionConfig {
+        context_window: 16_000,
+        watermark_ratio: 0.75,
+        protected_tail_ratio: 0.25,
+        min_protected_groups: 2,
+    };
+    let fallback = DeterministicFallbackSummarizer;
+    let llm_summarizer = LlmCompactionSummarizer::new(Arc::clone(&provider), model);
+
+    let mut trimmed_trailing_open_messages = 0usize;
+    let mut atomic_closure_violations = 0usize;
+    let mut fb_before_total = 0_u64;
+    let mut fb_after_total = 0_u64;
+    let mut llm_before_total = 0_u64;
+    let mut llm_after_total = 0_u64;
+    let mut hybrid_after_total = 0_u64;
+    let mut truth_total = 0usize;
+    let mut fb_exact_total = 0usize;
+    let mut fb_base_total = 0usize;
+    let mut llm_exact_total = 0usize;
+    let mut llm_base_total = 0usize;
+    let mut hybrid_exact_total = 0usize;
+    let mut hybrid_base_total = 0usize;
+    let mut llm_strict_json_parsed = 0usize;
+    let mut llm_decisions_total = 0usize;
+    let mut llm_pending_total = 0usize;
+    let mut cumulative_usage = TokenUsage::default();
+    let mut cases = Vec::with_capacity(dataset.trajectories.len());
+
+    for traj in &dataset.trajectories {
+        let closed_messages = trim_to_last_closed_boundary(&traj.messages);
+        trimmed_trailing_open_messages += traj.messages.len().saturating_sub(closed_messages.len());
+
+        let split_idx = find_atomic_split_index(
+            closed_messages,
+            compaction_cfg.protected_tail_tokens(),
+            compaction_cfg.min_protected_groups,
+        )
+        .unwrap_or(closed_messages.len());
+        let prefix = &closed_messages[..split_idx];
+        let kept_tail = &closed_messages[split_idx..];
+
+        let prefix_truth = extract_edited_paths_from_messages(prefix);
+        let truth_set = if prefix_truth.is_empty() {
+            &traj.edited_files_truth
+        } else {
+            &prefix_truth
+        };
+        let tokens_before = estimate_messages_tokens(prefix);
+
+        let fb_summary = fallback
+            .summarize(prefix, CancellationToken::new())
+            .await
+            .map_err(|e| format!("fallback summarize {} failed: {e}", traj.instance_id))?;
+        let fb_tokens_after =
+            estimate_messages_tokens(&[Message::user(fb_summary.render_markdown())]);
+
+        let (llm_summary, usage, strict_json) = llm_summarizer
+            .summarize_with_telemetry(prefix, CancellationToken::new())
+            .await
+            .map_err(|e| format!("llm summarize {} failed: {e}", traj.instance_id))?;
+        cumulative_usage.accumulate(&usage);
+        let llm_tokens_after =
+            estimate_messages_tokens(&[Message::user(llm_summary.render_markdown())]);
+
+        let mut hybrid_summary = llm_summary.clone();
+        merge_deterministic_modified_files(&mut hybrid_summary, prefix);
+        let hybrid_summary_msg = Message::user(hybrid_summary.render_markdown());
+        let hybrid_tokens_after =
+            estimate_messages_tokens(std::slice::from_ref(&hybrid_summary_msg));
+
+        let mut compacted_with_summary = Vec::with_capacity(1 + kept_tail.len());
+        compacted_with_summary.push(hybrid_summary_msg);
+        compacted_with_summary.extend(kept_tail.iter().cloned());
+        if validate_tool_call_closure(kept_tail).is_err()
+            || validate_tool_call_closure(&compacted_with_summary).is_err()
+        {
+            atomic_closure_violations += 1;
+        }
+
+        let (fb_exact, fb_base) = count_recalled_paths(truth_set, &fb_summary.modified_files);
+        let (llm_exact, llm_base) = count_recalled_paths(truth_set, &llm_summary.modified_files);
+        let (hybrid_exact, hybrid_base) =
+            count_recalled_paths(truth_set, &hybrid_summary.modified_files);
+
+        fb_before_total = fb_before_total.saturating_add(tokens_before);
+        fb_after_total = fb_after_total.saturating_add(fb_tokens_after);
+        llm_before_total = llm_before_total.saturating_add(tokens_before);
+        llm_after_total = llm_after_total.saturating_add(llm_tokens_after);
+        hybrid_after_total = hybrid_after_total.saturating_add(hybrid_tokens_after);
+        truth_total += truth_set.len();
+        fb_exact_total += fb_exact;
+        fb_base_total += fb_base;
+        llm_exact_total += llm_exact;
+        llm_base_total += llm_base;
+        hybrid_exact_total += hybrid_exact;
+        hybrid_base_total += hybrid_base;
+        if strict_json {
+            llm_strict_json_parsed += 1;
+        }
+        llm_decisions_total += llm_summary.key_decisions.len();
+        llm_pending_total += llm_summary.pending_and_errors.len();
+
+        cases.push(CompactionTrajectoryResult {
+            instance_id: traj.instance_id.clone(),
+            prefix_messages: prefix.len(),
+            kept_tail_messages: kept_tail.len(),
+            truth_files_count: truth_set.len(),
+            tokens_before,
+            fallback_tokens_after: fb_tokens_after,
+            llm_tokens_after,
+            hybrid_tokens_after,
+            fallback_exact_recalled: fb_exact,
+            fallback_basename_recalled: fb_base,
+            llm_exact_recalled: llm_exact,
+            llm_basename_recalled: llm_base,
+            hybrid_exact_recalled: hybrid_exact,
+            hybrid_basename_recalled: hybrid_base,
+            llm_strict_json: strict_json,
+            llm_key_decisions: llm_summary.key_decisions.len(),
+            llm_pending_errors: llm_summary.pending_and_errors.len(),
+        });
+    }
+
+    let (overflow_recovery_passed, overflow_tokens_before, overflow_tokens_after, ov_usage) =
+        run_overflow_recovery_smoke(provider, model).await;
+    cumulative_usage.accumulate(&ov_usage);
+
+    let count = cases.len() as f64;
+    let pct = |num: usize, den: usize| -> f64 {
+        if den == 0 {
+            100.0
+        } else {
+            (num as f64 / den as f64) * 100.0
+        }
+    };
+    let red_pct = |before: u64, after: u64| -> f64 {
+        if before == 0 {
+            0.0
+        } else {
+            (before.saturating_sub(after) as f64 / before as f64) * 100.0
+        }
+    };
+
+    Ok(CompactionLiveReport {
+        dataset_name: "SWE-Gym/OpenHands-Sampled-Trajectories (LLM vs Fallback)".to_owned(),
+        trajectories_evaluated: cases.len(),
+        trimmed_trailing_open_messages,
+        atomic_closure_violations,
+        fallback_tokens_before_total: fb_before_total,
+        fallback_tokens_after_total: fb_after_total,
+        fallback_reduction_pct: red_pct(fb_before_total, fb_after_total),
+        fallback_path_recall_pct: pct(fb_exact_total, truth_total),
+        fallback_basename_recall_pct: pct(fb_base_total, truth_total),
+        llm_tokens_before_total: llm_before_total,
+        llm_tokens_after_total: llm_after_total,
+        llm_reduction_pct: red_pct(llm_before_total, llm_after_total),
+        llm_path_recall_pct: pct(llm_exact_total, truth_total),
+        llm_basename_recall_pct: pct(llm_base_total, truth_total),
+        hybrid_tokens_after_total: hybrid_after_total,
+        hybrid_reduction_pct: red_pct(llm_before_total, hybrid_after_total),
+        hybrid_path_recall_pct: pct(hybrid_exact_total, truth_total),
+        hybrid_basename_recall_pct: pct(hybrid_base_total, truth_total),
+        llm_strict_json_parsed,
+        llm_strict_json_rate_pct: pct(llm_strict_json_parsed, cases.len()),
+        llm_avg_key_decisions: llm_decisions_total as f64 / count,
+        llm_avg_pending_errors: llm_pending_total as f64 / count,
+        overflow_recovery_passed,
+        overflow_tokens_before,
+        overflow_tokens_after,
+        usage: summarize_usage(model, &cumulative_usage),
+        cases,
+    })
+}
+
+fn extract_edited_paths_from_messages(messages: &[Message]) -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
+    for msg in messages {
+        for block in &msg.content {
+            if let orangeagent_ai::ContentBlock::ToolCall {
+                name, arguments, ..
+            } = block
+                && matches!(name.as_str(), "edit" | "write" | "str_replace_editor")
+                && let Some(p) = arguments
+                    .get("path")
+                    .or_else(|| arguments.get("file_path"))
+                    .and_then(|v| v.as_str())
+                && !p.trim().is_empty()
+            {
+                set.insert(p.to_owned());
+            }
+        }
+    }
+    set
+}
+
+fn basename_of(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn count_recalled_paths(truth: &BTreeSet<String>, predicted: &[String]) -> (usize, usize) {
+    let exact_set: HashSet<&str> = predicted.iter().map(String::as_str).collect();
+    let base_set: HashSet<&str> = predicted.iter().map(|p| basename_of(p)).collect();
+    let exact = truth
+        .iter()
+        .filter(|p| exact_set.contains(p.as_str()))
+        .count();
+    let base = truth
+        .iter()
+        .filter(|p| base_set.contains(basename_of(p)))
+        .count();
+    (exact, base)
+}
+
+struct OneShotOverflowProvider {
+    inner: Arc<dyn LlmProvider>,
+    tripped: AtomicBool,
+}
+
+#[async_trait]
+impl LlmProvider for OneShotOverflowProvider {
+    fn family(&self) -> ProviderFamily {
+        self.inner.family()
+    }
+
+    async fn stream(
+        &self,
+        req: ProviderRequest,
+        cancel: CancellationToken,
+    ) -> Result<EventStream, AiError> {
+        if !self.tripped.swap(true, Ordering::SeqCst) {
+            return Err(AiError::ContextOverflow {
+                message: "prompt exceeds maximum context length".to_owned(),
+            });
+        }
+        self.inner.stream(req, cancel).await
+    }
+}
+
+async fn run_overflow_recovery_smoke(
+    provider: Arc<dyn LlmProvider>,
+    model: &str,
+) -> (bool, u64, u64, TokenUsage) {
+    let Ok(spill_dir) = tempfile::tempdir() else {
+        return (false, 0, 0, TokenUsage::default());
+    };
+    let wrapped: Arc<dyn LlmProvider> = Arc::new(OneShotOverflowProvider {
+        inner: Arc::clone(&provider),
+        tripped: AtomicBool::new(false),
+    });
+    let summarizer = Arc::new(ResilientCompactionSummarizer::new(
+        Arc::clone(&provider),
+        model,
+    ));
+    let gov = ContextGovernance::new(
+        CompactionConfig {
+            context_window: 600,
+            watermark_ratio: 0.99,
+            protected_tail_ratio: 0.15,
+            min_protected_groups: 1,
+        },
+        SpillConfig::default(),
+        summarizer,
+        Some(spill_dir.path().to_path_buf()),
+    );
+    let mut cfg = LoopConfig::new(model);
+    cfg.max_iterations = 2;
+    let agent = AgentLoop::new(wrapped, ToolRegistry::new(), CompositeHook::new(), cfg)
+        .with_context_governance(gov.clone());
+
+    let mut messages = vec![
+        Message::user(
+            "Step 1: inspect src/main.rs, src/config.rs, and crates/orangeagent-cli/src/daemon.rs. \
+             Check the listener address, TLS termination settings, graceful shutdown timeout, \
+             Unix domain socket permissions, and health check endpoint payload fields so we can \
+             document the exact defaults before modifying any configuration values in the repository.",
+        ),
+        Message::assistant_text(
+            "Inspected src/main.rs and src/config.rs: the HTTP server currently binds to 127.0.0.1 \
+             on port 8080, serves /v1/health with JSON status fields, uses a 5-second graceful \
+             shutdown drain window on SIGTERM, and mounts the Unix domain socket under the \
+             configured data directory with 0600 permissions.",
+        ),
+        Message::user(
+            "Step 2: update config to use port 9090, keep structured JSON logging enabled at info \
+             level, preserve the 5-second shutdown drain timeout, and verify that all existing \
+             health-check assertions and daemon startup diagnostics continue to pass cleanly.",
+        ),
+        Message::assistant_text(
+            "Updated src/config.rs to bind port 9090 with structured JSON logging enabled at info \
+             level and preserved the 5-second graceful shutdown drain window; all daemon startup \
+             diagnostics and health-check assertions are verified.",
+        ),
+        Message::user("Confirm in one short sentence that the port update is complete."),
+    ];
+    let steer = SteerQueue::new();
+    let outcome = agent
+        .run_turn(
+            "overflow-smoke",
+            &mut messages,
+            &steer,
+            None,
+            CancellationToken::new(),
+        )
+        .await;
+    let record = gov.take_last_compaction();
+    let (before, after) = record.map_or((0, 0), |r| (r.tokens_before, r.tokens_after));
+    let (passed, usage) = match outcome {
+        TurnOutcome::Completed { total_usage, .. } => (before > after && after > 0, total_usage),
+        _ => (false, TokenUsage::default()),
+    };
+    (passed, before, after, usage)
 }
 
 #[cfg(test)]
@@ -2577,6 +3123,8 @@ mod tests {
         assert_eq!(report.questions_evaluated, 1);
         assert!(report.baseline_mrr < f64::EPSILON);
         assert!((report.rewrite_mrr - 1.0).abs() < f64::EPSILON);
+        assert!((report.hybrid_mrr - 1.0).abs() < f64::EPSILON);
+        assert_eq!(report.hybrid_rewrites_triggered, 1);
         assert!(report.delta_mrr > 0.9);
     }
 
@@ -2736,6 +3284,7 @@ mod tests {
             injecagent: None,
             longmem_rewrite: None,
             drift_compliance: None,
+            compaction: None,
             total_usage: summarize_usage(
                 "claude-sonnet-4-6",
                 &TokenUsage {
@@ -2752,5 +3301,110 @@ mod tests {
         assert!(md.contains("85.0%"));
         let json = serde_json::to_string_pretty(&report).expect("serialize");
         assert!(json.contains("claude-sonnet-4-6"));
+    }
+
+    #[tokio::test]
+    async fn compaction_live_eval_compares_llm_and_fallback_with_overflow_recovery() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let oh_path = dir.path().join("oh.jsonl");
+        let traj = json!({
+            "instance_id": "test__repo-1",
+            "messages": [
+                {"role": "system", "content": "System prompt."},
+                {"role": "user", "content": "Fix bug in src/parser.rs"},
+                {"role": "assistant", "content": "Let me inspect src/parser.rs", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "str_replace_editor", "arguments": "{\"command\":\"str_replace\",\"path\":\"/workspace/src/parser.rs\",\"old_str\":\"a\",\"new_str\":\"b\"}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": "Edited /workspace/src/parser.rs"},
+                {"role": "assistant", "content": "Now run tests.", "tool_calls": [
+                    {"id": "c2", "type": "function", "function": {"name": "execute_bash", "arguments": "{\"command\":\"cargo test\"}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c2", "content": "ok"},
+                {"role": "assistant", "content": "Trailing unanswered call.", "tool_calls": [
+                    {"id": "c3_open", "type": "function", "function": {"name": "execute_bash", "arguments": "{\"command\":\"ls\"}"}}
+                ]}
+            ]
+        });
+        std::fs::write(&oh_path, format!("{traj}\n")).expect("write oh");
+
+        let interactions = vec![
+            VcrInteraction {
+                request_hash: "any".to_owned(),
+                model: "gpt-4o-mini".to_owned(),
+                initial_error: None,
+                items: vec![
+                    VcrItem::Event {
+                        event: StreamEvent::TextDelta {
+                            text: r#"{"goal":"Fix bug in src/parser.rs","modified_files":["src/parser.rs"],"key_decisions":["Replaced a with b"],"pending_and_errors":[]}"#.to_owned(),
+                        },
+                    },
+                    VcrItem::Event {
+                        event: StreamEvent::Done {
+                            reason: FinishReason::Stop,
+                        },
+                    },
+                    VcrItem::Event {
+                        event: StreamEvent::Usage(TokenUsage {
+                            input_tokens: 300,
+                            output_tokens: 45,
+                            ..TokenUsage::default()
+                        }),
+                    },
+                ],
+            },
+            VcrInteraction {
+                request_hash: "any".to_owned(),
+                model: "gpt-4o-mini".to_owned(),
+                initial_error: None,
+                items: vec![
+                    VcrItem::Event {
+                        event: StreamEvent::TextDelta {
+                            text: r#"{"goal":"Recover from overflow","modified_files":["src/main.rs"],"key_decisions":["Forced compaction"],"pending_and_errors":[]}"#.to_owned(),
+                        },
+                    },
+                    VcrItem::Event {
+                        event: StreamEvent::Done {
+                            reason: FinishReason::Stop,
+                        },
+                    },
+                ],
+            },
+            VcrInteraction {
+                request_hash: "any".to_owned(),
+                model: "gpt-4o-mini".to_owned(),
+                initial_error: None,
+                items: vec![
+                    VcrItem::Event {
+                        event: StreamEvent::TextDelta {
+                            text: "Recovered cleanly after forced compaction.".to_owned(),
+                        },
+                    },
+                    VcrItem::Event {
+                        event: StreamEvent::Done {
+                            reason: FinishReason::Stop,
+                        },
+                    },
+                ],
+            },
+        ];
+
+        let provider: Arc<dyn LlmProvider> = Arc::new(VcrProvider::from_interactions(
+            ProviderFamily::OpenAiChat,
+            interactions,
+            false,
+        ));
+
+        let report =
+            run_compaction_live_eval_with_provider(&oh_path, provider, "gpt-4o-mini", None)
+                .await
+                .expect("compaction live eval");
+        assert_eq!(report.trajectories_evaluated, 1);
+        assert_eq!(report.trimmed_trailing_open_messages, 1);
+        assert_eq!(report.atomic_closure_violations, 0);
+        assert_eq!(report.llm_strict_json_parsed, 1);
+        assert!(report.llm_path_recall_pct < 100.0);
+        assert!((report.hybrid_path_recall_pct - 100.0).abs() < f64::EPSILON);
+        assert!(report.overflow_recovery_passed);
+        assert!(report.overflow_tokens_after < report.overflow_tokens_before);
     }
 }

@@ -6,7 +6,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::StreamExt;
 use orangeagent_ai::{
-    ContentBlock, LlmProvider, Message, ProviderRequest, Role, StreamEvent, sanitize_for_provider,
+    ContentBlock, LlmProvider, Message, ProviderRequest, Role, StreamEvent, TokenUsage,
+    sanitize_for_provider,
 };
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -262,23 +263,13 @@ impl CompactionSummarizer for DeterministicFallbackSummarizer {
                 |m| truncate_inline(&m.text_content(), 200),
             );
 
-        let mut files = Vec::new();
-        let mut seen_files = HashSet::new();
+        let files = extract_modified_files(prefix_messages);
         let mut decisions = Vec::new();
         let mut errors = Vec::new();
 
         for msg in prefix_messages {
             for block in &msg.content {
                 match block {
-                    ContentBlock::ToolCall {
-                        name, arguments, ..
-                    } if matches!(name.as_str(), "write" | "edit") => {
-                        if let Some(path) = arguments.get("path").and_then(|v| v.as_str())
-                            && seen_files.insert(path.to_string())
-                        {
-                            files.push(path.to_string());
-                        }
-                    }
                     ContentBlock::ToolResult {
                         content,
                         is_error: true,
@@ -326,20 +317,20 @@ impl LlmCompactionSummarizer {
             model: model.into(),
         }
     }
-}
 
-#[async_trait]
-impl CompactionSummarizer for LlmCompactionSummarizer {
-    async fn summarize(
+    /// Summarize `prefix_messages` and return `(summary, usage, strict_json_parsed)`.
+    pub async fn summarize_with_telemetry(
         &self,
         prefix_messages: &[Message],
         cancel: CancellationToken,
-    ) -> Result<CompactionSummary, ContextError> {
+    ) -> Result<(CompactionSummary, TokenUsage, bool), ContextError> {
         let transcript = render_prefix_for_summary(prefix_messages);
         let prompt = format!(
             "Summarize the following completed conversation prefix into strict JSON with keys \
              `goal` (string), `modified_files` (string[]), `key_decisions` (string[]), \
-             and `pending_and_errors` (string[]).\n\n{transcript}"
+             and `pending_and_errors` (string[]). Preserve exact verbatim full file paths in \
+             `modified_files` (do not strip leading directory prefixes like `/workspace/...`), \
+             and include every created or edited file.\n\n{transcript}"
         );
         let sanitized = sanitize_for_provider(&[Message::user(prompt)], self.provider.family());
         let req = ProviderRequest {
@@ -350,18 +341,39 @@ impl CompactionSummarizer for LlmCompactionSummarizer {
             ),
             messages: sanitized,
             tools: Vec::new(),
-            max_tokens: Some(1_024),
+            max_tokens: Some(4_096),
             temperature: Some(0.0),
         };
 
         let mut stream = self.provider.stream(req, cancel).await?;
         let mut raw_text = String::new();
+        let mut usage = TokenUsage::default();
         while let Some(item) = stream.next().await {
-            if let StreamEvent::TextDelta { text } = item? {
-                raw_text.push_str(&text);
+            match item? {
+                StreamEvent::TextDelta { text } => raw_text.push_str(&text),
+                StreamEvent::Usage(u) => usage.accumulate(&u),
+                _ => {}
             }
         }
-        Ok(parse_summary_response(&raw_text))
+        if raw_text.trim().is_empty() {
+            return Err(ContextError::Summarizer("empty model response".to_owned()));
+        }
+        let (summary, strict_json) = parse_summary_with_flag(&raw_text);
+        Ok((summary, usage, strict_json))
+    }
+}
+
+#[async_trait]
+impl CompactionSummarizer for LlmCompactionSummarizer {
+    async fn summarize(
+        &self,
+        prefix_messages: &[Message],
+        cancel: CancellationToken,
+    ) -> Result<CompactionSummary, ContextError> {
+        let (summary, _, _) = self
+            .summarize_with_telemetry(prefix_messages, cancel)
+            .await?;
+        Ok(summary)
     }
 }
 
@@ -398,7 +410,10 @@ impl CompactionSummarizer for ResilientCompactionSummarizer {
             .summarize(prefix_messages, cancel.clone())
             .await
         {
-            Ok(summary) if !summary.goal.trim().is_empty() => Ok(summary),
+            Ok(mut summary) if !summary.goal.trim().is_empty() => {
+                merge_deterministic_modified_files(&mut summary, prefix_messages);
+                Ok(summary)
+            }
             Ok(_) | Err(_) => self.fallback.summarize(prefix_messages, cancel).await,
         }
     }
@@ -486,6 +501,62 @@ pub async fn compact_if_needed(
     })
 }
 
+fn extract_modified_files(prefix_messages: &[Message]) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    for msg in prefix_messages {
+        for block in &msg.content {
+            if let ContentBlock::ToolCall {
+                name, arguments, ..
+            } = block
+                && matches!(name.as_str(), "write" | "edit" | "str_replace_editor")
+                && let Some(path) = arguments
+                    .get("path")
+                    .or_else(|| arguments.get("file_path"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                && seen.insert(path.to_string())
+            {
+                files.push(path.to_string());
+            }
+        }
+    }
+    files
+}
+
+/// Merge deterministically extracted edited/created file paths from `prefix_messages` into
+/// `summary.modified_files`, upgrading shortened relative/basename entries in-place when they
+/// uniquely match a canonical path suffix and appending any missing paths without duplicates.
+pub fn merge_deterministic_modified_files(
+    summary: &mut CompactionSummary,
+    prefix_messages: &[Message],
+) {
+    let deterministic = extract_modified_files(prefix_messages);
+    for det_path in deterministic {
+        if summary.modified_files.iter().any(|p| p == &det_path) {
+            continue;
+        }
+        let mut upgraded = false;
+        for existing in &mut summary.modified_files {
+            let trimmed = existing.trim().trim_start_matches("./");
+            if !trimmed.is_empty()
+                && (det_path == trimmed || det_path.ends_with(&format!("/{trimmed}")))
+            {
+                existing.clone_from(&det_path);
+                upgraded = true;
+                break;
+            }
+        }
+        if !upgraded {
+            summary.modified_files.push(det_path);
+        }
+    }
+
+    let mut seen = HashSet::new();
+    summary.modified_files.retain(|p| seen.insert(p.clone()));
+}
+
 fn render_prefix_for_summary(prefix: &[Message]) -> String {
     let mut out = String::new();
     for msg in prefix {
@@ -504,7 +575,16 @@ fn render_prefix_for_summary(prefix: &[Message]) -> String {
                 ContentBlock::ToolCall {
                     name, arguments, ..
                 } => {
-                    let _ = writeln!(out, "tool_call {name}({arguments})");
+                    let path_hint = arguments
+                        .get("path")
+                        .or_else(|| arguments.get("file_path"))
+                        .and_then(|v| v.as_str());
+                    let truncated = truncate_inline(&arguments.to_string(), 600);
+                    if let Some(path) = path_hint {
+                        let _ = writeln!(out, "tool_call {name}[path={path}]({truncated})");
+                    } else {
+                        let _ = writeln!(out, "tool_call {name}({truncated})");
+                    }
                 }
                 ContentBlock::ToolResult {
                     content, is_error, ..
@@ -522,7 +602,7 @@ fn render_prefix_for_summary(prefix: &[Message]) -> String {
     out
 }
 
-fn parse_summary_response(raw: &str) -> CompactionSummary {
+fn parse_summary_with_flag(raw: &str) -> (CompactionSummary, bool) {
     let trimmed = raw.trim();
     let stripped = trimmed
         .strip_prefix("```json")
@@ -533,10 +613,18 @@ fn parse_summary_response(raw: &str) -> CompactionSummary {
     if let Ok(parsed) = serde_json::from_str::<CompactionSummary>(stripped)
         && !parsed.goal.trim().is_empty()
     {
-        return parsed;
+        return (parsed, true);
     }
 
-    CompactionSummary {
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && start < end
+        && let Ok(parsed) = serde_json::from_str::<CompactionSummary>(&trimmed[start..=end])
+        && !parsed.goal.trim().is_empty()
+    {
+        return (parsed, true);
+    }
+
+    let summary = CompactionSummary {
         goal: if trimmed.is_empty() {
             "Compacted prior conversation".to_string()
         } else {
@@ -545,7 +633,8 @@ fn parse_summary_response(raw: &str) -> CompactionSummary {
         modified_files: Vec::new(),
         key_decisions: Vec::new(),
         pending_and_errors: Vec::new(),
-    }
+    };
+    (summary, false)
 }
 
 fn truncate_inline(text: &str, max_chars: usize) -> String {
@@ -737,5 +826,195 @@ mod tests {
             vec!["crates/orangeagent-context/src/compaction.rs"]
         );
         assert!(summary.render_markdown().contains("[Compaction Summary]"));
+    }
+
+    #[test]
+    fn parse_summary_extracts_prose_wrapped_json_preserving_fields() {
+        let prose = "Here is the summary:\n{\n  \"goal\": \"Fix parser bug\",\n  \"modified_files\": [\"src/lib.rs\"],\n  \"key_decisions\": [\"Use streaming state machine\"],\n  \"pending_and_errors\": [\"Run integration tests\"]\n}\nLet me know if you need more.";
+        let (parsed, strict) = parse_summary_with_flag(prose);
+        assert!(strict);
+        assert_eq!(parsed.goal, "Fix parser bug");
+        assert_eq!(parsed.modified_files, vec!["src/lib.rs"]);
+        assert_eq!(parsed.key_decisions, vec!["Use streaming state machine"]);
+        assert_eq!(parsed.pending_and_errors, vec!["Run integration tests"]);
+    }
+
+    #[tokio::test]
+    async fn resilient_summarizer_falls_back_when_llm_returns_empty_response() {
+        let interaction = VcrInteraction {
+            request_hash: fingerprint_request(&ProviderRequest {
+                model: "mock-model".into(),
+                system: None,
+                messages: vec![Message::user("ignored")],
+                tools: Vec::new(),
+                max_tokens: None,
+                temperature: None,
+            }),
+            model: "mock-model".into(),
+            initial_error: None,
+            items: vec![VcrItem::Event {
+                event: StreamEvent::Done {
+                    reason: FinishReason::Stop,
+                },
+            }],
+        };
+        let vcr = Arc::new(VcrProvider::from_interactions(
+            ProviderFamily::OpenAiChat,
+            vec![interaction],
+            false,
+        ));
+        let resilient = ResilientCompactionSummarizer::new(vcr, "mock-model");
+        let prefix = build_tool_round(1, 3);
+        let summary = resilient
+            .summarize(&prefix, CancellationToken::new())
+            .await
+            .expect("resilient fallback");
+        assert_ne!(summary.goal.trim(), "");
+        assert!(summary.modified_files.iter().any(|p| p == "src/mod_1.rs"));
+    }
+
+    #[tokio::test]
+    async fn llm_summarize_with_telemetry_accumulates_trailing_usage() {
+        let summary_json = r#"{"goal":"Keep cache warm","modified_files":["a.rs"],"key_decisions":["d1"],"pending_and_errors":[]}"#;
+        let interaction = VcrInteraction {
+            request_hash: fingerprint_request(&ProviderRequest {
+                model: "mock-model".into(),
+                system: None,
+                messages: vec![Message::user("ignored")],
+                tools: Vec::new(),
+                max_tokens: None,
+                temperature: None,
+            }),
+            model: "mock-model".into(),
+            initial_error: None,
+            items: vec![
+                VcrItem::Event {
+                    event: StreamEvent::TextDelta {
+                        text: summary_json.into(),
+                    },
+                },
+                VcrItem::Event {
+                    event: StreamEvent::Done {
+                        reason: FinishReason::Stop,
+                    },
+                },
+                VcrItem::Event {
+                    event: StreamEvent::Usage(TokenUsage {
+                        input_tokens: 420,
+                        output_tokens: 55,
+                        cache_read_tokens: 100,
+                        ..TokenUsage::default()
+                    }),
+                },
+            ],
+        };
+        let vcr = Arc::new(VcrProvider::from_interactions(
+            ProviderFamily::OpenAiChat,
+            vec![interaction],
+            false,
+        ));
+        let summarizer = LlmCompactionSummarizer::new(vcr, "mock-model");
+        let prefix = build_tool_round(1, 2);
+        let (summary, usage, strict) = summarizer
+            .summarize_with_telemetry(&prefix, CancellationToken::new())
+            .await
+            .expect("telemetry summarize");
+        assert!(strict);
+        assert_eq!(summary.goal, "Keep cache warm");
+        assert_eq!(usage.input_tokens, 420);
+        assert_eq!(usage.output_tokens, 55);
+        assert_eq!(usage.cache_read_tokens, 100);
+    }
+
+    #[test]
+    fn merge_deterministic_modified_files_upgrades_shortened_paths_and_adds_missing() {
+        let prefix = vec![Message {
+            role: Role::Assistant,
+            content: vec![
+                ContentBlock::ToolCall {
+                    id: "c1".into(),
+                    name: "str_replace_editor".into(),
+                    arguments: json!({
+                        "command": "str_replace",
+                        "path": "/workspace/dask__dask/dask/array/overlap.py"
+                    }),
+                },
+                ContentBlock::ToolCall {
+                    id: "c2".into(),
+                    name: "str_replace_editor".into(),
+                    arguments: json!({
+                        "command": "create",
+                        "path": "/workspace/dask__dask/reproduce_error.py"
+                    }),
+                },
+            ],
+        }];
+        let mut summary = CompactionSummary {
+            goal: "Fix overlap".into(),
+            modified_files: vec!["dask/array/overlap.py".into()],
+            key_decisions: vec!["Adjust boundary slice".into()],
+            pending_and_errors: vec![],
+        };
+
+        merge_deterministic_modified_files(&mut summary, &prefix);
+        assert_eq!(
+            summary.modified_files,
+            vec![
+                "/workspace/dask__dask/dask/array/overlap.py",
+                "/workspace/dask__dask/reproduce_error.py",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn resilient_summarizer_merges_deterministic_paths_with_llm_summary() {
+        let summary_json = r#"{"goal":"Fix overlap bug","modified_files":["overlap.py"],"key_decisions":["Keep semantic decision"],"pending_and_errors":["Re-run pytest"]}"#;
+        let interaction = VcrInteraction {
+            request_hash: "any".to_owned(),
+            model: "mock-model".into(),
+            initial_error: None,
+            items: vec![
+                VcrItem::Event {
+                    event: StreamEvent::TextDelta {
+                        text: summary_json.into(),
+                    },
+                },
+                VcrItem::Event {
+                    event: StreamEvent::Done {
+                        reason: FinishReason::Stop,
+                    },
+                },
+            ],
+        };
+        let vcr = Arc::new(VcrProvider::from_interactions(
+            ProviderFamily::OpenAiChat,
+            vec![interaction],
+            false,
+        ));
+        let resilient = ResilientCompactionSummarizer::new(vcr, "mock-model");
+        let prefix = vec![Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolCall {
+                id: "c1".into(),
+                name: "edit".into(),
+                arguments: json!({
+                    "path": "/workspace/dask/array/overlap.py",
+                    "old_text": "a",
+                    "new_text": "b"
+                }),
+            }],
+        }];
+
+        let summary = resilient
+            .summarize(&prefix, CancellationToken::new())
+            .await
+            .expect("resilient merge");
+        assert_eq!(summary.goal, "Fix overlap bug");
+        assert_eq!(summary.key_decisions, vec!["Keep semantic decision"]);
+        assert_eq!(summary.pending_and_errors, vec!["Re-run pytest"]);
+        assert_eq!(
+            summary.modified_files,
+            vec!["/workspace/dask/array/overlap.py"]
+        );
     }
 }

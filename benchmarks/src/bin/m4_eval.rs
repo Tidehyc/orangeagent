@@ -16,7 +16,7 @@ Offline Redline Mode (default, 0 API cost):
 
 Live-API Mode (--live-api):
   --live-api                 Run real LLM evaluation suites against prepared datasets
-  --suite <NAME>             all | swe | injecagent | longmem | drift (default: all)
+  --suite <NAME>             all | swe | injecagent | longmem | drift | compaction (default: all)
   --limit <N>                Limit number of items per suite (useful for smoke runs)
   --provider <NAME>          openai-chat | openai-responses | anthropic | gemini (env: ORANGEAGENT_PROVIDER)
   --model <NAME>             Model name (env: ORANGEAGENT_MODEL, default: gpt-4o-mini)
