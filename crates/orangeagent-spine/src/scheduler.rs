@@ -308,10 +308,7 @@ mod tests {
         let scheduler = SpineScheduler::new(
             exec,
             SchedulerConfig {
-                pools: PoolConfig {
-                    user_concurrency: 1,
-                    system_concurrency: 1,
-                },
+                pools: PoolConfig::hard_isolated(1, 1),
                 lane_idle_ttl: Duration::from_secs(60),
                 shutdown_grace: Duration::from_secs(2),
             },

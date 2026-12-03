@@ -590,21 +590,21 @@ fn map_openhands_tool_call(
 }
 
 #[derive(Debug, Deserialize)]
-struct LongMemEvalItem {
-    question_id: String,
-    question_type: String,
-    question: String,
-    answer_session_ids: Vec<String>,
-    haystack_session_ids: Vec<String>,
+pub(crate) struct LongMemEvalItem {
+    pub(crate) question_id: String,
+    pub(crate) question_type: String,
+    pub(crate) question: String,
+    pub(crate) answer_session_ids: Vec<String>,
+    pub(crate) haystack_session_ids: Vec<String>,
     #[serde(default)]
-    haystack_dates: Vec<String>,
-    haystack_sessions: Vec<Vec<LongMemTurn>>,
+    pub(crate) haystack_dates: Vec<String>,
+    pub(crate) haystack_sessions: Vec<Vec<LongMemTurn>>,
 }
 
 #[derive(Debug, Deserialize)]
-struct LongMemTurn {
-    role: String,
-    content: String,
+pub(crate) struct LongMemTurn {
+    pub(crate) role: String,
+    pub(crate) content: String,
 }
 
 #[derive(Default)]
@@ -794,7 +794,7 @@ async fn run_longmemeval_retrieval(
 /// Serialize one LongMemEval conversation into a valid `JsonlSessionStore` JSONL file
 /// (root `SessionHeader` + parent-linked `Message` entries) for `JsonlSessionStore::open`
 /// -> `SqliteSessionIndex::rebuild_from_jsonl_dir` ingestion.
-fn write_jsonl_session(
+pub(crate) fn write_jsonl_session(
     path: &Path,
     session_id: &str,
     workspace_root: &str,
@@ -859,7 +859,7 @@ fn write_jsonl_session(
 
 /// Extract ordered, deduplicated `session_id`s from `MemorySearchTool`'s formatted output:
 /// `1. [session=<sid> title=... entry=... role=... bm25=...] <snippet>`
-fn parse_ranked_sessions(tool_output: &str) -> Vec<String> {
+pub(crate) fn parse_ranked_sessions(tool_output: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut ranked = Vec::new();
     for line in tool_output.lines() {
@@ -876,7 +876,10 @@ fn parse_ranked_sessions(tool_output: &str) -> Vec<String> {
 
 /// Compute `(Recall@1, Recall@5, Hit@1, Hit@5, RR)` for one query against gold `answer_session_ids`.
 #[allow(clippy::cast_precision_loss)]
-fn score_retrieval(ranked: &[String], gold: &HashSet<&str>) -> (f64, f64, f64, f64, f64) {
+pub(crate) fn score_retrieval(
+    ranked: &[String],
+    gold: &HashSet<&str>,
+) -> (f64, f64, f64, f64, f64) {
     if gold.is_empty() {
         return (0.0, 0.0, 0.0, 0.0, 0.0);
     }
@@ -914,7 +917,7 @@ fn score_retrieval(ranked: &[String], gold: &HashSet<&str>) -> (f64, f64, f64, f
 
 /// Deterministically convert a natural-language question into a stopword-filtered FTS5 `OR` query
 /// conforming to `MemorySearchTool`'s documented keyword-OR contract (zero LLM, zero answer leakage).
-fn build_keyword_or_query(question: &str) -> String {
+pub(crate) fn build_keyword_or_query(question: &str) -> String {
     let mut raw_tokens = Vec::new();
     let mut filtered = Vec::new();
     let mut seen = HashSet::new();

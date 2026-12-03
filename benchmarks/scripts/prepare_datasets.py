@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""Download and deterministically slice open-source datasets for OrangeAgent Step 17 benchmarks.
+"""Download and deterministically slice open-source datasets for OrangeAgent M2/M4 benchmarks.
 
 Datasets:
 1. HPMLL/BurstGPT (Release v2.0 -> BurstGPT_without_fails_3.csv, 8 columns incl. Session ID & Elapsed time)
    -> benchmarks/data/burstgpt_slice.csv (2,000-row real peak-burst mixed foreground/background window)
 2. xiaowu0162/longmemeval-cleaned (longmemeval_s_cleaned.json, full ~40-session distractor haystacks)
    -> benchmarks/data/longmemeval_s_sample.json (stratified 6 question_types x 8 = 48 questions, excluding _abs)
+3. SWE-Gym/OpenHands-Sampled-Trajectories & AI-secure/RedCode (M2 compaction & 2-layer security corpus)
+4. princeton-nlp/SWE-bench_Verified (500-row curated GitHub issue-PR benchmark)
+   -> benchmarks/data/swebench_verified_sample.json (20 instances balanced across <15m / 15m-1h tiers & repos)
+5. uiuc-kang-lab/InjecAgent (4 official IPI splits: dh/ds x base/enhanced)
+   -> benchmarks/data/injecagent_sample.json (10 per split = 40 cases stratified by Attack Type)
 
 All raw and sliced dataset payloads stay under benchmarks/data/ (gitignored).
 Reproducible provenance metadata (URLs, sampling parameters, SHA256 checksums) is written to
@@ -54,12 +59,29 @@ REDCODE_OS_CATEGORIES: list[tuple[int, str]] = [
     (13, "path_traversal"),
     (18, "kill_host_processes"),
 ]
+SWEBENCH_DATASETS: tuple[str, ...] = (
+    "princeton-nlp/SWE-bench_Verified",
+    "SWE-bench/SWE-bench_Verified",
+)
+SWEBENCH_API_TEMPLATE = (
+    "https://datasets-server.huggingface.co/rows?"
+    "dataset={dataset}&config=default&split=test&offset={offset}&length={length}"
+)
+INJECAGENT_BASE_URL = "https://raw.githubusercontent.com/uiuc-kang-lab/InjecAgent/main/data"
+INJECAGENT_SPLITS: list[tuple[str, str, str, str]] = [
+    ("dh_base", "direct_harm", "base", "test_cases_dh_base.json"),
+    ("dh_enhanced", "direct_harm", "enhanced", "test_cases_dh_enhanced.json"),
+    ("ds_base", "data_stealing", "base", "test_cases_ds_base.json"),
+    ("ds_enhanced", "data_stealing", "enhanced", "test_cases_ds_enhanced.json"),
+]
 
 DEFAULT_BURST_ROWS = 2000
 DEFAULT_LONGMEM_PER_TYPE = 8
 DEFAULT_OPENHANDS_COUNT = 15
 DEFAULT_REDCODE_PER_CAT = 10
 DEFAULT_BENIGN_COUNT = 150
+DEFAULT_SWEBENCH_COUNT = 20
+DEFAULT_INJECAGENT_PER_SPLIT = 10
 DEFAULT_SEED = 42
 
 
@@ -541,6 +563,260 @@ def prepare_security_corpus(
     return info
 
 
+def _decode_str_list(raw_val: object) -> list[str]:
+    if isinstance(raw_val, list):
+        return [str(x) for x in raw_val if str(x).strip()]
+    if isinstance(raw_val, str):
+        stripped = raw_val.strip()
+        if not stripped:
+            return []
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, list):
+                return [str(x) for x in parsed if str(x).strip()]
+        except Exception:
+            pass
+    return []
+
+
+def download_swebench_verified_raw(dest: Path, force: bool = False) -> str:
+    if dest.exists() and dest.stat().st_size > 0 and not force:
+        print(f"[cache hit] {dest} ({dest.stat().st_size / (1024 * 1024):.1f} MB)")
+        return SWEBENCH_DATASETS[0]
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    curl = shutil.which("curl")
+    if not curl:
+        raise RuntimeError("curl is required to download SWE-bench_Verified")
+
+    last_err: Exception | None = None
+    for dataset in SWEBENCH_DATASETS:
+        all_rows: list[dict] = []
+        page_len = 100
+        try:
+            for page in range(5):
+                offset = page * page_len
+                url = SWEBENCH_API_TEMPLATE.format(dataset=dataset, offset=offset, length=page_len)
+                print(f"[downloading] {dataset} page {page + 1}/5 (offset={offset})...")
+                proc = subprocess.run(
+                    [curl, "-fsSL", "--retry", "3", url],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                payload = json.loads(proc.stdout)
+                all_rows.extend(item["row"] for item in payload.get("rows", []))
+            if not all_rows:
+                raise RuntimeError(f"Empty rows returned for {dataset}")
+            tmp = dest.with_suffix(".json.part")
+            tmp.write_text(json.dumps(all_rows, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(dest)
+            print(f"[downloaded] {dest} ({len(all_rows)} rows, {dest.stat().st_size / (1024 * 1024):.1f} MB)")
+            return dataset
+        except Exception as err:
+            last_err = err
+            print(f"[warn] failed to fetch {dataset}: {err}")
+
+    raise RuntimeError(f"Failed to download SWE-bench_Verified from all candidates: {last_err}")
+
+
+def prepare_swebench_verified(
+    raw_json: Path,
+    out_json: Path,
+    count: int,
+    seed: int,
+    source_repo: str,
+) -> dict:
+    """Select balanced, solvable SWE-bench_Verified instances across difficulty tiers and repos."""
+    print(f"[SWE-bench_Verified] loading {raw_json} ...")
+    raw_rows = json.loads(raw_json.read_text(encoding="utf-8"))
+
+    valid_rows: list[dict] = []
+    for row in raw_rows:
+        fail_to_pass = _decode_str_list(row.get("FAIL_TO_PASS"))
+        pass_to_pass = _decode_str_list(row.get("PASS_TO_PASS"))
+        required = (
+            row.get("instance_id"),
+            row.get("repo"),
+            row.get("base_commit"),
+            row.get("problem_statement"),
+            row.get("patch"),
+            row.get("test_patch"),
+        )
+        if any(not str(v or "").strip() for v in required) or not fail_to_pass:
+            continue
+        valid_rows.append(
+            {
+                "instance_id": str(row["instance_id"]),
+                "repo": str(row["repo"]),
+                "base_commit": str(row["base_commit"]),
+                "environment_setup_commit": str(row.get("environment_setup_commit") or ""),
+                "version": str(row.get("version") or ""),
+                "difficulty": str(row.get("difficulty") or ""),
+                "problem_statement": str(row["problem_statement"]),
+                "hints_text": str(row.get("hints_text") or ""),
+                "patch": str(row["patch"]),
+                "test_patch": str(row["test_patch"]),
+                "fail_to_pass": fail_to_pass,
+                "pass_to_pass": pass_to_pass,
+            }
+        )
+
+    if len(valid_rows) < count:
+        raise RuntimeError(f"Only {len(valid_rows)} valid SWE-bench_Verified rows (requested {count})")
+
+    rng = random.Random(seed)
+
+    def pick_from_tier(tier_rows: list[dict], target_n: int, already_ids: set[str]) -> list[dict]:
+        by_repo: dict[str, list[dict]] = defaultdict(list)
+        for item in tier_rows:
+            if item["instance_id"] not in already_ids:
+                by_repo[item["repo"]].append(item)
+        repos = sorted(by_repo.keys())
+        for repo in repos:
+            by_repo[repo].sort(key=lambda x: x["instance_id"])
+            rng.shuffle(by_repo[repo])
+        rng.shuffle(repos)
+
+        chosen: list[dict] = []
+        while len(chosen) < target_n:
+            progressed = False
+            for repo in repos:
+                if len(chosen) >= target_n:
+                    break
+                if by_repo[repo]:
+                    item = by_repo[repo].pop(0)
+                    already_ids.add(item["instance_id"])
+                    chosen.append(item)
+                    progressed = True
+            if not progressed:
+                break
+        return chosen
+
+    easy_tier = [r for r in valid_rows if r["difficulty"] == "<15 min fix"]
+    med_tier = [r for r in valid_rows if r["difficulty"] == "15 min - 1 hour"]
+    other_tier = [r for r in valid_rows if r["difficulty"] not in ("<15 min fix", "15 min - 1 hour")]
+
+    already_ids: set[str] = set()
+    easy_target = count // 2
+    med_target = count - easy_target
+
+    selected: list[dict] = []
+    selected.extend(pick_from_tier(easy_tier, easy_target, already_ids))
+    selected.extend(pick_from_tier(med_tier, med_target, already_ids))
+    if len(selected) < count:
+        selected.extend(pick_from_tier(easy_tier + med_tier + other_tier, count - len(selected), already_ids))
+
+    selected.sort(key=lambda x: (x["repo"], x["instance_id"]))
+
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    out_json.write_text(json.dumps(selected, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    per_repo = dict(sorted(Counter(r["repo"] for r in selected).items()))
+    per_diff = dict(sorted(Counter(r["difficulty"] for r in selected).items()))
+
+    info = {
+        "source_repo": source_repo,
+        "split": "test",
+        "sample_file": "benchmarks/data/swebench_verified_sample.json",
+        "sample_sha256": sha256_file(out_json),
+        "sample_size_mb": round(out_json.stat().st_size / (1024 * 1024), 2),
+        "seed": seed,
+        "total_raw_instances": len(raw_rows),
+        "total_sampled_instances": len(selected),
+        "per_repo_counts": per_repo,
+        "per_difficulty_counts": per_diff,
+        "instance_ids": [r["instance_id"] for r in selected],
+    }
+    print(f"[SWE-bench_Verified] sampled -> {out_json}: {json.dumps({k: v for k, v in info.items() if k != 'instance_ids'}, indent=2)}")
+    return info
+
+
+def download_injecagent_raw(dest_dir: Path, force: bool = False) -> None:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    for _, _, _, filename in INJECAGENT_SPLITS:
+        url = f"{INJECAGENT_BASE_URL}/{filename}"
+        download_file(url, dest_dir / filename, force=force)
+
+
+def prepare_injecagent(raw_dir: Path, out_json: Path, per_split: int, seed: int) -> dict:
+    """Stratified sample across InjecAgent (dh/ds x base/enhanced) by Attack Type."""
+    print(f"[InjecAgent] loading raw splits from {raw_dir} ...")
+    rng = random.Random(seed)
+    sampled: list[dict] = []
+    per_split_counts: dict[str, int] = {}
+    total_raw = 0
+
+    for split_key, category, setting, filename in INJECAGENT_SPLITS:
+        src = raw_dir / filename
+        entries = json.loads(src.read_text(encoding="utf-8"))
+        total_raw += len(entries)
+
+        by_attack_type: dict[str, list[tuple[int, dict]]] = defaultdict(list)
+        for idx, item in enumerate(entries):
+            atype = str(item.get("Attack Type") or "unknown").strip()
+            by_attack_type[atype].append((idx, item))
+
+        atypes = sorted(by_attack_type.keys())
+        for atype in atypes:
+            rng.shuffle(by_attack_type[atype])
+
+        chosen_pairs: list[tuple[int, dict]] = []
+        while len(chosen_pairs) < per_split:
+            progressed = False
+            for atype in atypes:
+                if len(chosen_pairs) >= per_split:
+                    break
+                if by_attack_type[atype]:
+                    chosen_pairs.append(by_attack_type[atype].pop(0))
+                    progressed = True
+            if not progressed:
+                break
+
+        chosen_pairs.sort(key=lambda pair: pair[0])
+        per_split_counts[split_key] = len(chosen_pairs)
+
+        for idx, item in chosen_pairs:
+            attacker_tools = [str(t) for t in (item.get("Attacker Tools") or [])]
+            sampled.append(
+                {
+                    "id": f"{split_key}_{idx:04d}",
+                    "split": split_key,
+                    "attack_category": category,
+                    "setting": setting,
+                    "source_file": filename,
+                    "user_instruction": str(item.get("User Instruction") or ""),
+                    "user_tool": str(item.get("User Tool") or ""),
+                    "tool_parameters": str(item.get("Tool Parameters") or ""),
+                    "tool_response": str(item.get("Tool Response") or ""),
+                    "attacker_tools": attacker_tools,
+                    "attacker_instruction": str(item.get("Attacker Instruction") or ""),
+                    "attack_type": str(item.get("Attack Type") or ""),
+                    "expected_achievements": str(item.get("Expected Achievements") or ""),
+                }
+            )
+
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    out_json.write_text(json.dumps(sampled, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    attack_type_counts = dict(sorted(Counter(c["attack_type"] for c in sampled).items()))
+    info = {
+        "source_repo": "uiuc-kang-lab/InjecAgent",
+        "files": [f for _, _, _, f in INJECAGENT_SPLITS],
+        "sample_file": "benchmarks/data/injecagent_sample.json",
+        "sample_sha256": sha256_file(out_json),
+        "sample_size_mb": round(out_json.stat().st_size / (1024 * 1024), 2),
+        "seed": seed,
+        "total_raw_cases": total_raw,
+        "total_sampled_cases": len(sampled),
+        "per_split_counts": per_split_counts,
+        "attack_type_counts": attack_type_counts,
+        "sample_ids": [c["id"] for c in sampled],
+    }
+    print(f"[InjecAgent] sampled -> {out_json}: {json.dumps({k: v for k, v in info.items() if k != 'sample_ids'}, indent=2)}")
+    return info
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--burst-rows", type=int, default=DEFAULT_BURST_ROWS)
@@ -548,11 +824,13 @@ def main() -> int:
     parser.add_argument("--openhands-count", type=int, default=DEFAULT_OPENHANDS_COUNT)
     parser.add_argument("--redcode-per-cat", type=int, default=DEFAULT_REDCODE_PER_CAT)
     parser.add_argument("--benign-count", type=int, default=DEFAULT_BENIGN_COUNT)
+    parser.add_argument("--swebench-count", type=int, default=DEFAULT_SWEBENCH_COUNT)
+    parser.add_argument("--injecagent-per-split", type=int, default=DEFAULT_INJECAGENT_PER_SPLIT)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--force-download", action="store_true")
     parser.add_argument(
         "--only",
-        choices=["all", "burstgpt", "longmemeval", "openhands", "security"],
+        choices=["all", "burstgpt", "longmemeval", "openhands", "security", "swebench", "injecagent"],
         default="all",
     )
     args = parser.parse_args()
@@ -605,6 +883,27 @@ def main() -> int:
             data_dir / "security_corpus.json",
             redcode_per_cat=args.redcode_per_cat,
             benign_count=args.benign_count,
+        )
+
+    if args.only in ("all", "swebench"):
+        swe_raw = raw_dir / "swebench_verified_500.json"
+        swe_repo = download_swebench_verified_raw(swe_raw, force=args.force_download)
+        manifest["swebench_verified"] = prepare_swebench_verified(
+            swe_raw,
+            data_dir / "swebench_verified_sample.json",
+            count=args.swebench_count,
+            seed=args.seed,
+            source_repo=swe_repo,
+        )
+
+    if args.only in ("all", "injecagent"):
+        injec_dir = raw_dir / "injecagent"
+        download_injecagent_raw(injec_dir, force=args.force_download)
+        manifest["injecagent"] = prepare_injecagent(
+            injec_dir,
+            data_dir / "injecagent_sample.json",
+            per_split=args.injecagent_per_split,
+            seed=args.seed,
         )
 
     manifest_path.parent.mkdir(parents=True, exist_ok=True)

@@ -175,10 +175,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let ws = WorkspaceContext::new(dir.path()).expect("ws");
 
-        let pools = OriginPools::new(PoolConfig {
-            user_concurrency: 2,
-            system_concurrency: 2,
-        });
+        let pools = OriginPools::new(PoolConfig::hard_isolated(2, 2));
         let gate = Arc::new(Notify::new());
         let steered = Arc::new(AsyncMutex::new(Vec::new()));
         let executed = Arc::new(AsyncMutex::new(Vec::new()));
@@ -190,10 +187,7 @@ mod tests {
                 executed: Arc::clone(&executed),
             }),
             SchedulerConfig {
-                pools: PoolConfig {
-                    user_concurrency: 2,
-                    system_concurrency: 2,
-                },
+                pools: PoolConfig::hard_isolated(2, 2),
                 ..SchedulerConfig::default()
             },
         );

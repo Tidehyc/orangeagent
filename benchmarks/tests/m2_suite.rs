@@ -76,6 +76,31 @@ async fn phase_m2_automated_eval_suite_meets_all_nfr_redlines() {
         report.scheduler.isolated_user_p99_ms,
         report.scheduler.shared_pool_user_p99_ms
     );
+    assert_eq!(
+        report.scheduler.elastic_user_slots
+            + report.scheduler.elastic_system_slots
+            + report.scheduler.elastic_shared_slots,
+        report.scheduler.total_concurrency
+    );
+    assert!(report.scheduler.elastic_completion_rate_pct >= 99.9);
+    assert!(
+        report.scheduler.elastic_user_queue_max_ms < report.scheduler.shared_pool_user_queue_p95_ms,
+        "expected elastic user max queue wait ({:.2}ms) < shared-pool P95 queue wait ({:.2}ms)",
+        report.scheduler.elastic_user_queue_max_ms,
+        report.scheduler.shared_pool_user_queue_p95_ms
+    );
+    assert!(
+        report.scheduler.elastic_user_p95_ms < report.scheduler.shared_pool_user_p95_ms,
+        "expected elastic user P95 ({:.2}ms) < shared-pool P95 ({:.2}ms)",
+        report.scheduler.elastic_user_p95_ms,
+        report.scheduler.shared_pool_user_p95_ms
+    );
+    assert!(
+        report.scheduler.elastic_bg_p95_ms < report.scheduler.isolated_bg_p95_ms,
+        "expected elastic bg P95 ({:.2}ms) < hard-isolated bg P95 ({:.2}ms)",
+        report.scheduler.elastic_bg_p95_ms,
+        report.scheduler.isolated_bg_p95_ms
+    );
 
     // 2. Tools I/O & PGID cleanup: 8-way parallel speedup + <500ms PGID kill with 0 orphans.
     assert!(

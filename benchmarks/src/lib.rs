@@ -2,6 +2,7 @@ pub mod bench_scheduler;
 pub mod bench_tools_io;
 pub mod eval_compaction;
 pub mod eval_m4;
+pub mod eval_m4_live;
 pub mod eval_recovery_drift;
 pub mod eval_security;
 
@@ -136,7 +137,7 @@ impl M2EvalReport {
         );
         let _ = writeln!(
             out,
-            "- User E2E latency: SharedPool(`{}`) P50 `{:.2}ms` / P95 `{:.2}ms` / P99 `{:.2}ms` vs Isolated(`{}+{}`) P50 `{:.2}ms` / P95 `{:.2}ms` / P99 `{:.2}ms`",
+            "- User E2E latency: SharedPool(`{}`) P50 `{:.2}ms` / P95 `{:.2}ms` / P99 `{:.2}ms` | HardIsolated(`{}+{}`) P50 `{:.2}ms` / P95 `{:.2}ms` (`-{:.1}%`) / P99 `{:.2}ms` | Elastic(`{}+{}+{}`) P50 `{:.2}ms` / P95 `{:.2}ms` (`-{:.1}%`) / P99 `{:.2}ms`",
             self.scheduler.total_concurrency,
             self.scheduler.shared_pool_user_p50_ms,
             self.scheduler.shared_pool_user_p95_ms,
@@ -145,22 +146,44 @@ impl M2EvalReport {
             self.scheduler.system_pool_slots,
             self.scheduler.isolated_user_p50_ms,
             self.scheduler.isolated_user_p95_ms,
-            self.scheduler.isolated_user_p99_ms
+            self.scheduler.p95_reduction_pct,
+            self.scheduler.isolated_user_p99_ms,
+            self.scheduler.elastic_user_slots,
+            self.scheduler.elastic_system_slots,
+            self.scheduler.elastic_shared_slots,
+            self.scheduler.elastic_user_p50_ms,
+            self.scheduler.elastic_user_p95_ms,
+            self.scheduler.elastic_user_p95_reduction_pct,
+            self.scheduler.elastic_user_p99_ms,
         );
         let _ = writeln!(
             out,
-            "- User Queue Wait: SharedPool P95 `{:.2}ms` / P99 `{:.2}ms` vs Isolated P95 `{:.2}ms` / P99 `{:.2}ms` (max `{:.2}ms`, P95 `-{:.1}%`)",
+            "- User Queue Wait: SharedPool P95 `{:.2}ms` / P99 `{:.2}ms` vs HardIsolated P95 `{:.2}ms` / P99 `{:.2}ms` (max `{:.2}ms`, P95 `-{:.1}%`) vs Elastic P95 `{:.2}ms` / P99 `{:.2}ms` (max `{:.2}ms`)",
             self.scheduler.shared_pool_user_queue_p95_ms,
             self.scheduler.shared_pool_user_queue_p99_ms,
             self.scheduler.isolated_user_queue_p95_ms,
             self.scheduler.isolated_user_queue_p99_ms,
             self.scheduler.isolated_user_queue_max_ms,
-            self.scheduler.queue_p95_reduction_pct
+            self.scheduler.queue_p95_reduction_pct,
+            self.scheduler.elastic_user_queue_p95_ms,
+            self.scheduler.elastic_user_queue_p99_ms,
+            self.scheduler.elastic_user_queue_max_ms,
         );
         let _ = writeln!(
             out,
-            "- Background (`API log`) trade-off P95: SharedPool `{:.2}ms` -> Isolated `{:.2}ms`",
-            self.scheduler.shared_pool_bg_p95_ms, self.scheduler.isolated_bg_p95_ms
+            "- Background (`API log`): SharedPool P95 `{:.2}ms` / P99 `{:.2}ms` | HardIsolated(`{}+{}`) P95 `{:.2}ms` / P99 `{:.2}ms` | Elastic(`{}+{}+{}`) P95 `{:.2}ms` (`-{:.1}%` vs `8+2`) / P99 `{:.2}ms`",
+            self.scheduler.shared_pool_bg_p95_ms,
+            self.scheduler.shared_pool_bg_p99_ms,
+            self.scheduler.user_pool_slots,
+            self.scheduler.system_pool_slots,
+            self.scheduler.isolated_bg_p95_ms,
+            self.scheduler.isolated_bg_p99_ms,
+            self.scheduler.elastic_user_slots,
+            self.scheduler.elastic_system_slots,
+            self.scheduler.elastic_shared_slots,
+            self.scheduler.elastic_bg_p95_ms,
+            self.scheduler.elastic_bg_p95_reduction_vs_isolated_pct,
+            self.scheduler.elastic_bg_p99_ms,
         );
 
         let _ = writeln!(

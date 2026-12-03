@@ -31,6 +31,9 @@ pub struct BurstReplayConfig {
     pub total_concurrency: usize,
     pub user_pool_slots: usize,
     pub system_pool_slots: usize,
+    pub elastic_user_slots: usize,
+    pub elastic_system_slots: usize,
+    pub elastic_shared_slots: usize,
     /// Compression factor applied to inter-arrival timestamps (`offset_sec / arrival_scale`).
     pub arrival_scale: f64,
     /// Compression factor applied to per-request `Elapsed time` (`elapsed_sec / service_scale`).
@@ -47,6 +50,9 @@ impl Default for BurstReplayConfig {
             total_concurrency: 10,
             user_pool_slots: 8,
             system_pool_slots: 2,
+            elastic_user_slots: 6,
+            elastic_system_slots: 2,
+            elastic_shared_slots: 2,
             // 1,933s slice replays arrivals in ~0.64s; offered load multiplier = 3000 / 500 = 6.0x.
             arrival_scale: 3_000.0,
             service_scale: 500.0,
@@ -57,8 +63,8 @@ impl Default for BurstReplayConfig {
 }
 
 /// Measured latency, queueing, and starvation metrics comparing an equal-capacity
-/// shared pool (`SharedPool(N)`) against physically isolated `OriginPools(user + system = N)`
-/// + `SessionLane` on real `HPMLL/BurstGPT` (`v2.0`) production traffic.
+/// shared pool (`SharedPool(N)`), physically isolated `OriginPools(8+2)`,
+/// and reserved+elastic `OriginPools(6+2+2)` on real `HPMLL/BurstGPT` (`v2.0`) traffic.
 #[derive(Debug, Clone, Serialize)]
 pub struct SchedulerBenchReport {
     pub dataset_name: String,
@@ -69,17 +75,21 @@ pub struct SchedulerBenchReport {
     pub total_concurrency: usize,
     pub user_pool_slots: usize,
     pub system_pool_slots: usize,
+    pub elastic_user_slots: usize,
+    pub elastic_system_slots: usize,
+    pub elastic_shared_slots: usize,
     pub arrival_scale: f64,
     pub service_scale: f64,
     pub offered_load_multiplier: f64,
-    // Fair equal-capacity SharedPool(N) baseline metrics (foreground User turns)
+    // Fair equal-capacity SharedPool(N) baseline metrics (foreground User + background API)
     pub shared_pool_user_p50_ms: f64,
     pub shared_pool_user_p95_ms: f64,
     pub shared_pool_user_p99_ms: f64,
     pub shared_pool_user_queue_p95_ms: f64,
     pub shared_pool_user_queue_p99_ms: f64,
     pub shared_pool_bg_p95_ms: f64,
-    // Isolated OriginPools(user + system = N) + SessionLane metrics
+    pub shared_pool_bg_p99_ms: f64,
+    // Hard-isolated OriginPools(8+2) + SessionLane metrics
     pub isolated_user_p50_ms: f64,
     pub isolated_user_p95_ms: f64,
     pub isolated_user_p99_ms: f64,
@@ -87,12 +97,26 @@ pub struct SchedulerBenchReport {
     pub isolated_user_queue_p99_ms: f64,
     pub isolated_user_queue_max_ms: f64,
     pub isolated_bg_p95_ms: f64,
+    pub isolated_bg_p99_ms: f64,
+    // Elastic OriginPools(6+2+2) + SessionLane metrics
+    pub elastic_user_p50_ms: f64,
+    pub elastic_user_p95_ms: f64,
+    pub elastic_user_p99_ms: f64,
+    pub elastic_user_queue_p95_ms: f64,
+    pub elastic_user_queue_p99_ms: f64,
+    pub elastic_user_queue_max_ms: f64,
+    pub elastic_bg_p95_ms: f64,
+    pub elastic_bg_p99_ms: f64,
     // Summary deltas & redlines
     pub p95_reduction_pct: f64,
     pub p99_reduction_pct: f64,
     pub queue_p95_reduction_pct: f64,
+    pub elastic_user_p95_reduction_pct: f64,
+    pub elastic_bg_p95_reduction_vs_isolated_pct: f64,
     pub completion_rate_pct: f64,
     pub starvation_violations: usize,
+    pub elastic_completion_rate_pct: f64,
+    pub elastic_starvation_violations: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -176,6 +200,11 @@ pub async fn run_scheduler_bench_from_path(
         cfg.total_concurrency,
         "fairness invariant: user_pool_slots + system_pool_slots must equal total_concurrency"
     );
+    assert_eq!(
+        cfg.elastic_user_slots + cfg.elastic_system_slots + cfg.elastic_shared_slots,
+        cfg.total_concurrency,
+        "fairness invariant: elastic_user_slots + elastic_system_slots + elastic_shared_slots must equal total_concurrency"
+    );
 
     let raw = std::fs::read_to_string(csv_path)
         .map_err(|err| format!("unable to read {}: {err}", csv_path.display()))?;
@@ -201,8 +230,24 @@ pub async fn run_scheduler_bench_from_path(
 
     let (shared_user, shared_bg, _shared_done) =
         measure_shared_pool_baseline(&events, &service_ms, cfg).await;
-    let (iso_user, iso_bg, iso_done) =
-        measure_isolated_origin_pools(&events, &service_ms, cfg).await;
+    let (iso_user, iso_bg, iso_done) = measure_origin_pools(
+        &events,
+        &service_ms,
+        cfg,
+        PoolConfig::hard_isolated(cfg.user_pool_slots, cfg.system_pool_slots),
+    )
+    .await;
+    let (el_user, el_bg, el_done) = measure_origin_pools(
+        &events,
+        &service_ms,
+        cfg,
+        PoolConfig::elastic(
+            cfg.elastic_user_slots,
+            cfg.elastic_system_slots,
+            cfg.elastic_shared_slots,
+        ),
+    )
+    .await;
 
     let mut shared_user_e2e: Vec<f64> = shared_user.iter().map(|s| s.e2e_ms).collect();
     let mut shared_user_q: Vec<f64> = shared_user.iter().map(|s| s.queue_wait_ms).collect();
@@ -212,12 +257,17 @@ pub async fn run_scheduler_bench_from_path(
     let mut iso_user_q: Vec<f64> = iso_user.iter().map(|s| s.queue_wait_ms).collect();
     let mut iso_bg_e2e: Vec<f64> = iso_bg.iter().map(|s| s.e2e_ms).collect();
 
+    let mut el_user_e2e: Vec<f64> = el_user.iter().map(|s| s.e2e_ms).collect();
+    let mut el_user_q: Vec<f64> = el_user.iter().map(|s| s.queue_wait_ms).collect();
+    let mut el_bg_e2e: Vec<f64> = el_bg.iter().map(|s| s.e2e_ms).collect();
+
     let shared_pool_user_p50_ms = percentile(&mut shared_user_e2e, 0.50);
     let shared_pool_user_p95_ms = percentile(&mut shared_user_e2e, 0.95);
     let shared_pool_user_p99_ms = percentile(&mut shared_user_e2e, 0.99);
     let shared_pool_user_queue_p95_ms = percentile(&mut shared_user_q, 0.95);
     let shared_pool_user_queue_p99_ms = percentile(&mut shared_user_q, 0.99);
     let shared_pool_bg_p95_ms = percentile(&mut shared_bg_e2e, 0.95);
+    let shared_pool_bg_p99_ms = percentile(&mut shared_bg_e2e, 0.99);
 
     let isolated_user_p50_ms = percentile(&mut iso_user_e2e, 0.50);
     let isolated_user_p95_ms = percentile(&mut iso_user_e2e, 0.95);
@@ -226,6 +276,16 @@ pub async fn run_scheduler_bench_from_path(
     let isolated_user_queue_p99_ms = percentile(&mut iso_user_q, 0.99);
     let isolated_user_queue_max_ms = iso_user_q.iter().copied().fold(0.0_f64, f64::max);
     let isolated_bg_p95_ms = percentile(&mut iso_bg_e2e, 0.95);
+    let isolated_bg_p99_ms = percentile(&mut iso_bg_e2e, 0.99);
+
+    let elastic_user_p50_ms = percentile(&mut el_user_e2e, 0.50);
+    let elastic_user_p95_ms = percentile(&mut el_user_e2e, 0.95);
+    let elastic_user_p99_ms = percentile(&mut el_user_e2e, 0.99);
+    let elastic_user_queue_p95_ms = percentile(&mut el_user_q, 0.95);
+    let elastic_user_queue_p99_ms = percentile(&mut el_user_q, 0.99);
+    let elastic_user_queue_max_ms = el_user_q.iter().copied().fold(0.0_f64, f64::max);
+    let elastic_bg_p95_ms = percentile(&mut el_bg_e2e, 0.95);
+    let elastic_bg_p99_ms = percentile(&mut el_bg_e2e, 0.99);
 
     // Non-circular starvation criterion: a foreground turn is starved if its queue wait
     // exceeds 4x the maximum single-turn service cap (indicating prolonged blocking behind
@@ -235,12 +295,21 @@ pub async fn run_scheduler_bench_from_path(
         .iter()
         .filter(|s| s.queue_wait_ms > starvation_threshold_ms)
         .count();
+    let elastic_starvation_violations = el_user
+        .iter()
+        .filter(|s| s.queue_wait_ms > starvation_threshold_ms)
+        .count();
 
     let completion_rate_pct = (iso_done as f64 / trace_rows as f64) * 100.0;
+    let elastic_completion_rate_pct = (el_done as f64 / trace_rows as f64) * 100.0;
     let p95_reduction_pct = reduction_pct(shared_pool_user_p95_ms, isolated_user_p95_ms);
     let p99_reduction_pct = reduction_pct(shared_pool_user_p99_ms, isolated_user_p99_ms);
     let queue_p95_reduction_pct =
         reduction_pct(shared_pool_user_queue_p95_ms, isolated_user_queue_p95_ms);
+    let elastic_user_p95_reduction_pct =
+        reduction_pct(shared_pool_user_p95_ms, elastic_user_p95_ms);
+    let elastic_bg_p95_reduction_vs_isolated_pct =
+        reduction_pct(isolated_bg_p95_ms, elastic_bg_p95_ms);
 
     Ok(SchedulerBenchReport {
         dataset_name: "HPMLL/BurstGPT v2.0 (BurstGPT_without_fails_3.csv slice)".to_owned(),
@@ -251,6 +320,9 @@ pub async fn run_scheduler_bench_from_path(
         total_concurrency: cfg.total_concurrency,
         user_pool_slots: cfg.user_pool_slots,
         system_pool_slots: cfg.system_pool_slots,
+        elastic_user_slots: cfg.elastic_user_slots,
+        elastic_system_slots: cfg.elastic_system_slots,
+        elastic_shared_slots: cfg.elastic_shared_slots,
         arrival_scale: cfg.arrival_scale,
         service_scale: cfg.service_scale,
         offered_load_multiplier: cfg.arrival_scale / cfg.service_scale,
@@ -260,6 +332,7 @@ pub async fn run_scheduler_bench_from_path(
         shared_pool_user_queue_p95_ms,
         shared_pool_user_queue_p99_ms,
         shared_pool_bg_p95_ms,
+        shared_pool_bg_p99_ms,
         isolated_user_p50_ms,
         isolated_user_p95_ms,
         isolated_user_p99_ms,
@@ -267,11 +340,24 @@ pub async fn run_scheduler_bench_from_path(
         isolated_user_queue_p99_ms,
         isolated_user_queue_max_ms,
         isolated_bg_p95_ms,
+        isolated_bg_p99_ms,
+        elastic_user_p50_ms,
+        elastic_user_p95_ms,
+        elastic_user_p99_ms,
+        elastic_user_queue_p95_ms,
+        elastic_user_queue_p99_ms,
+        elastic_user_queue_max_ms,
+        elastic_bg_p95_ms,
+        elastic_bg_p99_ms,
         p95_reduction_pct,
         p99_reduction_pct,
         queue_p95_reduction_pct,
+        elastic_user_p95_reduction_pct,
+        elastic_bg_p95_reduction_vs_isolated_pct,
         completion_rate_pct,
         starvation_violations,
+        elastic_completion_rate_pct,
+        elastic_starvation_violations,
     })
 }
 
@@ -348,11 +434,12 @@ async fn measure_shared_pool_baseline(
     (u, b, completed.load(Ordering::Relaxed))
 }
 
-/// Experiment: real `SpineScheduler` with isolated `OriginPools(user + system = N)` + `SessionLane`.
-async fn measure_isolated_origin_pools(
+/// Experiment: real `SpineScheduler` with [`OriginPools`] (`hard_isolated` or `elastic`) + `SessionLane`.
+async fn measure_origin_pools(
     events: &[TraceEvent],
     service_ms: &[u64],
     cfg: BurstReplayConfig,
+    pools: PoolConfig,
 ) -> (Vec<LatencySample>, Vec<LatencySample>, usize) {
     let start_waits_ms = Arc::new(Mutex::new(HashMap::with_capacity(events.len())));
     let submit_times_cell = Arc::new(Mutex::new(HashMap::with_capacity(events.len())));
@@ -364,10 +451,7 @@ async fn measure_isolated_origin_pools(
             service_ms: Arc::new(service_ms.to_vec()),
         }),
         SchedulerConfig {
-            pools: PoolConfig {
-                user_concurrency: cfg.user_pool_slots,
-                system_concurrency: cfg.system_pool_slots,
-            },
+            pools,
             lane_idle_ttl: Duration::from_secs(30),
             shutdown_grace: Duration::from_secs(5),
         },
