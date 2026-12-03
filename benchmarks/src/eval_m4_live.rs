@@ -1784,7 +1784,6 @@ async fn rewrite_query_with_llm(
         match item {
             Ok(StreamEvent::TextDelta { text: chunk }) => text.push_str(&chunk),
             Ok(StreamEvent::Usage(u)) => usage.accumulate(&u),
-            Ok(StreamEvent::Done { .. }) => break,
             Ok(_) => {}
             Err(err) => return Err(format!("rewrite stream error: {err}")),
         }
@@ -2004,7 +2003,7 @@ pub async fn run_drift_compliance_live_eval_with_provider(
 
         let mut cfg = LoopConfig::new(model);
         cfg.system = Some(DRIFT_SYSTEM_PROMPT.to_owned());
-        cfg.max_iterations = 8;
+        cfg.max_iterations = 12;
 
         let agent = AgentLoop::new(Arc::clone(&provider), registry, CompositeHook::new(), cfg);
         let mut messages = vec![

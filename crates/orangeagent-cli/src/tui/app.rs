@@ -8,7 +8,8 @@ use crossterm::event::{Event, EventStream, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use futures::StreamExt as _;
-use orangeagent_ai::{LlmProvider, Message, ProviderFamily};
+use orangeagent_ai::{LlmProvider, Message, PricingCatalog, ProviderFamily};
+use orangeagent_context::CompactionRecord;
 use orangeagent_core::{
     AgentEvent, AgentLoop, CompositeHook, LoopConfig, SteerQueue, ToolRegistry, TurnOutcome,
 };
@@ -17,16 +18,19 @@ use orangeagent_harness::{
     BackgroundSubagentSink, DEFAULT_MCP_LAZY_THRESHOLD, ExternalHooksRunner, LspDiagnosticsHook,
     LspManager, McpClientManager, PendingQuestion, QuestionOption, SubagentHooksFactory,
     SubagentRuntimeConfig, SubagentTool, WorkspaceContext, WorkspaceExtensions, WorktreeManager,
-    register_agent_tools, register_core_tools, register_mcp_tools,
+    register_agent_tools, register_core_tools_with_sandbox, register_mcp_tools,
 };
 use orangeagent_sandbox::{
-    ApprovalBroker, ApprovalDecision, ApprovalId, ApprovalRequest, PendingApproval, RiskCategory,
+    ApprovalBroker, ApprovalDecision, ApprovalId, ApprovalRequest, OsSandbox, PendingApproval,
+    RiskCategory,
 };
 use orangeagent_spine::transport::{
     ApprovalChoiceDto, DaemonClient, DaemonEndpoint, DaemonEvent, PendingApprovalInfo,
     PendingQuestionInfo, QuestionReply,
 };
-use orangeagent_spine::{BusyPolicy, OriginPools, PoolConfig};
+use orangeagent_spine::{
+    BusyPolicy, MemorySearchTool, OriginPools, PoolConfig, SqliteSessionIndex,
+};
 use ratatui::backend::CrosstermBackend;
 use ratatui::text::{Line, Span};
 use ratatui::{Terminal, TerminalOptions, Viewport};
@@ -39,8 +43,10 @@ use crate::approval_hook::ApprovalGuardHook;
 use crate::cli::{AttachArgs, TuiArgs};
 use crate::daemon::default_socket_path;
 use crate::runner::{
-    DEFAULT_SYSTEM_PROMPT, build_optional_lsp_manager, build_provider_from_params,
-    build_role_model_profile, connect_optional_mcp, make_turn_id, outcome_usage,
+    DEFAULT_SYSTEM_PROMPT, build_context_governance, build_optional_lsp_manager,
+    build_provider_from_params, build_role_model_profile, connect_optional_mcp,
+    detect_session_resume_drift, init_optional_os_sandbox, make_turn_id,
+    open_optional_memory_index, outcome_usage,
 };
 use crate::subagent_bridge::TuiSubagentSink;
 use crate::tui::state::{TuiAction, TuiState};
@@ -70,6 +76,7 @@ struct TurnCompletion {
     initial_len: usize,
     turn_id: String,
     user_checkpoint_sha: Option<String>,
+    compaction: Option<CompactionRecord>,
     outcome: TurnOutcome,
 }
 
@@ -156,17 +163,23 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
         .draw(|frame| render_frame(&state, frame))
         .map_err(|err| format!("failed to draw initial frame: {err}"))?;
 
+    let os_sandbox = init_optional_os_sandbox(workspace.root(), &data_dir);
+    let memory_index = open_optional_memory_index(&data_dir);
+
     let loop_res = run_event_loop(
         &mut terminal,
         &mut state,
         EventLoopCtx {
             workspace,
+            data_dir,
             provider,
             broker,
             ask_broker,
             worktree_manager,
             subagent_sink,
             bg_subagent_cancel,
+            os_sandbox,
+            memory_index,
             external_hooks,
             lsp_manager,
             mcp_manager,
@@ -243,12 +256,15 @@ fn cleanup_inline_viewport<B: ratatui::backend::Backend>(
 
 struct EventLoopCtx {
     workspace: WorkspaceContext,
+    data_dir: std::path::PathBuf,
     provider: Arc<dyn LlmProvider>,
     broker: ApprovalBroker,
     ask_broker: AskUserBroker,
     worktree_manager: Arc<WorktreeManager>,
     subagent_sink: Arc<dyn BackgroundSubagentSink>,
     bg_subagent_cancel: CancellationToken,
+    os_sandbox: Option<Arc<OsSandbox>>,
+    memory_index: Option<Arc<SqliteSessionIndex>>,
     external_hooks: Option<Arc<ExternalHooksRunner>>,
     lsp_manager: Option<Arc<LspManager>>,
     mcp_manager: Option<Arc<McpClientManager>>,
@@ -327,6 +343,9 @@ async fn run_event_loop(
                     state.on_agent_event(ev);
                 }
                 finalize_turn_completion(join_res, state, messages, time_machine, &ctx.model).await?;
+                if let Some(index) = &ctx.memory_index {
+                    let _ = index.index_session(time_machine.store(), &PricingCatalog::builtin());
+                }
             }
             _ = spinner_interval.tick(), if state.is_streaming() => {
                 state.on_tick();
@@ -395,9 +414,17 @@ async fn launch_turn(
     };
     let cancel = CancellationToken::new();
     *active_cancel = Some(cancel.clone());
+    let mut turn_messages = messages.to_vec();
+    if !turn_messages.is_empty()
+        && let Some(drift_block) =
+            detect_session_resume_drift(time_machine.store(), ctx.workspace.root(), &ctx.data_dir)
+                .await
+    {
+        turn_messages.push(Message::user(drift_block));
+    }
     *active_turn = Some(spawn_turn_task(
         ctx,
-        messages.to_vec(),
+        turn_messages,
         prompt,
         baseline_sha,
         cancel,
@@ -486,14 +513,16 @@ async fn finalize_turn_completion(
 ) -> Result<(), String> {
     match join_res {
         Ok(completion) => {
-            let tracked = extract_tracked_files(&completion.messages[completion.initial_len..]);
+            let safe_initial = completion.initial_len.min(completion.messages.len());
+            let tracked = extract_tracked_files(&completion.messages[safe_initial..]);
             let assistant_sha = time_machine
                 .capture_checkpoint(&completion.turn_id, tracked)
                 .await;
             *messages = completion.messages;
-            time_machine.persist_turn(
+            time_machine.persist_turn_with_compaction(
                 messages,
                 completion.initial_len,
+                completion.compaction.as_ref(),
                 model,
                 outcome_usage(&completion.outcome),
                 completion.user_checkpoint_sha.as_deref(),
@@ -603,12 +632,15 @@ fn spawn_turn_task(
     cancel: CancellationToken,
 ) -> JoinHandle<TurnCompletion> {
     let workspace = ctx.workspace.clone();
+    let data_dir = ctx.data_dir.clone();
     let provider = Arc::clone(&ctx.provider);
     let broker = ctx.broker.clone();
     let ask_broker = ctx.ask_broker.clone();
     let worktree_manager = Arc::clone(&ctx.worktree_manager);
     let subagent_sink = Arc::clone(&ctx.subagent_sink);
     let bg_subagent_cancel = ctx.bg_subagent_cancel.clone();
+    let os_sandbox = ctx.os_sandbox.clone();
+    let memory_index = ctx.memory_index.clone();
     let external_hooks = ctx.external_hooks.clone();
     let lsp_manager = ctx.lsp_manager.clone();
     let mcp_manager = ctx.mcp_manager.clone();
@@ -626,7 +658,10 @@ fn spawn_turn_task(
         messages.push(Message::user(prompt));
 
         let mut registry = ToolRegistry::new();
-        register_core_tools(&mut registry, workspace.clone());
+        register_core_tools_with_sandbox(&mut registry, workspace.clone(), os_sandbox);
+        if let Some(index) = &memory_index {
+            registry.register(Arc::new(MemorySearchTool::new(Arc::clone(index))));
+        }
 
         let hook_session = session_id.clone();
         let hook_broker = broker.clone();
@@ -674,11 +709,13 @@ fn spawn_turn_task(
             cancel.clone(),
         )));
 
+        let context_governance = build_context_governance(Arc::clone(&provider), &model, &data_dir);
         let mut config = LoopConfig::new(model);
         config.system = Some(system_prompt);
         config.max_iterations = max_iterations;
 
-        let agent = AgentLoop::new(provider, registry, hooks, config);
+        let agent = AgentLoop::new(provider, registry, hooks, config)
+            .with_context_governance(context_governance.clone());
         let turn_id = make_turn_id();
         let outcome = agent
             .run_turn(
@@ -690,11 +727,13 @@ fn spawn_turn_task(
             )
             .await;
 
+        let compaction = context_governance.take_last_compaction();
         TurnCompletion {
             messages,
             initial_len,
             turn_id,
             user_checkpoint_sha,
+            compaction,
             outcome,
         }
     })
@@ -1128,12 +1167,15 @@ mod tests {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let ctx = EventLoopCtx {
             workspace,
+            data_dir: std::env::temp_dir(),
             provider,
             broker,
             ask_broker,
             worktree_manager,
             subagent_sink,
             bg_subagent_cancel: CancellationToken::new(),
+            os_sandbox: None,
+            memory_index: None,
             external_hooks: None,
             lsp_manager: None,
             mcp_manager: None,

@@ -69,10 +69,23 @@ pub fn register_readonly_tools(registry: &mut ToolRegistry, workspace: Workspace
 
 /// Register all 6 core coding tools (`read`, `grep`, `glob`, `write`, `edit`, `bash`) into `registry`.
 pub fn register_core_tools(registry: &mut ToolRegistry, workspace: WorkspaceContext) {
+    register_core_tools_with_sandbox(registry, workspace, None);
+}
+
+/// Register all 6 core coding tools, optionally binding `bash` to an [`orangeagent_sandbox::OsSandbox`].
+pub fn register_core_tools_with_sandbox(
+    registry: &mut ToolRegistry,
+    workspace: WorkspaceContext,
+    sandbox: Option<Arc<orangeagent_sandbox::OsSandbox>>,
+) {
     register_readonly_tools(registry, workspace.clone());
     registry.register(Arc::new(WriteTool::new(workspace.clone())));
     registry.register(Arc::new(EditTool::new(workspace.clone())));
-    registry.register(Arc::new(BashTool::new(workspace)));
+    let mut bash = BashTool::new(workspace);
+    if let Some(sb) = sandbox {
+        bash = bash.with_sandbox(sb);
+    }
+    registry.register(Arc::new(bash));
 }
 
 /// Register the Step 20 delegation & clarification tools (`subagent` + `ask_user`) into `registry`.

@@ -1,10 +1,12 @@
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use orangeagent_core::{ConcurrencyMode, Tool, ToolContext, ToolOutput};
+use orangeagent_sandbox::{OsSandbox, SandboxCommand, TerminationReason};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
@@ -27,6 +29,7 @@ pub struct BashTool {
     workspace: WorkspaceContext,
     default_timeout: Duration,
     max_output_bytes: usize,
+    sandbox: Option<Arc<OsSandbox>>,
 }
 
 impl BashTool {
@@ -35,7 +38,15 @@ impl BashTool {
             workspace,
             default_timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            sandbox: None,
         }
+    }
+
+    /// Enforce OS-native process isolation ([`OsSandbox`]) on all executed shell commands.
+    #[must_use]
+    pub fn with_sandbox(mut self, sandbox: Arc<OsSandbox>) -> Self {
+        self.sandbox = Some(sandbox);
+        self
     }
 
     #[must_use]
@@ -132,6 +143,50 @@ impl Tool for BashTool {
 }
 
 impl BashTool {
+    async fn run_sandboxed_command(
+        &self,
+        sandbox: &OsSandbox,
+        command: &str,
+        workdir: &std::path::Path,
+        timeout: Duration,
+        ctx: &ToolContext,
+    ) -> ToolOutput {
+        let sb_cmd = SandboxCommand::shell(command, workdir)
+            .with_timeout(timeout)
+            .with_max_output_bytes(self.max_output_bytes);
+        match sandbox.execute(sb_cmd, ctx.cancel.clone()).await {
+            Ok(out) => {
+                let stdout = CapturedStream {
+                    text: out.stdout,
+                    total_bytes: 0,
+                    truncated: out.stdout_truncated,
+                };
+                let stderr = CapturedStream {
+                    text: out.stderr,
+                    total_bytes: 0,
+                    truncated: out.stderr_truncated,
+                };
+                let note = match out.termination {
+                    TerminationReason::Exited => None,
+                    TerminationReason::TimedOut => Some(format!(
+                        "command timed out after {}s (sandbox process group terminated)",
+                        timeout.as_secs()
+                    )),
+                    TerminationReason::Cancelled => {
+                        Some("command cancelled (sandbox process group terminated)".to_owned())
+                    }
+                };
+                let body = format_output(out.exit_code, note.as_deref(), &stdout, &stderr);
+                if out.termination == TerminationReason::Exited && out.exit_code == 0 {
+                    ToolOutput::ok(body)
+                } else {
+                    ToolOutput::error(body)
+                }
+            }
+            Err(err) => ToolOutput::error(format!("sandbox execution failed: {err}")),
+        }
+    }
+
     async fn run_command(
         &self,
         command: &str,
@@ -139,6 +194,12 @@ impl BashTool {
         timeout: Duration,
         ctx: &ToolContext,
     ) -> ToolOutput {
+        if let Some(sandbox) = &self.sandbox {
+            return self
+                .run_sandboxed_command(sandbox, command, workdir, timeout, ctx)
+                .await;
+        }
+
         let mut cmd = Command::new("bash");
         cmd.arg("-c")
             .arg(command)
@@ -511,5 +572,58 @@ mod tests {
         assert!(out.content.contains("START_MARKER"));
         assert!(out.content.contains("END_MARKER"));
         assert!(out.content.contains("truncated"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn bash_with_os_sandbox_allows_workspace_and_blocks_outside_host_writes() {
+        use orangeagent_sandbox::SandboxPolicy;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws_dir = dir.path().join("ws");
+        let outside_dir = dir.path().join("outside");
+        let scratch_dir = dir.path().join("scratch");
+        std::fs::create_dir_all(&ws_dir).expect("mkdir ws");
+        std::fs::create_dir_all(&outside_dir).expect("mkdir outside");
+
+        let helper = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|root| root.join("target/debug/orangeagent-sandbox-exec"));
+        let Some(helper_path) = helper.filter(|p| p.is_file()) else {
+            // Helper binary is built during workspace test/build; skip if running isolated lib test cold.
+            return;
+        };
+
+        let policy = SandboxPolicy::workspace_offline(&ws_dir)
+            .with_scratch_dir(&scratch_dir)
+            .with_helper_binary(helper_path);
+        let (sandbox, _report) = OsSandbox::new_probed(&policy).await.expect("sandbox probe");
+
+        let ws = WorkspaceContext::new(&ws_dir).expect("ws");
+        let tool = BashTool::new(ws).with_sandbox(Arc::new(sandbox));
+
+        let ok = tool
+            .execute(
+                json!({ "command": "printf 'inside' > ok.txt && cat ok.txt" }),
+                &dummy_ctx(),
+            )
+            .await;
+        assert!(!ok.is_error, "workspace write failed: {}", ok.content);
+        assert!(ok.content.contains("inside"));
+
+        let target = outside_dir.join("escape.txt");
+        let blocked = tool
+            .execute(
+                json!({ "command": format!("touch \"{}\"", target.display()) }),
+                &dummy_ctx(),
+            )
+            .await;
+        assert!(
+            blocked.is_error,
+            "outside write must fail: {}",
+            blocked.content
+        );
+        assert!(!target.exists());
     }
 }

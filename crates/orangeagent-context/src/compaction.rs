@@ -365,6 +365,45 @@ impl CompactionSummarizer for LlmCompactionSummarizer {
     }
 }
 
+/// Resilient compaction summarizer that tries [`LlmCompactionSummarizer`] first and
+/// automatically falls back to [`DeterministicFallbackSummarizer`] if the LLM call fails
+/// or returns an empty/unusable goal.
+#[derive(Clone)]
+pub struct ResilientCompactionSummarizer {
+    primary: LlmCompactionSummarizer,
+    fallback: DeterministicFallbackSummarizer,
+}
+
+impl ResilientCompactionSummarizer {
+    pub fn new(provider: Arc<dyn LlmProvider>, model: impl Into<String>) -> Self {
+        Self {
+            primary: LlmCompactionSummarizer::new(provider, model),
+            fallback: DeterministicFallbackSummarizer,
+        }
+    }
+}
+
+#[async_trait]
+impl CompactionSummarizer for ResilientCompactionSummarizer {
+    async fn summarize(
+        &self,
+        prefix_messages: &[Message],
+        cancel: CancellationToken,
+    ) -> Result<CompactionSummary, ContextError> {
+        if cancel.is_cancelled() {
+            return Err(ContextError::Cancelled);
+        }
+        match self
+            .primary
+            .summarize(prefix_messages, cancel.clone())
+            .await
+        {
+            Ok(summary) if !summary.goal.trim().is_empty() => Ok(summary),
+            Ok(_) | Err(_) => self.fallback.summarize(prefix_messages, cancel).await,
+        }
+    }
+}
+
 /// Telemetry emitted when compaction rewrites the prefix.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionRecord {

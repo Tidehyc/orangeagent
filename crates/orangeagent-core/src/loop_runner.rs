@@ -1,13 +1,18 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
 use futures::future::join_all;
 use orangeagent_ai::{
     AiError, ContentBlock, FinishReason, LlmProvider, Message, ProviderRequest, StreamEvent,
-    TokenUsage, sanitize_for_provider,
+    TokenUsage, ToolDefinition, sanitize_for_provider,
+};
+use orangeagent_context::{
+    CompactionConfig, CompactionRecord, CompactionSummarizer, ContextAssembler, SpillConfig,
 };
 use serde_json::{Value, json};
+use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -85,6 +90,84 @@ impl LoopConfig {
     }
 }
 
+/// Cache-first context governance attached to [`AgentLoop`] via
+/// [`AgentLoop::with_context_governance`].
+#[derive(Clone)]
+pub struct ContextGovernance {
+    assembler: Arc<AsyncMutex<ContextAssembler>>,
+    summarizer: Arc<dyn CompactionSummarizer>,
+    spill_artifacts_dir: Option<PathBuf>,
+    last_compaction: Arc<Mutex<Option<CompactionRecord>>>,
+}
+
+impl ContextGovernance {
+    pub fn new(
+        compaction: CompactionConfig,
+        spill: SpillConfig,
+        summarizer: Arc<dyn CompactionSummarizer>,
+        spill_artifacts_dir: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            assembler: Arc::new(AsyncMutex::new(ContextAssembler::new(compaction, spill))),
+            summarizer,
+            spill_artifacts_dir,
+            last_compaction: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Take the most recent [`CompactionRecord`] emitted during a turn (if any).
+    pub fn take_last_compaction(&self) -> Option<CompactionRecord> {
+        self.last_compaction
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    async fn maybe_spill(&self, turn_id: &str, call_id: &str, content: String) -> String {
+        let Some(dir) = &self.spill_artifacts_dir else {
+            return content;
+        };
+        let guard = self.assembler.lock().await;
+        match guard.spill_output(dir, turn_id, call_id, &content) {
+            Ok(outcome) if outcome.spilled_path.is_some() => outcome.inline_content,
+            Ok(_) | Err(_) => content,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn maybe_compact(
+        &self,
+        system: Option<&str>,
+        tools: &[ToolDefinition],
+        messages: &mut Vec<Message>,
+        last_input_tokens: Option<u64>,
+        force_compact: bool,
+        cancel: CancellationToken,
+    ) -> Option<CompactionRecord> {
+        let mut guard = self.assembler.lock().await;
+        let assembled = guard
+            .assemble(
+                system,
+                tools,
+                messages,
+                last_input_tokens,
+                force_compact,
+                self.summarizer.as_ref(),
+                cancel,
+            )
+            .await
+            .ok()?;
+
+        let record = assembled.compaction_record?;
+        *messages = assembled.messages;
+        *self
+            .last_compaction
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(record.clone());
+        Some(record)
+    }
+}
+
 /// Minimal event-driven ReAct loop.
 ///
 /// Responsibilities:
@@ -94,11 +177,13 @@ impl LoopConfig {
 ///   while executing [`ConcurrencyMode::ExclusiveSequential`] calls strictly in order.
 /// - Self-heal empty responses and malformed tool JSON within bounded budgets.
 /// - Drain [`SteerQueue`] after tool execution and honor [`CancellationToken`] promptly.
+/// - Optionally enforce [`ContextGovernance`] (30KB spill-to-disk + 75% watermark compaction).
 pub struct AgentLoop {
     provider: Arc<dyn LlmProvider>,
     registry: ToolRegistry,
     hooks: CompositeHook,
     config: LoopConfig,
+    context_governance: Option<ContextGovernance>,
 }
 
 impl AgentLoop {
@@ -113,7 +198,15 @@ impl AgentLoop {
             registry,
             hooks,
             config,
+            context_governance: None,
         }
+    }
+
+    /// Attach cache-first [`ContextGovernance`] (spill-to-disk + atomic closure compaction).
+    #[must_use]
+    pub fn with_context_governance(mut self, governance: ContextGovernance) -> Self {
+        self.context_governance = Some(governance);
+        self
     }
 
     /// Execute one complete user turn, mutating `messages` in place with assistant
@@ -279,11 +372,99 @@ impl AgentLoop {
         None
     }
 
+    fn build_provider_request(
+        &self,
+        messages: &[Message],
+        tools: Vec<orangeagent_ai::ToolDefinition>,
+    ) -> ProviderRequest {
+        ProviderRequest {
+            model: self.config.model.clone(),
+            system: self.config.system.clone(),
+            messages: sanitize_for_provider(messages, self.provider.family()),
+            tools,
+            max_tokens: self.config.max_tokens,
+            temperature: self.config.temperature,
+        }
+    }
+
+    async fn run_model_with_overflow_recovery(
+        &self,
+        iterations: usize,
+        messages: &mut Vec<Message>,
+        tools: Vec<orangeagent_ai::ToolDefinition>,
+        total_usage: &mut TokenUsage,
+        events: Option<&EventSink>,
+        cancel: &CancellationToken,
+    ) -> Result<ModelTurn, TurnOutcome> {
+        let req = self.build_provider_request(messages, tools.clone());
+        let err = match self
+            .collect_model_stream(req, total_usage, events, cancel.clone())
+            .await
+        {
+            Ok(turn) => return Ok(turn),
+            Err(AiError::Cancelled) => {
+                return Err(TurnOutcome::Interrupted {
+                    reason: "cancelled during model stream".into(),
+                    iterations,
+                    total_usage: *total_usage,
+                });
+            }
+            Err(err) => err,
+        };
+
+        if err.verdict().should_compress
+            && let Some(gov) = &self.context_governance
+            && let Some(record) = gov
+                .maybe_compact(
+                    self.config.system.as_deref(),
+                    &tools,
+                    messages,
+                    None,
+                    true,
+                    cancel.clone(),
+                )
+                .await
+        {
+            emit(
+                events,
+                AgentEvent::RecoveryTriggered {
+                    attempt: 1,
+                    reason: format!(
+                        "overflow forced compaction ({} -> {} est. tokens)",
+                        record.tokens_before, record.tokens_after
+                    ),
+                },
+            );
+            let retry_req = self.build_provider_request(messages, tools);
+            return self
+                .collect_model_stream(retry_req, total_usage, events, cancel.clone())
+                .await
+                .map_err(|retry_err| match retry_err {
+                    AiError::Cancelled => TurnOutcome::Interrupted {
+                        reason: "cancelled during model stream".into(),
+                        iterations,
+                        total_usage: *total_usage,
+                    },
+                    other => TurnOutcome::Failed {
+                        error: other.to_string(),
+                        iterations,
+                        total_usage: *total_usage,
+                    },
+                });
+        }
+
+        Err(TurnOutcome::Failed {
+            error: err.to_string(),
+            iterations,
+            total_usage: *total_usage,
+        })
+    }
+
     async fn invoke_model(
         &self,
         turn_id: &str,
         iterations: usize,
-        messages: &[Message],
+        messages: &mut Vec<Message>,
         total_usage: &mut TokenUsage,
         events: Option<&EventSink>,
         cancel: &CancellationToken,
@@ -302,35 +483,43 @@ impl AgentLoop {
             return Err(early);
         }
 
-        let req = ProviderRequest {
-            model: self.config.model.clone(),
-            system: self.config.system.clone(),
-            messages: sanitize_for_provider(messages, self.provider.family()),
-            tools: self.registry.definitions(),
-            max_tokens: self.config.max_tokens,
-            temperature: self.config.temperature,
-        };
+        let tools = self.registry.definitions();
+        if let Some(gov) = &self.context_governance {
+            let last_input = (total_usage.input_tokens > 0).then_some(total_usage.input_tokens);
+            if let Some(record) = gov
+                .maybe_compact(
+                    self.config.system.as_deref(),
+                    &tools,
+                    messages,
+                    last_input,
+                    false,
+                    cancel.clone(),
+                )
+                .await
+            {
+                emit(
+                    events,
+                    AgentEvent::RecoveryTriggered {
+                        attempt: 1,
+                        reason: format!(
+                            "context compacted ({} -> {} est. tokens)",
+                            record.tokens_before, record.tokens_after
+                        ),
+                    },
+                );
+            }
+        }
 
-        let model_turn = match self
-            .collect_model_stream(req, total_usage, events, cancel.clone())
-            .await
-        {
-            Ok(turn) => turn,
-            Err(AiError::Cancelled) => {
-                return Err(TurnOutcome::Interrupted {
-                    reason: "cancelled during model stream".into(),
-                    iterations,
-                    total_usage: *total_usage,
-                });
-            }
-            Err(err) => {
-                return Err(TurnOutcome::Failed {
-                    error: err.to_string(),
-                    iterations,
-                    total_usage: *total_usage,
-                });
-            }
-        };
+        let model_turn = self
+            .run_model_with_overflow_recovery(
+                iterations,
+                messages,
+                tools,
+                total_usage,
+                events,
+                cancel,
+            )
+            .await?;
 
         let after_model = self
             .hooks
@@ -485,9 +674,15 @@ impl AgentLoop {
                     for result in results {
                         match result {
                             SingleToolOutcome::Completed { call_id, output } => {
+                                let content = match &self.context_governance {
+                                    Some(gov) => {
+                                        gov.maybe_spill(turn_id, &call_id, output.content).await
+                                    }
+                                    None => output.content,
+                                };
                                 messages.push(Message::tool_result(
                                     call_id,
-                                    output.content,
+                                    content,
                                     output.is_error,
                                 ));
                             }
@@ -504,11 +699,13 @@ impl AgentLoop {
                 ToolBatch::Sequential(call) => {
                     match self.run_single_tool(turn_id, call, events, cancel).await {
                         SingleToolOutcome::Completed { call_id, output } => {
-                            messages.push(Message::tool_result(
-                                call_id,
-                                output.content,
-                                output.is_error,
-                            ));
+                            let content = match &self.context_governance {
+                                Some(gov) => {
+                                    gov.maybe_spill(turn_id, &call_id, output.content).await
+                                }
+                                None => output.content,
+                            };
+                            messages.push(Message::tool_result(call_id, content, output.is_error));
                         }
                         SingleToolOutcome::ShortCircuit(final_text) => {
                             return Some(TurnOutcome::Interrupted {
@@ -1364,5 +1561,195 @@ mod tests {
             outcome,
             TurnOutcome::Interrupted { iterations: 0, .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn context_governance_spills_oversized_tool_output_and_compacts_at_watermark_with_vcr() {
+        use orangeagent_context::DeterministicFallbackSummarizer;
+
+        struct HugeOutputTool;
+        #[async_trait]
+        impl Tool for HugeOutputTool {
+            fn name(&self) -> &str {
+                "huge_read"
+            }
+
+            fn description(&self) -> &str {
+                "Emit oversized output"
+            }
+
+            fn parameters_schema(&self) -> Value {
+                json!({ "type": "object" })
+            }
+
+            async fn execute(&self, _args: Value, _ctx: &ToolContext) -> ToolOutput {
+                ToolOutput::ok("line\n".repeat(700))
+            }
+        }
+
+        let provider = replay_provider(vec![
+            vec![
+                StreamEvent::ToolCallStart {
+                    index: 0,
+                    id: "call_huge_1".into(),
+                    name: "huge_read".into(),
+                },
+                StreamEvent::ToolCallArgsDelta {
+                    index: 0,
+                    json_fragment: "{}".into(),
+                },
+                StreamEvent::Done {
+                    reason: FinishReason::ToolCalls,
+                },
+            ],
+            vec![
+                StreamEvent::TextDelta {
+                    text: "Summarized and finished.".into(),
+                },
+                StreamEvent::Done {
+                    reason: FinishReason::Stop,
+                },
+            ],
+        ]);
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(HugeOutputTool));
+
+        let spill_dir = std::env::temp_dir().join(format!("oa-core-spill-{}", std::process::id()));
+        let gov = ContextGovernance::new(
+            CompactionConfig {
+                context_window: 600,
+                watermark_ratio: 0.75,
+                protected_tail_ratio: 0.25,
+                min_protected_groups: 1,
+            },
+            SpillConfig {
+                max_inline_bytes: 512,
+                max_inline_lines: 40,
+                head_lines: 5,
+                tail_lines: 5,
+            },
+            Arc::new(DeterministicFallbackSummarizer),
+            Some(spill_dir.clone()),
+        );
+
+        let agent = AgentLoop::new(
+            provider,
+            registry,
+            CompositeHook::new(),
+            LoopConfig::new("deepseek-chat"),
+        )
+        .with_context_governance(gov.clone());
+
+        let mut messages = vec![
+            Message::user("Step 1: inspect alpha.rs"),
+            Message::assistant_text("Checked alpha.rs earlier. ".repeat(60)),
+            Message::user("Step 2: inspect beta.rs"),
+            Message::assistant_text("Checked beta.rs earlier. ".repeat(60)),
+            Message::user("Step 3: inspect gamma.rs"),
+            Message::assistant_text("Checked gamma.rs earlier. ".repeat(60)),
+            Message::user("Step 4: run huge_read"),
+        ];
+
+        let outcome = agent
+            .run_turn(
+                "turn_gov",
+                &mut messages,
+                &SteerQueue::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        assert!(gov.take_last_compaction().is_some());
+        let spilled = messages.iter().any(|m| {
+            m.content.iter().any(|b| {
+                matches!(b, ContentBlock::ToolResult { content, .. } if content.contains("Full output saved to"))
+            })
+        });
+        assert!(spilled, "expected oversized tool output to spill to disk");
+        let _ = std::fs::remove_dir_all(&spill_dir);
+    }
+
+    #[tokio::test]
+    async fn context_governance_force_compacts_and_retries_on_context_overflow() {
+        use orangeagent_ai::VcrErrorKind;
+        use orangeagent_context::DeterministicFallbackSummarizer;
+
+        let interactions = vec![
+            VcrInteraction {
+                request_hash: "any".into(),
+                model: "deepseek-chat".into(),
+                initial_error: Some(VcrErrorKind::ContextOverflow {
+                    message: "maximum context length exceeded".into(),
+                }),
+                items: Vec::new(),
+            },
+            VcrInteraction {
+                request_hash: "any".into(),
+                model: "deepseek-chat".into(),
+                initial_error: None,
+                items: vec![
+                    StreamEvent::TextDelta {
+                        text: "Recovered after forced compaction.".into(),
+                    },
+                    StreamEvent::Done {
+                        reason: FinishReason::Stop,
+                    },
+                ]
+                .into_iter()
+                .map(|event| VcrItem::Event { event })
+                .collect(),
+            },
+        ];
+        let provider: Arc<dyn LlmProvider> = Arc::new(VcrProvider::from_interactions(
+            ProviderFamily::OpenAiChat,
+            interactions,
+            false,
+        ));
+
+        let gov = ContextGovernance::new(
+            CompactionConfig {
+                context_window: 1_000,
+                watermark_ratio: 0.75,
+                protected_tail_ratio: 0.25,
+                min_protected_groups: 1,
+            },
+            SpillConfig::default(),
+            Arc::new(DeterministicFallbackSummarizer),
+            None,
+        );
+
+        let agent = AgentLoop::new(
+            provider,
+            ToolRegistry::new(),
+            CompositeHook::new(),
+            LoopConfig::new("deepseek-chat"),
+        )
+        .with_context_governance(gov.clone());
+
+        let mut messages = Vec::new();
+        for i in 1..=8 {
+            messages.push(Message::user(format!("Turn {i}: inspect mod_{i}.rs")));
+            messages.push(Message::assistant_text(format!("Reply {i} ").repeat(20)));
+        }
+        messages.push(Message::user("Final turn"));
+
+        let outcome = agent
+            .run_turn(
+                "turn_overflow",
+                &mut messages,
+                &SteerQueue::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert!(matches!(
+            outcome,
+            TurnOutcome::Completed { ref final_text, .. } if final_text.contains("Recovered")
+        ));
+        assert!(gov.take_last_compaction().is_some());
     }
 }

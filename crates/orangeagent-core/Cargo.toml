@@ -9,6 +9,7 @@ repository.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 orangeagent-ai = { path = "../orangeagent-ai" }
+orangeagent-context = { path = "../orangeagent-context" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

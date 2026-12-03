@@ -3,11 +3,12 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use orangeagent_ai::{ContentBlock, Message, Role, TokenUsage};
+use orangeagent_context::CompactionRecord;
 use orangeagent_harness::{ShadowCheckpoint, ShadowGit, ShadowGitConfig, SnapshotOutcome};
 use orangeagent_spine::{EntryKind, JsonlSessionStore, SessionEntry};
 use serde::{Deserialize, Serialize};
 
-use crate::runner::{open_session_store, persist_turn_messages};
+use crate::runner::{open_session_store, persist_turn_messages, persist_turn_with_compaction};
 
 const MAX_SAFETY_SNAPSHOTS: usize = 20;
 
@@ -212,6 +213,10 @@ impl TimeMachine {
             .map(|cp| cp.commit_sha)
     }
 
+    pub fn store(&self) -> &JsonlSessionStore {
+        &self.store
+    }
+
     /// Persist messages produced in a completed turn, attaching optional pre-turn and post-turn
     /// Shadow-Git checkpoint SHAs.
     pub fn persist_turn(
@@ -227,6 +232,30 @@ impl TimeMachine {
             &mut self.store,
             messages,
             initial_len,
+            model_name,
+            final_usage,
+            user_checkpoint_sha,
+            assistant_checkpoint_sha,
+        )
+    }
+
+    /// Persist messages and an optional compaction record produced in a completed turn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn persist_turn_with_compaction(
+        &mut self,
+        messages: &[Message],
+        initial_len: usize,
+        compaction: Option<&CompactionRecord>,
+        model_name: &str,
+        final_usage: TokenUsage,
+        user_checkpoint_sha: Option<&str>,
+        assistant_checkpoint_sha: Option<&str>,
+    ) -> Result<usize, String> {
+        persist_turn_with_compaction(
+            &mut self.store,
+            messages,
+            initial_len,
+            compaction,
             model_name,
             final_usage,
             user_checkpoint_sha,

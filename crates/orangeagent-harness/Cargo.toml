@@ -14,6 +14,7 @@ grep-searcher.workspace = true
 ignore.workspace = true
 orangeagent-ai = { path = "../orangeagent-ai" }
 orangeagent-core = { path = "../orangeagent-core" }
+orangeagent-sandbox = { path = "../orangeagent-sandbox" }
 reqwest.workspace = true
 rmcp.workspace = true
 serde.workspace = true

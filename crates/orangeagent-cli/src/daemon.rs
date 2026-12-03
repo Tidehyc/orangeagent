@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use orangeagent_ai::{LlmProvider, Message, ProviderFamily, TokenUsage};
+use orangeagent_ai::{LlmProvider, Message, PricingCatalog, ProviderFamily, TokenUsage};
+use orangeagent_context::CompactionRecord;
 use orangeagent_core::{
     AgentEvent, AgentLoop, CompositeHook, LoopConfig, ToolRegistry, TurnOutcome,
 };
@@ -12,10 +13,10 @@ use orangeagent_harness::{
     AskUserAnswer, AskUserBroker, AskUserTool, ChannelSubagentSink, DEFAULT_MCP_LAZY_THRESHOLD,
     ExternalHooksRunner, LspDiagnosticsHook, LspManager, McpClientManager, PendingQuestion,
     SubagentHooksFactory, SubagentRuntimeConfig, SubagentTool, WorkspaceContext,
-    WorkspaceExtensions, WorktreeManager, register_agent_tools, register_core_tools,
+    WorkspaceExtensions, WorktreeManager, register_agent_tools, register_core_tools_with_sandbox,
     register_mcp_tools,
 };
-use orangeagent_sandbox::{ApprovalBroker, ApprovalDecision, PendingApproval};
+use orangeagent_sandbox::{ApprovalBroker, ApprovalDecision, OsSandbox, PendingApproval};
 use orangeagent_spine::transport::{
     ApprovalChoiceDto, ApprovalReply, CreateSessionRequest, DaemonBackend, DaemonConfig,
     DaemonEvent, DaemonHttpError, DaemonServer, HealthResponse, PendingApprovalInfo,
@@ -23,7 +24,8 @@ use orangeagent_spine::transport::{
     SessionSnapshot, SessionSummary, SubmitTurnRequest, SubmitTurnResponse, serve_acp_stdio,
 };
 use orangeagent_spine::{
-    JsonlSessionStore, SchedulerConfig, SpineScheduler, TurnContext, TurnExecutor, TurnRequest,
+    JsonlSessionStore, MemorySearchTool, SchedulerConfig, SpineScheduler, SqliteSessionIndex,
+    TurnContext, TurnExecutor, TurnRequest,
 };
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -31,9 +33,10 @@ use tokio_util::sync::CancellationToken;
 use crate::approval_hook::ApprovalGuardHook;
 use crate::cli::{AcpArgs, ProviderArg, ServeArgs};
 use crate::runner::{
-    DEFAULT_SYSTEM_PROMPT, build_optional_lsp_manager, build_provider_from_params,
-    build_role_model_profile, connect_optional_mcp, open_session_store, outcome_usage,
-    persist_turn_messages,
+    DEFAULT_SYSTEM_PROMPT, build_context_governance, build_optional_lsp_manager,
+    build_provider_from_params, build_role_model_profile, capture_post_turn_checkpoint,
+    connect_optional_mcp, detect_drift_for_sha, init_optional_os_sandbox, latest_checkpoint_sha,
+    open_optional_memory_index, open_session_store, outcome_usage, persist_turn_with_compaction,
 };
 use crate::tui::time_machine::default_data_dir;
 
@@ -148,12 +151,15 @@ fn spawn_question_forwarder(
 
 struct DaemonRuntimeConfig {
     workspace: WorkspaceContext,
+    data_dir: PathBuf,
     model: String,
     explore_model: Option<String>,
     provider_family: ProviderFamily,
     provider: Arc<dyn LlmProvider>,
     system_prompt: String,
     max_iterations: usize,
+    os_sandbox: Option<Arc<OsSandbox>>,
+    memory_index: Option<Arc<SqliteSessionIndex>>,
     external_hooks: Option<Arc<ExternalHooksRunner>>,
     mcp_manager: Option<Arc<McpClientManager>>,
     lsp_manager: Option<Arc<LspManager>>,
@@ -198,10 +204,17 @@ impl TurnExecutor for DaemonTurnExecutor {
             text: ctx.text.clone(),
         });
 
-        let mut messages: Vec<Message> = {
+        let (mut messages, resume_checkpoint_sha): (Vec<Message>, Option<String>) = {
             let store = session.store.lock().expect("session store mutex poisoned");
             match store.branch_messages(None) {
-                Ok(msgs) => msgs,
+                Ok(msgs) => {
+                    let sha = if msgs.is_empty() {
+                        None
+                    } else {
+                        latest_checkpoint_sha(&store)
+                    };
+                    (msgs, sha)
+                }
                 Err(err) => {
                     let msg = format!("failed to load session history: {err}");
                     *session
@@ -220,10 +233,24 @@ impl TurnExecutor for DaemonTurnExecutor {
             }
         };
         let initial_len = messages.len();
+        if let Some(sha) = resume_checkpoint_sha
+            && let Some(drift_block) =
+                detect_drift_for_sha(sha, self.runtime.workspace.root(), &self.runtime.data_dir)
+                    .await
+        {
+            messages.push(Message::user(drift_block));
+        }
         messages.push(Message::user(&ctx.text));
 
         let mut registry = ToolRegistry::new();
-        register_core_tools(&mut registry, self.runtime.workspace.clone());
+        register_core_tools_with_sandbox(
+            &mut registry,
+            self.runtime.workspace.clone(),
+            self.runtime.os_sandbox.clone(),
+        );
+        if let Some(index) = &self.runtime.memory_index {
+            registry.register(Arc::new(MemorySearchTool::new(Arc::clone(index))));
+        }
         if let Some(mcp) = &self.runtime.mcp_manager {
             let _ = register_mcp_tools(&mut registry, Arc::clone(mcp), DEFAULT_MCP_LAZY_THRESHOLD);
         }
@@ -291,8 +318,14 @@ impl TurnExecutor for DaemonTurnExecutor {
             }
         });
 
+        let context_governance = build_context_governance(
+            Arc::clone(&self.runtime.provider),
+            &self.runtime.model,
+            &self.runtime.data_dir,
+        );
         let agent_loop =
-            AgentLoop::new(Arc::clone(&self.runtime.provider), registry, hooks, config);
+            AgentLoop::new(Arc::clone(&self.runtime.provider), registry, hooks, config)
+                .with_context_governance(context_governance.clone());
         let outcome = agent_loop
             .run_turn(
                 &ctx.turn_id,
@@ -320,20 +353,31 @@ impl TurnExecutor for DaemonTurnExecutor {
             total.accumulate(&turn_usage);
         }
 
+        let compaction: Option<CompactionRecord> = context_governance.take_last_compaction();
+        let assistant_checkpoint_sha = capture_post_turn_checkpoint(
+            self.runtime.workspace.root(),
+            &self.runtime.data_dir,
+            &ctx.turn_id,
+        )
+        .await;
         let active_leaf_id = {
             let mut store = session.store.lock().expect("session store mutex poisoned");
-            if let Err(err) = persist_turn_messages(
+            if let Err(err) = persist_turn_with_compaction(
                 &mut store,
                 &messages,
                 initial_len,
-                &ctx.turn_id,
+                compaction.as_ref(),
+                &self.runtime.model,
                 turn_usage,
                 None,
-                None,
+                assistant_checkpoint_sha.as_deref(),
             ) {
                 session.hub.publish(DaemonEvent::SessionError {
                     message: format!("failed to persist turn messages: {err}"),
                 });
+            }
+            if let Some(index) = &self.runtime.memory_index {
+                let _ = index.index_session(&store, &PricingCatalog::builtin());
             }
             store.active_leaf_id().map(ToOwned::to_owned)
         };
@@ -435,15 +479,20 @@ impl CliDaemonBackend {
             ToOwned::to_owned,
         );
         let worktree_manager = Arc::new(WorktreeManager::with_defaults(workspace.root()));
+        let os_sandbox = init_optional_os_sandbox(workspace.root(), &data_dir);
+        let memory_index = open_optional_memory_index(&data_dir);
 
         let runtime = Arc::new(DaemonRuntimeConfig {
             workspace,
+            data_dir: data_dir.clone(),
             model: params.model.to_owned(),
             explore_model: params.explore_model.map(ToOwned::to_owned),
             provider_family: params.provider.family(),
             provider,
             system_prompt,
             max_iterations: params.max_iterations.max(1),
+            os_sandbox,
+            memory_index,
             external_hooks,
             mcp_manager,
             lsp_manager,

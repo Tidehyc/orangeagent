@@ -7,18 +7,24 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use orangeagent_ai::{
     AnthropicConfig, AnthropicProvider, GeminiConfig, GeminiProvider, LlmProvider, Message,
     ModelTarget, OpenAiChatConfig, OpenAiChatProvider, OpenAiResponsesConfig,
-    OpenAiResponsesProvider, ProviderFamily, Role, RoleModelProfile, TokenUsage, VcrProvider,
+    OpenAiResponsesProvider, PricingCatalog, ProviderFamily, Role, RoleModelProfile, TokenUsage,
+    VcrProvider,
+};
+use orangeagent_context::{
+    CompactionConfig, CompactionRecord, ResilientCompactionSummarizer, SpillConfig,
 };
 use orangeagent_core::{
-    AgentLoop, CompositeHook, LoopConfig, SteerQueue, ToolRegistry, TurnOutcome,
+    AgentLoop, CompositeHook, ContextGovernance, LoopConfig, SteerQueue, ToolRegistry, TurnOutcome,
 };
 use orangeagent_harness::{
     AskUserBroker, AskUserTool, ChannelSubagentSink, DEFAULT_MCP_LAZY_THRESHOLD, LspConfig,
-    LspDiagnosticsHook, LspManager, McpClientManager, McpConfig, SubagentHooksFactory,
-    SubagentRuntimeConfig, SubagentTool, WorkspaceContext, WorkspaceExtensions, WorktreeManager,
-    register_agent_tools, register_core_tools, register_mcp_tools,
+    LspDiagnosticsHook, LspManager, McpClientManager, McpConfig, ShadowCheckpoint, ShadowGit,
+    ShadowGitConfig, SnapshotOutcome, SubagentHooksFactory, SubagentRuntimeConfig, SubagentTool,
+    WorkspaceContext, WorkspaceExtensions, WorktreeManager, register_agent_tools,
+    register_core_tools_with_sandbox, register_mcp_tools,
 };
-use orangeagent_spine::JsonlSessionStore;
+use orangeagent_sandbox::{OsSandbox, SandboxPolicy};
+use orangeagent_spine::{EntryKind, JsonlSessionStore, MemorySearchTool, SqliteSessionIndex};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -75,8 +81,14 @@ where
         args.vcr_strict_hash,
     )?;
 
+    let os_sandbox = init_optional_os_sandbox(workspace.root(), &data_dir);
     let mut registry = ToolRegistry::new();
-    register_core_tools(&mut registry, workspace.clone());
+    register_core_tools_with_sandbox(&mut registry, workspace.clone(), os_sandbox);
+
+    let memory_index = open_optional_memory_index(&data_dir);
+    if let Some(index) = &memory_index {
+        registry.register(Arc::new(MemorySearchTool::new(Arc::clone(index))));
+    }
 
     let mcp_manager = setup_run_mcp(workspace.root(), &data_dir, &mut registry, &mut stderr).await;
 
@@ -110,7 +122,16 @@ where
     };
 
     let initial_len = messages.len();
-    messages.push(Message::user(&args.prompt));
+    let user_prompt = if let Some(store) = &session_store
+        && !messages.is_empty()
+        && let Some(drift_block) =
+            detect_session_resume_drift(store, workspace.root(), &data_dir).await
+    {
+        format!("{drift_block}\n\n{}", args.prompt)
+    } else {
+        args.prompt.clone()
+    };
+    messages.push(Message::user(user_prompt));
 
     let mut config = LoopConfig::new(&args.model);
     config.system = Some(
@@ -127,7 +148,9 @@ where
     if let Some(lsp_mgr) = build_optional_lsp_manager(args.lsp, workspace.root()) {
         hooks.push(Arc::new(LspDiagnosticsHook::new(lsp_mgr)));
     }
-    let agent = AgentLoop::new(provider, registry, hooks, config);
+    let context_gov = build_context_governance(Arc::clone(&provider), &args.model, &data_dir);
+    let agent = AgentLoop::new(provider, registry, hooks, config)
+        .with_context_governance(context_gov.clone());
 
     let mode = if args.json {
         OutputMode::JsonLines
@@ -139,7 +162,13 @@ where
 
     let turn_id = make_turn_id();
     let outcome = agent
-        .run_turn(turn_id, &mut messages, &steer, Some(&event_tx), cancel)
+        .run_turn(
+            turn_id.clone(),
+            &mut messages,
+            &steer,
+            Some(&event_tx),
+            cancel,
+        )
         .await;
     bg_cancel.cancel();
     if let Some(mgr) = mcp_manager {
@@ -154,16 +183,26 @@ where
         Err(join_err) => return Err(format!("render task panicked: {join_err}")),
     }
 
+    let compaction_rec = context_gov.take_last_compaction();
     let persisted_entries = match session_store.as_mut() {
-        Some(store) => persist_turn_messages(
-            store,
-            &messages,
-            initial_len,
-            &args.model,
-            outcome_usage(&outcome),
-            None,
-            None,
-        )?,
+        Some(store) => {
+            let assistant_sha =
+                capture_post_turn_checkpoint(workspace.root(), &data_dir, &turn_id).await;
+            let count = persist_turn_with_compaction(
+                store,
+                &messages,
+                initial_len,
+                compaction_rec.as_ref(),
+                &args.model,
+                outcome_usage(&outcome),
+                None,
+                assistant_sha.as_deref(),
+            )?;
+            if let Some(index) = &memory_index {
+                let _ = index.index_session(store, &PricingCatalog::builtin());
+            }
+            count
+        }
         None => 0,
     };
 
@@ -364,6 +403,136 @@ pub(crate) fn open_session_store(
         .map_err(|err| format!("failed to open session `{}`: {err}", path.display()))
 }
 
+pub(crate) fn build_context_governance(
+    provider: Arc<dyn LlmProvider>,
+    model: &str,
+    data_dir: &Path,
+) -> ContextGovernance {
+    let context_window = PricingCatalog::builtin()
+        .context_window(model)
+        .unwrap_or(128_000);
+    let compaction = CompactionConfig {
+        context_window,
+        ..CompactionConfig::default()
+    };
+    let summarizer = Arc::new(ResilientCompactionSummarizer::new(provider, model));
+    ContextGovernance::new(
+        compaction,
+        SpillConfig::default(),
+        summarizer,
+        Some(data_dir.join("artifacts/spill")),
+    )
+}
+
+pub(crate) fn init_optional_os_sandbox(
+    workspace_root: &Path,
+    data_dir: &Path,
+) -> Option<Arc<OsSandbox>> {
+    let policy = SandboxPolicy::workspace_offline(workspace_root)
+        .with_scratch_dir(data_dir.join("sandbox-scratch"));
+    OsSandbox::new(&policy).ok().map(Arc::new)
+}
+
+pub(crate) fn open_optional_memory_index(data_dir: &Path) -> Option<Arc<SqliteSessionIndex>> {
+    let _ = std::fs::create_dir_all(data_dir);
+    SqliteSessionIndex::open(data_dir.join("index.sqlite"))
+        .ok()
+        .map(Arc::new)
+}
+
+pub(crate) fn latest_checkpoint_sha(store: &JsonlSessionStore) -> Option<String> {
+    store
+        .branch_entries(None)
+        .ok()?
+        .into_iter()
+        .rev()
+        .find_map(|entry| match &entry.kind {
+            EntryKind::Message { checkpoint_sha, .. } => checkpoint_sha.clone(),
+            _ => None,
+        })
+}
+
+pub(crate) async fn detect_drift_for_sha(
+    checkpoint_sha: String,
+    workspace_root: &Path,
+    data_dir: &Path,
+) -> Option<String> {
+    let shadow = ShadowGit::new(
+        workspace_root,
+        ShadowGitConfig::default_for_workspace(data_dir, workspace_root),
+    )
+    .ok()?;
+    let report = shadow
+        .detect_drift(&ShadowCheckpoint {
+            commit_sha: checkpoint_sha,
+            tree_sha: String::new(),
+            tracked_files: Vec::new(),
+            created_at_ms: 0,
+        })
+        .await
+        .ok()?;
+    report.render_recovery_drift_block()
+}
+
+pub(crate) async fn detect_session_resume_drift(
+    store: &JsonlSessionStore,
+    workspace_root: &Path,
+    data_dir: &Path,
+) -> Option<String> {
+    let checkpoint_sha = latest_checkpoint_sha(store)?;
+    detect_drift_for_sha(checkpoint_sha, workspace_root, data_dir).await
+}
+
+pub(crate) async fn capture_post_turn_checkpoint(
+    workspace_root: &Path,
+    data_dir: &Path,
+    turn_id: &str,
+) -> Option<String> {
+    let shadow = ShadowGit::new(
+        workspace_root,
+        ShadowGitConfig::default_for_workspace(data_dir, workspace_root),
+    )
+    .ok()?;
+    match shadow.checkpoint(turn_id, Vec::new()).await {
+        SnapshotOutcome::Created(cp) => Some(cp.commit_sha),
+        SnapshotOutcome::BestEffortFailed { .. } => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn persist_turn_with_compaction(
+    store: &mut JsonlSessionStore,
+    messages: &[Message],
+    initial_len: usize,
+    compaction: Option<&CompactionRecord>,
+    model_name: &str,
+    final_usage: TokenUsage,
+    user_checkpoint_sha: Option<&str>,
+    assistant_checkpoint_sha: Option<&str>,
+) -> Result<usize, String> {
+    let mut persisted = 0usize;
+    let start_idx = if let Some(record) = compaction {
+        store
+            .append_compaction(record.summary.render_markdown(), None, record.tokens_before)
+            .map_err(|err| format!("failed to persist compaction entry: {err}"))?;
+        persisted += 1;
+        // Skip the synthetic summary user message at index 0 when persisting post-compaction tail.
+        usize::from(!messages.is_empty()).min(messages.len())
+    } else {
+        initial_len.min(messages.len())
+    };
+    persisted += persist_turn_messages(
+        store,
+        messages,
+        start_idx,
+        model_name,
+        final_usage,
+        user_checkpoint_sha,
+        assistant_checkpoint_sha,
+    )?;
+    Ok(persisted)
+}
+
 pub(crate) fn persist_turn_messages(
     store: &mut JsonlSessionStore,
     messages: &[Message],
@@ -373,7 +542,8 @@ pub(crate) fn persist_turn_messages(
     user_checkpoint_sha: Option<&str>,
     assistant_checkpoint_sha: Option<&str>,
 ) -> Result<usize, String> {
-    let new_slice = &messages[initial_len..];
+    let start = initial_len.min(messages.len());
+    let new_slice = &messages[start..];
     let first_user_idx = new_slice.iter().position(|msg| msg.role == Role::User);
     let last_assistant_idx = new_slice
         .iter()
@@ -782,6 +952,9 @@ mod tests {
     #[tokio::test]
     async fn e2e_session_resume_loads_prior_branch_and_appends_next_turn() {
         let dir = tempfile::tempdir().expect("tempdir");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).expect("ws");
+        let data_dir = dir.path().join("data");
         let session_path = dir.path().join("resume.jsonl");
         let c1_path = dir.path().join("turn1.jsonl");
         let c2_path = dir.path().join("turn2.jsonl");
@@ -812,7 +985,8 @@ mod tests {
         .save_jsonl(&c2_path)
         .expect("save c2");
 
-        let mut args1 = base_args(dir.path(), &c1_path);
+        let mut args1 = base_args(&ws, &c1_path);
+        args1.data_dir = Some(data_dir.clone());
         args1.prompt = "First question".into();
         args1.session = Some(session_path.clone());
         execute_run(
@@ -824,7 +998,8 @@ mod tests {
         .await
         .expect("turn 1");
 
-        let mut args2 = base_args(dir.path(), &c2_path);
+        let mut args2 = base_args(&ws, &c2_path);
+        args2.data_dir = Some(data_dir);
         args2.prompt = "Second question".into();
         args2.session = Some(session_path.clone());
         execute_run(
@@ -991,5 +1166,164 @@ mod tests {
         let jsonl = stdout.as_text();
         assert!(jsonl.contains("\"is_error\":true"));
         assert!(jsonl.contains("blocked by repo hook"));
+    }
+
+    #[tokio::test]
+    async fn e2e_memory_search_indexes_and_retrieves_prior_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = dir.path().join("ws");
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&ws).expect("mkdir ws");
+        let prior_cassette = dir.path().join("prior.jsonl");
+        let search_cassette = dir.path().join("search.jsonl");
+
+        VcrCassette {
+            interactions: vec![interaction_with_events(vec![
+                StreamEvent::TextDelta {
+                    text: "Noted: the secret codename is MANGO_PHOENIX_77.".into(),
+                },
+                StreamEvent::Done {
+                    reason: FinishReason::Stop,
+                },
+            ])],
+        }
+        .save_jsonl(&prior_cassette)
+        .expect("save prior");
+
+        VcrCassette {
+            interactions: vec![
+                interaction_with_events(vec![
+                    StreamEvent::ToolCallStart {
+                        index: 0,
+                        id: "ms_1".into(),
+                        name: "memory_search".into(),
+                    },
+                    StreamEvent::ToolCallArgsDelta {
+                        index: 0,
+                        json_fragment: json!({ "query": "MANGO_PHOENIX_77" }).to_string(),
+                    },
+                    StreamEvent::Done {
+                        reason: FinishReason::ToolCalls,
+                    },
+                ]),
+                interaction_with_events(vec![
+                    StreamEvent::TextDelta {
+                        text: "Found MANGO_PHOENIX_77 in memory.".into(),
+                    },
+                    StreamEvent::Done {
+                        reason: FinishReason::Stop,
+                    },
+                ]),
+            ],
+        }
+        .save_jsonl(&search_cassette)
+        .expect("save search");
+
+        let mut args1 = base_args(&ws, &prior_cassette);
+        args1.data_dir = Some(data.clone());
+        args1.session = Some(data.join("s_prior.jsonl"));
+        args1.prompt = "Remember MANGO_PHOENIX_77".into();
+        execute_run(
+            &args1,
+            SharedBuf::default(),
+            SharedBuf::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("run 1");
+
+        let mut args2 = base_args(&ws, &search_cassette);
+        args2.data_dir = Some(data.clone());
+        args2.session = Some(data.join("s_search.jsonl"));
+        args2.prompt = "Search memory for codename".into();
+        let stdout = SharedBuf::default();
+        let report2 = execute_run(
+            &args2,
+            stdout.clone(),
+            SharedBuf::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("run 2");
+
+        assert!(matches!(report2.outcome, TurnOutcome::Completed { .. }));
+        let jsonl = stdout.as_text();
+        assert!(jsonl.contains("memory_search"));
+        assert!(jsonl.contains("MANGO_PHOENIX_77"));
+    }
+
+    #[tokio::test]
+    async fn e2e_session_resume_injects_recovery_drift_after_external_edit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = dir.path().join("ws");
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&ws).expect("mkdir ws");
+        std::fs::write(ws.join("app.rs"), "pub fn v() -> u8 { 1 }\n").expect("seed");
+
+        let session_path = data.join("resume.jsonl");
+        let c1 = dir.path().join("c1.jsonl");
+        let c2 = dir.path().join("c2.jsonl");
+
+        VcrCassette {
+            interactions: vec![interaction_with_events(vec![
+                StreamEvent::TextDelta {
+                    text: "Checked v1.".into(),
+                },
+                StreamEvent::Done {
+                    reason: FinishReason::Stop,
+                },
+            ])],
+        }
+        .save_jsonl(&c1)
+        .expect("save c1");
+
+        VcrCassette {
+            interactions: vec![interaction_with_events(vec![
+                StreamEvent::TextDelta {
+                    text: "Acknowledged drift.".into(),
+                },
+                StreamEvent::Done {
+                    reason: FinishReason::Stop,
+                },
+            ])],
+        }
+        .save_jsonl(&c2)
+        .expect("save c2");
+
+        let mut args1 = base_args(&ws, &c1);
+        args1.data_dir = Some(data.clone());
+        args1.session = Some(session_path.clone());
+        args1.prompt = "Initial check".into();
+        execute_run(
+            &args1,
+            SharedBuf::default(),
+            SharedBuf::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("turn 1");
+
+        // External human edit between turns.
+        std::fs::write(ws.join("app.rs"), "pub fn v() -> u8 { 2 }\n").expect("external edit");
+
+        let mut args2 = base_args(&ws, &c2);
+        args2.data_dir = Some(data.clone());
+        args2.session = Some(session_path.clone());
+        args2.prompt = "Continue".into();
+        execute_run(
+            &args2,
+            SharedBuf::default(),
+            SharedBuf::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("turn 2");
+
+        let store = open_session_store(&session_path, &ws).expect("reopen");
+        let msgs = store.branch_messages(None).expect("branch msgs");
+        let has_drift = msgs
+            .iter()
+            .any(|m| m.text_content().contains("<recovery_drift"));
+        assert!(has_drift, "expected <recovery_drift> injected on resume");
     }
 }

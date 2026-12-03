@@ -15,6 +15,7 @@ clap.workspace = true
 crossterm.workspace = true
 futures.workspace = true
 orangeagent-ai = { path = "../orangeagent-ai" }
+orangeagent-context = { path = "../orangeagent-context" }
 orangeagent-core = { path = "../orangeagent-core" }
 orangeagent-harness = { path = "../orangeagent-harness" }
 orangeagent-sandbox = { path = "../orangeagent-sandbox" }
