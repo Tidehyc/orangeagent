@@ -27,6 +27,11 @@ Live-API Mode (--live-api):
   --predictions-out <PATH>   Write SWE-bench predictions JSONL for external Docker harness
   --vcr-record-dir <DIR>     Record live provider interactions as VCR JSONL cassettes
   --question-type <TYPE>     Filter LongMemEval-S question_type (e.g. single-session-preference)
+  --judge-model <NAME>       Judge model for compaction RAGAS + G-Eval + constraint retention (env: ORANGEAGENT_JUDGE_MODEL)
+  --constraints-probe <PATH> Optional high-density constraint probe JSONL override
+  --gt-file <PATH>           Load human-verified OpenHands GT facts JSON (or write extracted GT if absent)
+  --extract-gt-only          Only extract & save GT facts to --gt-file for human review (skip scoring)
+  --export-for-judge <PATH>  Export numbered transcripts + Fallback/PureLLM/Hybrid summaries JSON for external AI judging
 
 Output Options:
   --json <PATH>              Write machine-readable JSON report
@@ -56,6 +61,13 @@ async fn main() {
     let mut predictions_out: Option<PathBuf> = None;
     let mut vcr_record_dir: Option<PathBuf> = None;
     let mut longmem_question_type: Option<String> = None;
+    let mut judge_model = std::env::var("ORANGEAGENT_JUDGE_MODEL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mut constraints_probe: Option<PathBuf> = None;
+    let mut gt_file: Option<PathBuf> = None;
+    let mut extract_gt_only = false;
+    let mut export_for_judge: Option<PathBuf> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -129,6 +141,24 @@ async fn main() {
                 longmem_question_type =
                     Some(args.next().expect("--question-type requires a value"));
             }
+            "--judge-model" => {
+                judge_model = Some(args.next().expect("--judge-model requires a value"));
+            }
+            "--constraints-probe" => {
+                let val = args.next().expect("--constraints-probe requires a path");
+                constraints_probe = Some(PathBuf::from(val));
+            }
+            "--gt-file" => {
+                let val = args.next().expect("--gt-file requires a path");
+                gt_file = Some(PathBuf::from(val));
+            }
+            "--extract-gt-only" => {
+                extract_gt_only = true;
+            }
+            "--export-for-judge" => {
+                let val = args.next().expect("--export-for-judge requires a path");
+                export_for_judge = Some(PathBuf::from(val));
+            }
             other => {
                 eprintln!("unknown argument `{other}`\n");
                 print_usage();
@@ -151,7 +181,7 @@ async fn main() {
             std::process::exit(1);
         }
 
-        let cfg = LiveEvalConfig {
+        let mut cfg = LiveEvalConfig {
             provider_kind,
             model,
             base_url,
@@ -163,8 +193,15 @@ async fn main() {
             predictions_out,
             vcr_record_dir,
             longmem_question_type,
+            judge_model,
+            gt_file,
+            extract_gt_only,
+            export_for_judge,
             ..Default::default()
         };
+        if let Some(probe_path) = constraints_probe {
+            cfg.constraints_probe_path = probe_path;
+        }
 
         let report = run_m4_live_eval(&cfg).await.unwrap_or_else(|err| {
             eprintln!("m4-eval --live-api failed: {err}");

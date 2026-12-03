@@ -502,13 +502,29 @@ pub async fn compact_if_needed(
 }
 
 fn extract_modified_files(prefix_messages: &[Message]) -> Vec<String> {
+    let failed_call_ids: HashSet<&str> = prefix_messages
+        .iter()
+        .flat_map(|msg| msg.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_call_id,
+                is_error: true,
+                ..
+            } => Some(tool_call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+
     let mut files = Vec::new();
     let mut seen = HashSet::new();
     for msg in prefix_messages {
         for block in &msg.content {
             if let ContentBlock::ToolCall {
-                name, arguments, ..
+                id,
+                name,
+                arguments,
             } = block
+                && !failed_call_ids.contains(id.as_str())
                 && matches!(name.as_str(), "write" | "edit" | "str_replace_editor")
                 && let Some(path) = arguments
                     .get("path")
@@ -1016,5 +1032,48 @@ mod tests {
             summary.modified_files,
             vec!["/workspace/dask/array/overlap.py"]
         );
+    }
+
+    #[test]
+    fn extract_modified_files_skips_failed_tool_calls_but_keeps_retried_success() {
+        let prefix = vec![
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolCall {
+                    id: "call_fail_only".to_owned(),
+                    name: "str_replace_editor".to_owned(),
+                    arguments: serde_json::json!({
+                        "command": "str_replace",
+                        "path": "/workspace/hydra/defaults_list.py"
+                    }),
+                }],
+            },
+            Message::tool_result("call_fail_only", "No replacement was performed", true),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolCall {
+                    id: "call_fail_then_retry".to_owned(),
+                    name: "edit".to_owned(),
+                    arguments: serde_json::json!({
+                        "path": "/workspace/hydra/config.py"
+                    }),
+                }],
+            },
+            Message::tool_result("call_fail_then_retry", "old_text not found", true),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolCall {
+                    id: "call_retry_ok".to_owned(),
+                    name: "edit".to_owned(),
+                    arguments: serde_json::json!({
+                        "path": "/workspace/hydra/config.py"
+                    }),
+                }],
+            },
+            Message::tool_result("call_retry_ok", "applied 1 hunk", false),
+        ];
+
+        let files = extract_modified_files(&prefix);
+        assert_eq!(files, vec!["/workspace/hydra/config.py"]);
     }
 }

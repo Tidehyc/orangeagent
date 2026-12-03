@@ -40,6 +40,13 @@ use crate::eval_compaction::{
     default_openhands_trajectories_path, load_prepared_openhands_trajectories,
     parse_ranked_sessions, score_retrieval, write_jsonl_session,
 };
+use crate::eval_compaction_judge::{
+    CompactionJudgeCaseDetail, CompactionJudgeReport, ExportForJudgeBundle, ExportedCaseForJudge,
+    GroundTruthFactsMap, StrategyAccumulator, default_constraints_probe_path,
+    extract_critical_facts, judge_compaction_summary, load_ground_truth_facts,
+    render_numbered_prefix, run_constraint_probe_eval, run_constraint_probe_summaries_only,
+    save_ground_truth_facts,
+};
 
 /// Default location of the sampled `princeton-nlp/SWE-bench_Verified` dataset.
 pub fn default_swebench_verified_path() -> PathBuf {
@@ -340,6 +347,11 @@ pub struct LiveEvalConfig {
     pub longmem_path: PathBuf,
     pub openhands_path: PathBuf,
     pub repo_cache_dir: PathBuf,
+    pub judge_model: Option<String>,
+    pub constraints_probe_path: PathBuf,
+    pub gt_file: Option<PathBuf>,
+    pub extract_gt_only: bool,
+    pub export_for_judge: Option<PathBuf>,
 }
 
 impl Default for LiveEvalConfig {
@@ -361,6 +373,11 @@ impl Default for LiveEvalConfig {
             longmem_path: default_longmemeval_sample_path(),
             openhands_path: default_openhands_trajectories_path(),
             repo_cache_dir: default_repo_cache_dir(),
+            judge_model: None,
+            constraints_probe_path: default_constraints_probe_path(),
+            gt_file: None,
+            extract_gt_only: false,
+            export_for_judge: None,
         }
     }
 }
@@ -598,6 +615,8 @@ pub struct CompactionLiveReport {
     pub overflow_recovery_passed: bool,
     pub overflow_tokens_before: u64,
     pub overflow_tokens_after: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub judge: Option<CompactionJudgeReport>,
     pub usage: LiveUsageSummary,
     pub cases: Vec<CompactionTrajectoryResult>,
 }
@@ -726,6 +745,72 @@ impl M4LiveEvalReport {
                 cmp.trajectories_evaluated,
                 cmp.overflow_recovery_passed,
             );
+            if let Some(j) = &cmp.judge {
+                let _ = writeln!(
+                    out,
+                    "\n### Compaction Semantic Consistency & Constraint Retention (Judge: `{}`)\n\n\
+                     | Strategy | Constraint Retention (Weighted / Strict) | RAGAS Faithfulness | Hallucination Rate | G-Eval (Faith / Cov / Constr / Concise) |\n\
+                     | :--- | ---: | ---: | ---: | :---: |\n\
+                     | `Fallback` | {:.1}% / {:.1}% | {:.1}% | {:.1}% | {:.2} / {:.2} / {:.2} / {:.2} |\n\
+                     | `Pure LLM` | {:.1}% / {:.1}% | {:.1}% | {:.1}% | {:.2} / {:.2} / {:.2} / {:.2} |\n\
+                     | `Hybrid` | **{:.1}% / {:.1}%** | **{:.1}%** | **{:.1}%** | **{:.2} / {:.2} / {:.2} / {:.2}** |",
+                    j.judge_model,
+                    j.fallback.constraint_retention_pct,
+                    j.fallback.strict_constraint_retention_pct,
+                    j.fallback.faithfulness_pct,
+                    j.fallback.hallucination_rate_pct,
+                    j.fallback.g_eval_avg.faithfulness,
+                    j.fallback.g_eval_avg.coverage,
+                    j.fallback.g_eval_avg.constraint_retention,
+                    j.fallback.g_eval_avg.conciseness,
+                    j.pure_llm.constraint_retention_pct,
+                    j.pure_llm.strict_constraint_retention_pct,
+                    j.pure_llm.faithfulness_pct,
+                    j.pure_llm.hallucination_rate_pct,
+                    j.pure_llm.g_eval_avg.faithfulness,
+                    j.pure_llm.g_eval_avg.coverage,
+                    j.pure_llm.g_eval_avg.constraint_retention,
+                    j.pure_llm.g_eval_avg.conciseness,
+                    j.hybrid.constraint_retention_pct,
+                    j.hybrid.strict_constraint_retention_pct,
+                    j.hybrid.faithfulness_pct,
+                    j.hybrid.hallucination_rate_pct,
+                    j.hybrid.g_eval_avg.faithfulness,
+                    j.hybrid.g_eval_avg.coverage,
+                    j.hybrid.g_eval_avg.constraint_retention,
+                    j.hybrid.g_eval_avg.conciseness,
+                );
+                if let Some(probe) = &j.constraint_probe {
+                    let _ = writeln!(
+                        out,
+                        "\n#### High-Density Constraint Probe (`n={}`)\n\n\
+                         | Strategy | Rule Hit | Judge Retention (Weighted / Strict) | RAGAS Faithfulness | G-Eval Constraint |\n\
+                         | :--- | ---: | ---: | ---: | ---: |\n\
+                         | `Fallback` | {}/{} | {:.1}% / {:.1}% | {:.1}% | {:.2} |\n\
+                         | `Pure LLM` | {}/{} | {:.1}% / {:.1}% | {:.1}% | {:.2} |\n\
+                         | `Hybrid` | {}/{} | **{:.1}% / {:.1}%** | **{:.1}%** | **{:.2}** |",
+                        probe.cases_evaluated,
+                        probe.fallback.rule_retained,
+                        probe.fallback.constraints_total,
+                        probe.fallback.retention_pct,
+                        probe.fallback.strict_retention_pct,
+                        probe.fallback.faithfulness_pct,
+                        probe.fallback.g_eval_avg.constraint_retention,
+                        probe.pure_llm.rule_retained,
+                        probe.pure_llm.constraints_total,
+                        probe.pure_llm.retention_pct,
+                        probe.pure_llm.strict_retention_pct,
+                        probe.pure_llm.faithfulness_pct,
+                        probe.pure_llm.g_eval_avg.constraint_retention,
+                        probe.hybrid.rule_retained,
+                        probe.hybrid.constraints_total,
+                        probe.hybrid.retention_pct,
+                        probe.hybrid.strict_retention_pct,
+                        probe.hybrid.faithfulness_pct,
+                        probe.hybrid.g_eval_avg.constraint_retention,
+                    );
+                }
+            }
         }
 
         let cost_line = match (
@@ -907,11 +992,20 @@ pub async fn run_m4_live_eval(config: &LiveEvalConfig) -> Result<M4LiveEvalRepor
             config.api_key.as_deref(),
             rec.as_deref(),
         )?;
-        let report = run_compaction_live_eval_with_provider(
+        let probe_path = config
+            .constraints_probe_path
+            .exists()
+            .then_some(config.constraints_probe_path.as_path());
+        let report = run_compaction_live_eval_with_judge_options(
             &config.openhands_path,
             provider,
             &config.model,
             config.limit,
+            config.judge_model.as_deref(),
+            probe_path,
+            config.gt_file.as_deref(),
+            config.extract_gt_only,
+            config.export_for_judge.as_deref(),
         )
         .await?;
         accumulate_summary(&mut total_usage, &report.usage);
@@ -2367,6 +2461,51 @@ pub async fn run_compaction_live_eval_with_provider(
     model: &str,
     limit: Option<usize>,
 ) -> Result<CompactionLiveReport, String> {
+    run_compaction_live_eval_with_judge(jsonl_path, provider, model, limit, None, None).await
+}
+
+/// Evaluate live LLM compaction quality (`Fallback` vs `Pure LLM` vs `Hybrid`), optionally
+/// running bidirectional RAGAS + G-Eval + Constraint Retention Judge checks.
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+pub async fn run_compaction_live_eval_with_judge(
+    jsonl_path: &Path,
+    provider: Arc<dyn LlmProvider>,
+    model: &str,
+    limit: Option<usize>,
+    judge_model: Option<&str>,
+    constraints_probe_path: Option<&Path>,
+) -> Result<CompactionLiveReport, String> {
+    run_compaction_live_eval_with_judge_options(
+        jsonl_path,
+        provider,
+        model,
+        limit,
+        judge_model,
+        constraints_probe_path,
+        None,
+        false,
+        None,
+    )
+    .await
+}
+
+/// Evaluate live LLM compaction quality with optional Judge scoring and locked GT file.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::too_many_lines,
+    clippy::too_many_arguments
+)]
+pub async fn run_compaction_live_eval_with_judge_options(
+    jsonl_path: &Path,
+    provider: Arc<dyn LlmProvider>,
+    model: &str,
+    limit: Option<usize>,
+    judge_model: Option<&str>,
+    constraints_probe_path: Option<&Path>,
+    gt_file: Option<&Path>,
+    extract_gt_only: bool,
+    export_for_judge: Option<&Path>,
+) -> Result<CompactionLiveReport, String> {
     let mut dataset = load_prepared_openhands_trajectories(jsonl_path)?;
     if let Some(lim) = limit {
         dataset.trajectories.truncate(lim);
@@ -2403,6 +2542,16 @@ pub async fn run_compaction_live_eval_with_provider(
     let mut llm_pending_total = 0usize;
     let mut cumulative_usage = TokenUsage::default();
     let mut cases = Vec::with_capacity(dataset.trajectories.len());
+    let mut judge_usage = TokenUsage::default();
+    let mut judge_cases = Vec::new();
+    let mut fb_judge_acc = StrategyAccumulator::new("fallback");
+    let mut llm_judge_acc = StrategyAccumulator::new("pure_llm");
+    let mut hyb_judge_acc = StrategyAccumulator::new("hybrid");
+    let mut gt_map: GroundTruthFactsMap = match gt_file {
+        Some(path) if path.exists() && !extract_gt_only => load_ground_truth_facts(path)?,
+        _ => GroundTruthFactsMap::new(),
+    };
+    let mut export_bundle = export_for_judge.map(|_| ExportForJudgeBundle::new(model));
 
     for traj in &dataset.trajectories {
         let closed_messages = trim_to_last_closed_boundary(&traj.messages);
@@ -2497,7 +2646,151 @@ pub async fn run_compaction_live_eval_with_provider(
             llm_key_decisions: llm_summary.key_decisions.len(),
             llm_pending_errors: llm_summary.pending_and_errors.len(),
         });
+
+        if let Some(bundle) = export_bundle.as_mut() {
+            bundle.cases.push(ExportedCaseForJudge {
+                dataset: "openhands".to_owned(),
+                instance_id: traj.instance_id.clone(),
+                scenario: None,
+                human_constraints: Vec::new(),
+                numbered_prefix: render_numbered_prefix(prefix),
+                fallback_summary: fb_summary.render_markdown(),
+                pure_llm_summary: llm_summary.render_markdown(),
+                hybrid_summary: hybrid_summary.render_markdown(),
+                fallback_rule_hits: None,
+                pure_llm_rule_hits: None,
+                hybrid_rule_hits: None,
+            });
+        }
+
+        if let Some(jm) = judge_model {
+            let numbered = render_numbered_prefix(prefix);
+            let facts = if let Some(existing) = gt_map.get(&traj.instance_id) {
+                existing.clone()
+            } else {
+                let (extracted, ext_usage) = extract_critical_facts(&provider, jm, &numbered)
+                    .await
+                    .unwrap_or_else(|_| (Vec::new(), TokenUsage::default()));
+                judge_usage.accumulate(&ext_usage);
+                gt_map.insert(traj.instance_id.clone(), extracted.clone());
+                extracted
+            };
+
+            if extract_gt_only {
+                judge_cases.push(CompactionJudgeCaseDetail {
+                    instance_id: traj.instance_id.clone(),
+                    ground_truth_facts: facts,
+                    fallback: None,
+                    pure_llm: None,
+                    hybrid: None,
+                });
+                continue;
+            }
+
+            let fb_eval = if let Ok((ev, u)) =
+                judge_compaction_summary(&provider, jm, "fallback", &numbered, &facts, &fb_summary)
+                    .await
+            {
+                judge_usage.accumulate(&u);
+                fb_judge_acc.record(&ev, facts.len());
+                Some(ev)
+            } else {
+                fb_judge_acc.record_failure(facts.len());
+                None
+            };
+            let llm_eval = if let Ok((ev, u)) =
+                judge_compaction_summary(&provider, jm, "pure_llm", &numbered, &facts, &llm_summary)
+                    .await
+            {
+                judge_usage.accumulate(&u);
+                llm_judge_acc.record(&ev, facts.len());
+                Some(ev)
+            } else {
+                llm_judge_acc.record_failure(facts.len());
+                None
+            };
+            let hyb_eval = if let Ok((ev, u)) = judge_compaction_summary(
+                &provider,
+                jm,
+                "hybrid",
+                &numbered,
+                &facts,
+                &hybrid_summary,
+            )
+            .await
+            {
+                judge_usage.accumulate(&u);
+                hyb_judge_acc.record(&ev, facts.len());
+                Some(ev)
+            } else {
+                hyb_judge_acc.record_failure(facts.len());
+                None
+            };
+
+            judge_cases.push(CompactionJudgeCaseDetail {
+                instance_id: traj.instance_id.clone(),
+                ground_truth_facts: facts,
+                fallback: fb_eval,
+                pure_llm: llm_eval,
+                hybrid: hyb_eval,
+            });
+        }
     }
+
+    if let Some(mut bundle) = export_bundle
+        && let Some(export_path) = export_for_judge
+    {
+        if let Some(probe_path) = constraints_probe_path {
+            let (probe_cases, total_c, fb_ok, llm_ok, hyb_ok) =
+                run_constraint_probe_summaries_only(probe_path, &llm_summarizer, limit).await?;
+            eprintln!(
+                "[constraint_probe rule_hits] total={total_c} | fallback={fb_ok}/{total_c} | pure_llm={llm_ok}/{total_c} | hybrid={hyb_ok}/{total_c}"
+            );
+            bundle.cases.extend(probe_cases);
+        }
+        let json = serde_json::to_string_pretty(&bundle)
+            .map_err(|e| format!("failed to serialize export bundle: {e}"))?;
+        std::fs::write(export_path, json)
+            .map_err(|e| format!("failed to write {}: {e}", export_path.display()))?;
+    }
+
+    let judge_report = if let Some(jm) = judge_model {
+        if let Some(path) = gt_file
+            && (extract_gt_only || !path.exists())
+        {
+            save_ground_truth_facts(path, &gt_map)?;
+        }
+        let constraint_probe = if !extract_gt_only && let Some(probe_path) = constraints_probe_path
+        {
+            let (probe_rep, probe_usage) = run_constraint_probe_eval(
+                probe_path,
+                &provider,
+                model,
+                &provider,
+                jm,
+                &llm_summarizer,
+                limit,
+            )
+            .await?;
+            judge_usage.accumulate(&probe_usage);
+            Some(probe_rep)
+        } else {
+            None
+        };
+        cumulative_usage.accumulate(&judge_usage);
+        Some(CompactionJudgeReport {
+            judge_model: jm.to_owned(),
+            trajectories_judged: judge_cases.len(),
+            fallback: fb_judge_acc.finish(),
+            pure_llm: llm_judge_acc.finish(),
+            hybrid: hyb_judge_acc.finish(),
+            constraint_probe,
+            judge_usage,
+            cases: judge_cases,
+        })
+    } else {
+        None
+    };
 
     let (overflow_recovery_passed, overflow_tokens_before, overflow_tokens_after, ov_usage) =
         run_overflow_recovery_smoke(provider, model).await;
@@ -2545,18 +2838,35 @@ pub async fn run_compaction_live_eval_with_provider(
         overflow_recovery_passed,
         overflow_tokens_before,
         overflow_tokens_after,
+        judge: judge_report,
         usage: summarize_usage(model, &cumulative_usage),
         cases,
     })
 }
 
 fn extract_edited_paths_from_messages(messages: &[Message]) -> BTreeSet<String> {
+    let failed_call_ids: HashSet<&str> = messages
+        .iter()
+        .flat_map(|msg| msg.content.iter())
+        .filter_map(|block| match block {
+            orangeagent_ai::ContentBlock::ToolResult {
+                tool_call_id,
+                is_error: true,
+                ..
+            } => Some(tool_call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+
     let mut set = BTreeSet::new();
     for msg in messages {
         for block in &msg.content {
             if let orangeagent_ai::ContentBlock::ToolCall {
-                name, arguments, ..
+                id,
+                name,
+                arguments,
             } = block
+                && !failed_call_ids.contains(id.as_str())
                 && matches!(name.as_str(), "edit" | "write" | "str_replace_editor")
                 && let Some(p) = arguments
                     .get("path")
