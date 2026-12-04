@@ -1,5 +1,6 @@
 pub mod bench_scheduler;
 pub mod bench_tools_io;
+pub mod eval_agentdojo;
 pub mod eval_compaction;
 pub mod eval_compaction_judge;
 pub mod eval_m4;

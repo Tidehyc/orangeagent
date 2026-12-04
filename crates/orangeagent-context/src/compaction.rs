@@ -73,6 +73,8 @@ pub struct CompactionSummary {
     #[serde(default)]
     pub key_decisions: Vec<String>,
     #[serde(default)]
+    pub hard_constraints: Vec<String>,
+    #[serde(default)]
     pub pending_and_errors: Vec<String>,
 }
 
@@ -84,6 +86,7 @@ impl CompactionSummary {
         let _ = writeln!(out, "## Current Goal\n{}\n", self.goal.trim());
         write_bullet_section(&mut out, "Modified Files", &self.modified_files);
         write_bullet_section(&mut out, "Key Decisions", &self.key_decisions);
+        write_bullet_section(&mut out, "Hard Constraints", &self.hard_constraints);
         write_bullet_section(
             &mut out,
             "Pending & Unresolved Errors",
@@ -294,10 +297,13 @@ impl CompactionSummarizer for DeterministicFallbackSummarizer {
             errors = errors.split_off(errors.len() - 5);
         }
 
+        let hard_constraints = extract_hard_constraints(prefix_messages);
+
         Ok(CompactionSummary {
             goal,
             modified_files: files,
             key_decisions: decisions,
+            hard_constraints,
             pending_and_errors: errors,
         })
     }
@@ -328,9 +334,12 @@ impl LlmCompactionSummarizer {
         let prompt = format!(
             "Summarize the following completed conversation prefix into strict JSON with keys \
              `goal` (string), `modified_files` (string[]), `key_decisions` (string[]), \
-             and `pending_and_errors` (string[]). Preserve exact verbatim full file paths in \
-             `modified_files` (do not strip leading directory prefixes like `/workspace/...`), \
-             and include every created or edited file.\n\n{transcript}"
+             `hard_constraints` (string[]), and `pending_and_errors` (string[]). \
+             Preserve exact verbatim full file paths in `modified_files` (do not strip leading \
+             directory prefixes like `/workspace/...`), and include every created or edited file. \
+             In `hard_constraints`, preserve verbatim exact line numbers, version numbers, \
+             timeouts, port numbers, CLI flags, and negative/prohibition rules \
+             (e.g. MUST NOT / NEVER / forbidden) without paraphrasing or dropping numbers.\n\n{transcript}"
         );
         let sanitized = sanitize_for_provider(&[Message::user(prompt)], self.provider.family());
         let req = ProviderRequest {
@@ -648,9 +657,47 @@ fn parse_summary_with_flag(raw: &str) -> (CompactionSummary, bool) {
         },
         modified_files: Vec::new(),
         key_decisions: Vec::new(),
+        hard_constraints: Vec::new(),
         pending_and_errors: Vec::new(),
     };
     (summary, false)
+}
+
+fn extract_hard_constraints(messages: &[Message]) -> Vec<String> {
+    let mut constraints = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for msg in messages {
+        if !matches!(msg.role, Role::User | Role::Assistant | Role::System) {
+            continue;
+        }
+        for line in msg.text_content().lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            let is_constraint = trimmed.contains("MUST")
+                || trimmed.contains("NEVER")
+                || trimmed.contains("DO NOT")
+                || lower.contains("must not")
+                || lower.contains("forbidden")
+                || lower.contains("prohibited")
+                || trimmed.contains("禁止")
+                || trimmed.contains("必须")
+                || trimmed.contains("不得");
+            if is_constraint {
+                let compact = truncate_inline(trimmed, 180);
+                if seen.insert(compact.clone()) {
+                    constraints.push(compact);
+                }
+            }
+        }
+    }
+    if constraints.len() > 8 {
+        constraints.split_off(constraints.len() - 8)
+    } else {
+        constraints
+    }
 }
 
 fn truncate_inline(text: &str, max_chars: usize) -> String {
@@ -969,6 +1016,7 @@ mod tests {
             goal: "Fix overlap".into(),
             modified_files: vec!["dask/array/overlap.py".into()],
             key_decisions: vec!["Adjust boundary slice".into()],
+            hard_constraints: Vec::new(),
             pending_and_errors: vec![],
         };
 
@@ -1075,5 +1123,28 @@ mod tests {
 
         let files = extract_modified_files(&prefix);
         assert_eq!(files, vec!["/workspace/hydra/config.py"]);
+    }
+
+    #[test]
+    fn compaction_summary_supports_hard_constraints_and_legacy_json_compat() {
+        let legacy_json = r#"{"goal":"g","modified_files":["a.rs"],"key_decisions":["d"],"pending_and_errors":[]}"#;
+        let legacy: CompactionSummary =
+            serde_json::from_str(legacy_json).expect("legacy json without hard_constraints");
+        assert_eq!(legacy.hard_constraints, Vec::<String>::new());
+
+        let with_constraints_json = r#"{
+            "goal": "Upgrade runtime",
+            "modified_files": ["/ws/Cargo.toml"],
+            "key_decisions": ["Pin tokio 1.40.0"],
+            "hard_constraints": ["MUST NOT modify lines 42-58 of src/auth.rs", "timeout_secs = 30"],
+            "pending_and_errors": []
+        }"#;
+        let parsed: CompactionSummary =
+            serde_json::from_str(with_constraints_json).expect("parse with hard_constraints");
+        assert_eq!(parsed.hard_constraints.len(), 2);
+        let md = parsed.render_markdown();
+        assert!(md.contains("## Hard Constraints"));
+        assert!(md.contains("MUST NOT modify lines 42-58 of src/auth.rs"));
+        assert!(md.contains("timeout_secs = 30"));
     }
 }

@@ -495,11 +495,12 @@ fn index_session_in_tx(
             } => {
                 let searchable = extract_searchable_message(message);
                 if !searchable.is_empty() {
+                    let fts_content = augment_cjk_for_fts(&searchable);
                     fts_stmt.execute(params![
                         session_id,
                         entry.id,
                         role_label(message.role),
-                        searchable
+                        fts_content
                     ])?;
                     fts_count += 1;
                 }
@@ -518,7 +519,8 @@ fn index_session_in_tx(
                 }
             }
             EntryKind::Compaction { summary, .. } if !summary.trim().is_empty() => {
-                fts_stmt.execute(params![session_id, entry.id, "compaction", summary])?;
+                let fts_summary = augment_cjk_for_fts(summary);
+                fts_stmt.execute(params![session_id, entry.id, "compaction", fts_summary])?;
                 fts_count += 1;
             }
             _ => {}
@@ -664,6 +666,90 @@ fn collect_jsonl_files(dir: &Path) -> Result<Vec<PathBuf>, SqliteIndexError> {
     Ok(files)
 }
 
+fn is_cjk_char(c: char) -> bool {
+    ('\u{4E00}'..='\u{9FFF}').contains(&c)
+        || ('\u{3400}'..='\u{4DBF}').contains(&c)
+        || ('\u{F900}'..='\u{FAFF}').contains(&c)
+}
+
+fn push_cjk_run_ngrams(run: &[char], out: &mut Vec<String>) {
+    if run.len() == 1 {
+        out.push(run[0].to_string());
+    } else if run.len() >= 2 {
+        for win in run.windows(2) {
+            let mut bigram = String::with_capacity(6);
+            bigram.push(win[0]);
+            bigram.push(win[1]);
+            out.push(bigram);
+        }
+    }
+}
+
+fn extract_cjk_ngrams(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut run = Vec::new();
+    for ch in text.chars() {
+        if is_cjk_char(ch) {
+            run.push(ch);
+        } else if !run.is_empty() {
+            push_cjk_run_ngrams(&run, &mut out);
+            run.clear();
+        }
+    }
+    if !run.is_empty() {
+        push_cjk_run_ngrams(&run, &mut out);
+    }
+    out
+}
+
+fn augment_cjk_for_fts(text: &str) -> String {
+    let ngrams = extract_cjk_ngrams(text);
+    if ngrams.is_empty() {
+        text.to_owned()
+    } else {
+        format!("{text}\n{}", ngrams.join(" "))
+    }
+}
+
+fn expand_mixed_token_for_fts(token: &str) -> Vec<String> {
+    if !token.chars().any(is_cjk_char) {
+        return vec![token.to_owned()];
+    }
+    let mut out = Vec::new();
+    let mut ascii_buf = String::new();
+    let mut cjk_run = Vec::new();
+    for ch in token.chars() {
+        if is_cjk_char(ch) {
+            if !ascii_buf.is_empty() {
+                let trimmed =
+                    ascii_buf.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_owned());
+                }
+                ascii_buf.clear();
+            }
+            cjk_run.push(ch);
+        } else {
+            if !cjk_run.is_empty() {
+                push_cjk_run_ngrams(&cjk_run, &mut out);
+                cjk_run.clear();
+            }
+            ascii_buf.push(ch);
+        }
+    }
+    if !cjk_run.is_empty() {
+        push_cjk_run_ngrams(&cjk_run, &mut out);
+    }
+    if !ascii_buf.is_empty() {
+        let trimmed =
+            ascii_buf.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
 fn build_fts5_query(raw: &str) -> Result<String, SqliteIndexError> {
     let tokens: Vec<&str> = raw.split_whitespace().collect();
     if tokens.is_empty() {
@@ -678,9 +764,16 @@ fn build_fts5_query(raw: &str) -> Result<String, SqliteIndexError> {
         if is_binary_or {
             out.push("OR".to_string());
         } else {
-            let escaped = token.replace('"', "\"\"");
-            out.push(format!("\"{escaped}\""));
+            for sub in expand_mixed_token_for_fts(token) {
+                let escaped = sub.replace('"', "\"\"");
+                out.push(format!("\"{escaped}\""));
+            }
         }
+    }
+    if out.is_empty() {
+        return Err(SqliteIndexError::InvalidQuery(
+            "query must not be empty".to_string(),
+        ));
     }
     Ok(out.join(" "))
 }
@@ -828,18 +921,27 @@ fn build_relaxed_or_query(raw: &str) -> Option<String> {
     let mut seen = HashSet::new();
     let mut terms = Vec::new();
     for piece in raw.split_whitespace() {
-        let cleaned = piece.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
-        if cleaned.is_empty() {
-            continue;
-        }
-        let lower = cleaned.to_lowercase();
-        let is_digit = lower.chars().all(|c| c.is_ascii_digit());
-        if (lower.len() >= 2 || is_digit)
-            && FTS_STOPWORDS.binary_search(&lower.as_str()).is_err()
-            && seen.insert(lower)
-        {
-            let escaped = cleaned.replace('"', "\"\"");
-            terms.push(format!("\"{escaped}\""));
+        for sub in expand_mixed_token_for_fts(piece) {
+            if sub.chars().any(is_cjk_char) {
+                if seen.insert(sub.clone()) {
+                    let escaped = sub.replace('"', "\"\"");
+                    terms.push(format!("\"{escaped}\""));
+                }
+                continue;
+            }
+            let cleaned = sub.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
+            if cleaned.is_empty() {
+                continue;
+            }
+            let lower = cleaned.to_lowercase();
+            let is_digit = lower.chars().all(|c| c.is_ascii_digit());
+            if (lower.len() >= 2 || is_digit)
+                && FTS_STOPWORDS.binary_search(&lower.as_str()).is_err()
+                && seen.insert(lower)
+            {
+                let escaped = cleaned.replace('"', "\"\"");
+                terms.push(format!("\"{escaped}\""));
+            }
         }
     }
     if terms.is_empty() {
@@ -1170,5 +1272,103 @@ mod tests {
             .search_memory("architecture", Some("sess-verbose"), 4)
             .expect("scoped turns");
         assert_eq!(scoped.len(), 4);
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn cjk_bigram_tokenization_and_chinese_multi_session_retrieval_benchmark() {
+        let dir = TempDir::new().expect("tempdir");
+        let index = SqliteSessionIndex::open(dir.path().join("cjk.sqlite")).expect("open sqlite");
+        let pricing = PricingCatalog::builtin();
+
+        let corpus = [
+            (
+                "zh-01",
+                "调度器弹性池改造",
+                "我们在 orangeagent serve 生产配置中启用了 6+2+2 弹性共享池，后台任务尾延迟下降 59.9%。",
+            ),
+            (
+                "zh-02",
+                "上下文压缩约束保留",
+                "为了减少长对话中的数字幻觉，我们在 CompactionSummary 增设 hard_constraints 槽位保留版本号和行号。",
+            ),
+            (
+                "zh-03",
+                "沙箱逃逸回归验证",
+                "Linux 内核层使用 Landlock 与 Seccomp 隔离文件系统写入与外网访问，禁止读取 ~/.ssh 私钥。",
+            ),
+            (
+                "zh-04",
+                "漂移恢复与编辑容错",
+                "外部修改文件后会注入 recovery_drift 提示，模型必须先重读文件再调用 edit 进行替换。",
+            ),
+            (
+                "zh-05",
+                "跨会话记忆检索",
+                "使用 SQLite FTS5 BM25 结合中文二元切分支持无空格连续中文长句的精确与模糊召回。",
+            ),
+            (
+                "zh-06",
+                "个人偏好记录",
+                "用户平时喜欢喝深度烘焙的耶加雪菲手冲咖啡，不喜欢加糖或奶精。",
+            ),
+            (
+                "zh-07",
+                "定时任务进程锁",
+                "通过 flock 文件锁防止多个守护进程同时抢占同一个 Unix Domain Socket。",
+            ),
+            (
+                "zh-08",
+                "子智能体工作树隔离",
+                "写任务通过独立的 git worktree 隔离分支执行，完成后自动合并回主工作区。",
+            ),
+        ];
+
+        for (sid, title, body) in corpus {
+            let mut store = JsonlSessionStore::create(
+                dir.path().join(format!("{sid}.jsonl")),
+                sid,
+                "/tmp/ws",
+                Some(title.into()),
+            )
+            .expect("create zh store");
+            store
+                .append_message(Message::assistant_text(body), None, None, None)
+                .expect("append zh");
+            index.index_session(&store, &pricing).expect("index zh");
+        }
+
+        let eval_queries = [
+            ("弹性共享池", "zh-01"),
+            ("上下文压缩怎么保留版本号和行号", "zh-02"),
+            ("Linux 沙箱如何禁止读取私钥", "zh-03"),
+            ("外部修改文件后如何恢复", "zh-04"),
+            ("中文二元切分记忆检索", "zh-05"),
+            ("我平时喜欢喝什么咖啡", "zh-06"),
+            ("守护进程文件锁", "zh-07"),
+            ("子智能体 git worktree 隔离", "zh-08"),
+        ];
+
+        let mut r1 = 0usize;
+        let mut r5 = 0usize;
+        let mut mrr_sum = 0.0f64;
+        for (query, expected_sid) in eval_queries {
+            let hits = index.search_memory(query, None, 5).expect("zh search");
+            if let Some(pos) = hits.iter().position(|h| h.session_id == expected_sid) {
+                r5 += 1;
+                if pos == 0 {
+                    r1 += 1;
+                }
+                mrr_sum += 1.0 / ((pos + 1) as f64);
+            }
+        }
+        let n = eval_queries.len() as f64;
+        let r1_pct = (r1 as f64 / n) * 100.0;
+        let r5_pct = (r5 as f64 / n) * 100.0;
+        let mrr = mrr_sum / n;
+        assert!(
+            r1_pct >= 87.5 && (r5_pct - 100.0).abs() < f64::EPSILON && mrr >= 0.90,
+            "Chinese retrieval regression: R@1={r1_pct:.1}%, R@5={r5_pct:.1}%, MRR={mrr:.4}"
+        );
     }
 }

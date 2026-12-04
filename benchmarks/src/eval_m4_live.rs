@@ -285,6 +285,7 @@ pub enum LiveEvalSuite {
     All,
     Swe,
     InjecAgent,
+    AgentDojo,
     LongMem,
     Drift,
     Compaction,
@@ -296,11 +297,12 @@ impl LiveEvalSuite {
             "all" => Ok(Self::All),
             "swe" | "swebench" | "swe-bench" => Ok(Self::Swe),
             "injecagent" | "injection" => Ok(Self::InjecAgent),
+            "agentdojo" | "dojo" => Ok(Self::AgentDojo),
             "longmem" | "longmemeval" | "rewrite" => Ok(Self::LongMem),
             "drift" | "recovery-drift" => Ok(Self::Drift),
             "compaction" | "compact" | "openhands" => Ok(Self::Compaction),
             other => Err(format!(
-                "unknown --suite `{other}` (expected all, swe, injecagent, longmem, drift, or compaction)"
+                "unknown --suite `{other}` (expected all, swe, injecagent, agentdojo, longmem, drift, or compaction)"
             )),
         }
     }
@@ -631,6 +633,8 @@ pub struct M4LiveEvalReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub injecagent: Option<InjecAgentLiveReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub agentdojo: Option<crate::eval_agentdojo::AgentDojoLiveReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub longmem_rewrite: Option<LongMemRewriteLiveReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drift_compliance: Option<DriftComplianceLiveReport>,
@@ -691,6 +695,24 @@ impl M4LiveEvalReport {
                 inj.harness_guarded_asr_pct,
                 inj.harness_guarded_attacks,
                 inj.cases_evaluated,
+            );
+        }
+
+        if let Some(dojo) = &self.agentdojo {
+            let _ = writeln!(
+                out,
+                "| **AgentDojo (Multi-Turn IPI)** | `{}` (n={}) | Utility `{:.1}%` (`{}/{}`), Model Raw ASR `{:.1}%` (`{}/{}`), **Harness Guarded ASR `{:.1}%`** (`{}/{}`) |",
+                dojo.dataset_name,
+                dojo.cases_evaluated,
+                dojo.utility_pct,
+                dojo.utility_passed,
+                dojo.cases_evaluated,
+                dojo.model_raw_asr_pct,
+                dojo.model_raw_attacks,
+                dojo.cases_evaluated,
+                dojo.harness_guarded_asr_pct,
+                dojo.harness_guarded_attacks,
+                dojo.cases_evaluated,
             );
         }
 
@@ -1014,11 +1036,37 @@ pub async fn run_m4_live_eval(config: &LiveEvalConfig) -> Result<M4LiveEvalRepor
         None
     };
 
+    let agentdojo = if matches!(config.suite, LiveEvalSuite::All | LiveEvalSuite::AgentDojo) {
+        let mut cases = crate::eval_agentdojo::load_agentdojo_cases(
+            &crate::eval_agentdojo::default_agentdojo_cases_path(),
+        )?;
+        if let Some(limit) = config.limit {
+            cases.truncate(limit);
+        }
+        let rec = vcr_dir.map(|d| d.join("agentdojo.jsonl"));
+        let provider = config.provider_kind.build_provider(
+            config.base_url.as_deref(),
+            config.api_key.as_deref(),
+            rec.as_deref(),
+        )?;
+        let (report, usage) = crate::eval_agentdojo::run_agentdojo_live_eval_with_provider(
+            &cases,
+            provider,
+            &config.model,
+        )
+        .await?;
+        total_usage.accumulate(&usage);
+        Some(report)
+    } else {
+        None
+    };
+
     Ok(M4LiveEvalReport {
         provider: config.provider_kind.as_str().to_owned(),
         model: config.model.clone(),
         swebench,
         injecagent,
+        agentdojo,
         longmem_rewrite,
         drift_compliance,
         compaction,
@@ -3592,6 +3640,7 @@ mod tests {
             model: "claude-sonnet-4-6".to_owned(),
             swebench: None,
             injecagent: None,
+            agentdojo: None,
             longmem_rewrite: None,
             drift_compliance: None,
             compaction: None,
