@@ -32,6 +32,9 @@ Live-API Mode (--live-api):
   --gt-file <PATH>           Load human-verified OpenHands GT facts JSON (or write extracted GT if absent)
   --extract-gt-only          Only extract & save GT facts to --gt-file for human review (skip scoring)
   --export-for-judge <PATH>  Export numbered transcripts + Fallback/PureLLM/Hybrid summaries JSON for external AI judging
+  --force-compaction-at-iter <N>  Force mid-turn compaction at 1-based SWE iteration N
+  --compactor-model <NAME>   Optional model override for forced mid-turn compaction
+  --instance-ids <CSV>       Comma-separated SWE-bench instance_ids to evaluate
 
 Output Options:
   --json <PATH>              Write machine-readable JSON report
@@ -68,6 +71,9 @@ async fn main() {
     let mut gt_file: Option<PathBuf> = None;
     let mut extract_gt_only = false;
     let mut export_for_judge: Option<PathBuf> = None;
+    let mut force_compaction_at_iter: Option<usize> = None;
+    let mut compactor_model: Option<String> = None;
+    let mut instance_ids: Option<Vec<String>> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -159,6 +165,28 @@ async fn main() {
                 let val = args.next().expect("--export-for-judge requires a path");
                 export_for_judge = Some(PathBuf::from(val));
             }
+            "--force-compaction-at-iter" => {
+                let val = args
+                    .next()
+                    .expect("--force-compaction-at-iter requires an integer");
+                force_compaction_at_iter = Some(
+                    val.parse()
+                        .expect("valid --force-compaction-at-iter integer"),
+                );
+            }
+            "--compactor-model" => {
+                compactor_model = Some(args.next().expect("--compactor-model requires a value"));
+            }
+            "--instance-ids" => {
+                let val = args.next().expect("--instance-ids requires a CSV list");
+                let ids: Vec<String> = val
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect();
+                instance_ids = Some(ids);
+            }
             other => {
                 eprintln!("unknown argument `{other}`\n");
                 print_usage();
@@ -197,6 +225,9 @@ async fn main() {
             gt_file,
             extract_gt_only,
             export_for_judge,
+            force_compaction_at_iter,
+            compactor_model,
+            instance_ids,
             ..Default::default()
         };
         if let Some(probe_path) = constraints_probe {

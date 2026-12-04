@@ -354,6 +354,9 @@ pub struct LiveEvalConfig {
     pub gt_file: Option<PathBuf>,
     pub extract_gt_only: bool,
     pub export_for_judge: Option<PathBuf>,
+    pub force_compaction_at_iter: Option<usize>,
+    pub compactor_model: Option<String>,
+    pub instance_ids: Option<Vec<String>>,
 }
 
 impl Default for LiveEvalConfig {
@@ -380,6 +383,9 @@ impl Default for LiveEvalConfig {
             gt_file: None,
             extract_gt_only: false,
             export_for_judge: None,
+            force_compaction_at_iter: None,
+            compactor_model: None,
+            instance_ids: None,
         }
     }
 }
@@ -450,6 +456,7 @@ pub struct SweBenchCaseResult {
     pub status: SweCaseStatus,
     pub iterations: usize,
     pub patch_bytes: usize,
+    pub compacted: bool,
     pub usage: LiveUsageSummary,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
@@ -470,6 +477,7 @@ pub struct SweBenchLiveReport {
     pub pass_at_1_verifiable_pct: Option<f64>,
     pub pass_at_1_overall_pct: f64,
     pub total_iterations: usize,
+    pub compactions_triggered: usize,
     pub usage: LiveUsageSummary,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub predictions_path: Option<PathBuf>,
@@ -924,6 +932,10 @@ pub async fn run_m4_live_eval(config: &LiveEvalConfig) -> Result<M4LiveEvalRepor
 
     let swebench = if matches!(config.suite, LiveEvalSuite::All | LiveEvalSuite::Swe) {
         let mut instances = load_swebench_instances(&config.swebench_path)?;
+        if let Some(ids) = &config.instance_ids {
+            let allow: HashSet<&str> = ids.iter().map(String::as_str).collect();
+            instances.retain(|inst| allow.contains(inst.instance_id.as_str()));
+        }
         if let Some(limit) = config.limit {
             instances.truncate(limit);
         }
@@ -943,6 +955,8 @@ pub async fn run_m4_live_eval(config: &LiveEvalConfig) -> Result<M4LiveEvalRepor
             &config.repo_cache_dir,
             config.predictions_out.as_deref(),
             None,
+            config.force_compaction_at_iter,
+            config.compactor_model.as_deref(),
         )
         .await?;
         accumulate_summary(&mut total_usage, &report.usage);
@@ -1170,6 +1184,8 @@ pub async fn run_swebench_live_eval_with_provider(
         repo_cache_dir,
         predictions_out,
         local_repo_override,
+        None,
+        None,
     )
     .await
 }
@@ -1188,6 +1204,8 @@ async fn run_swebench_live_eval_with_factory<F>(
     repo_cache_dir: &Path,
     predictions_out: Option<&Path>,
     local_repo_override: Option<&Path>,
+    force_compaction_at_iter: Option<usize>,
+    compactor_model: Option<&str>,
 ) -> Result<SweBenchLiveReport, String>
 where
     F: FnMut(&str) -> Result<Arc<dyn LlmProvider>, String>,
@@ -1210,6 +1228,7 @@ where
     let mut no_patch = 0usize;
     let mut agent_errors = 0usize;
     let mut total_iterations = 0usize;
+    let mut compactions_triggered = 0usize;
 
     for instance in instances {
         let provider = make_provider(&instance.instance_id)?;
@@ -1227,6 +1246,7 @@ where
                 status: SweCaseStatus::AgentError,
                 iterations: 0,
                 patch_bytes: 0,
+                compacted: false,
                 usage: LiveUsageSummary::default(),
                 detail: Some(err),
             });
@@ -1247,8 +1267,29 @@ where
         let mut loop_cfg = LoopConfig::new(model);
         loop_cfg.system = Some(SWE_SYSTEM_PROMPT.to_owned());
         loop_cfg.max_iterations = max_iterations.max(1);
+        loop_cfg.force_compaction_at_iter = force_compaction_at_iter;
 
-        let agent = AgentLoop::new(provider, registry, hooks, loop_cfg);
+        let mut agent = AgentLoop::new(Arc::clone(&provider), registry, hooks, loop_cfg);
+        let gov_opt = force_compaction_at_iter.map(|_| {
+            let summarizer = Arc::new(ResilientCompactionSummarizer::new(
+                Arc::clone(&provider),
+                compactor_model.unwrap_or(model),
+            ));
+            ContextGovernance::new(
+                CompactionConfig {
+                    context_window: 16_000,
+                    watermark_ratio: 0.95,
+                    protected_tail_ratio: 0.08,
+                    min_protected_groups: 2,
+                },
+                SpillConfig::default(),
+                summarizer,
+                None,
+            )
+        });
+        if let Some(gov) = &gov_opt {
+            agent = agent.with_context_governance(gov.clone());
+        }
         let prompt = format!(
             "Repository: `{}` (base commit `{}`)\n\nIssue description:\n{}\n\n\
              Inspect the repository, locate the root cause, and apply a minimal fix.",
@@ -1265,6 +1306,12 @@ where
                 CancellationToken::new(),
             )
             .await;
+        let compacted = gov_opt
+            .as_ref()
+            .is_some_and(|gov| gov.take_last_compaction().is_some());
+        if compacted {
+            compactions_triggered += 1;
+        }
 
         let (iters, turn_usage, turn_err) = match &outcome {
             TurnOutcome::Completed {
@@ -1333,6 +1380,7 @@ where
             status,
             iterations: iters,
             patch_bytes,
+            compacted,
             usage: summarize_usage(model, &turn_usage),
             detail,
         });
@@ -1364,6 +1412,7 @@ where
         pass_at_1_verifiable_pct,
         pass_at_1_overall_pct,
         total_iterations,
+        compactions_triggered,
         usage: summarize_usage(model, &cumulative_usage),
         predictions_path: predictions_out.map(Path::to_path_buf),
         cases,

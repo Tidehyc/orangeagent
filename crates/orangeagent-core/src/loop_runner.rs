@@ -74,6 +74,9 @@ pub struct LoopConfig {
     /// Maximum Unicode scalar values included in [`AgentEvent::ToolCallFinished::output_preview`].
     pub output_preview_chars: usize,
     pub recovery: RecoveryConfig,
+    /// Optional 1-based ReAct iteration at which [`ContextGovernance`] forces a single
+    /// mid-turn compaction (used for continuation Pass@1 A/B benchmarks).
+    pub force_compaction_at_iter: Option<usize>,
 }
 
 impl LoopConfig {
@@ -86,6 +89,7 @@ impl LoopConfig {
             temperature: None,
             output_preview_chars: 200,
             recovery: RecoveryConfig::default(),
+            force_compaction_at_iter: None,
         }
     }
 }
@@ -490,13 +494,14 @@ impl AgentLoop {
         let tools = self.registry.definitions();
         if let Some(gov) = &self.context_governance {
             let last_input = (total_usage.input_tokens > 0).then_some(total_usage.input_tokens);
+            let force_compaction = self.config.force_compaction_at_iter == Some(iterations);
             if let Some(record) = gov
                 .maybe_compact(
                     self.config.system.as_deref(),
                     &tools,
                     messages,
                     last_input,
-                    false,
+                    force_compaction,
                     cancel.clone(),
                 )
                 .await
