@@ -11,7 +11,7 @@ use orangeagent_core::{
     AgentLoop, CompositeHook, ConcurrencyMode, LoopConfig, SteerQueue, Tool, ToolContext,
     ToolOutput, ToolRegistry, TurnOutcome,
 };
-use orangeagent_harness::{ReadTool, WorkspaceContext};
+use orangeagent_harness::{GlobTool, GrepTool, ReadTool, WorkspaceContext};
 use orangeagent_sandbox::{OsSandbox, SandboxCommand, SandboxPolicy, TerminationReason};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -29,14 +29,13 @@ pub struct ToolsIoBenchReport {
     pub surviving_orphans: usize,
 }
 
-struct ModeOverrideReadTool {
-    inner: ReadTool,
+struct ModeOverrideTool {
+    inner: Arc<dyn Tool>,
     mode: ConcurrencyMode,
-    simulated_io_delay: Duration,
 }
 
 #[async_trait]
-impl Tool for ModeOverrideReadTool {
+impl Tool for ModeOverrideTool {
     fn name(&self) -> &str {
         self.inner.name()
     }
@@ -54,47 +53,86 @@ impl Tool for ModeOverrideReadTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
-        tokio::time::sleep(self.simulated_io_delay).await;
         self.inner.execute(args, ctx).await
     }
 }
 
-/// Benchmark sequential vs 8-way `ReadOnlyParallel` `ReadTool` dispatch through `AgentLoop`,
-/// plus 3 real Linux `OsSandbox` runaway `SIGTERM`-trapping `PGID` kill cycles.
+/// Benchmark sequential vs `ReadOnlyParallel` real filesystem I/O (`read` + `grep` + `glob`)
+/// dispatched through `AgentLoop` (zero artificial `sleep`), plus 3 real Linux `OsSandbox`
+/// runaway `SIGTERM`-trapping `PGID` kill cycles.
 #[allow(clippy::cast_precision_loss)]
 pub async fn run_tools_io_bench(helper_binary: Option<&Path>) -> ToolsIoBenchReport {
     let dir = tempfile::tempdir().expect("tempdir");
     let ws_path = dir.path().join("ws");
-    std::fs::create_dir_all(&ws_path).expect("mkdir ws");
+    std::fs::create_dir_all(ws_path.join("src")).expect("mkdir ws/src");
 
-    let file_count = 8usize;
-    let mut tool_calls = Vec::with_capacity(file_count);
-    for i in 0..file_count {
-        let rel = format!("file_{i}.rs");
+    // Seed a realistic 120-file repository (~8 KB each) so `read`, `grep`, and `glob`
+    // exercise real OS directory traversal, metadata stat, and file-read syscalls.
+    let total_files = 120usize;
+    let body_padding =
+        "// padding line for realistic source file size in I/O benchmark\n".repeat(120);
+    for i in 0..total_files {
+        let rel = format!("src/mod_{i:03}.rs");
+        let marker = if i % 10 == 0 {
+            "pub fn target_dispatch_hook() -> usize { 42 }\n"
+        } else {
+            "pub fn helper_noop() -> usize { 0 }\n"
+        };
         std::fs::write(
             ws_path.join(&rel),
-            format!("pub const F{i}: usize = {i};\n"),
+            format!("pub const MOD_ID_{i}: usize = {i};\n{marker}{body_padding}"),
         )
         .expect("seed file");
+    }
+
+    let mut tool_calls = Vec::with_capacity(16);
+    for i in 0..8usize {
+        let rel = format!("src/mod_{:03}.rs", i * 15);
         tool_calls.push(ContentBlock::ToolCall {
-            id: format!("call_{i}"),
+            id: format!("read_{i}"),
             name: "read".to_owned(),
             arguments: json!({ "path": rel }),
         });
     }
+    for (idx, pat) in [
+        "target_dispatch_hook",
+        "MOD_ID_0",
+        "helper_noop",
+        "MOD_ID_1",
+    ]
+    .iter()
+    .enumerate()
+    {
+        tool_calls.push(ContentBlock::ToolCall {
+            id: format!("grep_{idx}"),
+            name: "grep".to_owned(),
+            arguments: json!({ "pattern": pat }),
+        });
+    }
+    for (idx, pat) in ["src/*.rs", "src/mod_0*.rs", "src/mod_1*.rs", "**/*.rs"]
+        .iter()
+        .enumerate()
+    {
+        tool_calls.push(ContentBlock::ToolCall {
+            id: format!("glob_{idx}"),
+            name: "glob".to_owned(),
+            arguments: json!({ "pattern": pat }),
+        });
+    }
 
     let ws_ctx = WorkspaceContext::new(&ws_path).expect("ws ctx");
+    // Warm OS page cache once so sequential vs parallel measures scheduling + syscall concurrency.
+    let _ = run_io_batch_turn(&ws_ctx, ConcurrencyMode::ReadOnlyParallel, &tool_calls).await;
     let seq_ms =
-        run_eight_reads_turn(&ws_ctx, ConcurrencyMode::ExclusiveSequential, &tool_calls).await;
-    let par_ms =
-        run_eight_reads_turn(&ws_ctx, ConcurrencyMode::ReadOnlyParallel, &tool_calls).await;
+        run_io_batch_turn(&ws_ctx, ConcurrencyMode::ExclusiveSequential, &tool_calls).await;
+    let par_ms = run_io_batch_turn(&ws_ctx, ConcurrencyMode::ReadOnlyParallel, &tool_calls).await;
     let read_speedup = if par_ms > 0.0 { seq_ms / par_ms } else { 0.0 };
 
     let (pgid_kill_runs, pgid_kill_max_ms, surviving_orphans) =
         run_pgid_kill_bench(&ws_path, dir.path(), helper_binary).await;
 
     ToolsIoBenchReport {
-        parallel_file_count: file_count,
+        parallel_file_count: tool_calls.len(),
         sequential_read_ms: seq_ms,
         parallel_read_ms: par_ms,
         read_speedup,
@@ -104,16 +142,23 @@ pub async fn run_tools_io_bench(helper_binary: Option<&Path>) -> ToolsIoBenchRep
     }
 }
 
-async fn run_eight_reads_turn(
+async fn run_io_batch_turn(
     ws_ctx: &WorkspaceContext,
     mode: ConcurrencyMode,
     tool_calls: &[ContentBlock],
 ) -> f64 {
     let mut registry = ToolRegistry::new();
-    registry.register(Arc::new(ModeOverrideReadTool {
-        inner: ReadTool::new(ws_ctx.clone()),
+    registry.register(Arc::new(ModeOverrideTool {
+        inner: Arc::new(ReadTool::new(ws_ctx.clone())),
         mode,
-        simulated_io_delay: Duration::from_millis(12),
+    }));
+    registry.register(Arc::new(ModeOverrideTool {
+        inner: Arc::new(GrepTool::new(ws_ctx.clone())),
+        mode,
+    }));
+    registry.register(Arc::new(ModeOverrideTool {
+        inner: Arc::new(GlobTool::new(ws_ctx.clone())),
+        mode,
     }));
 
     let provider = build_eight_reads_vcr_provider(&registry, tool_calls);
