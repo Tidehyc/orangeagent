@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::sync::Arc;
@@ -76,6 +76,10 @@ pub struct CompactionSummary {
     pub hard_constraints: Vec<String>,
     #[serde(default)]
     pub pending_and_errors: Vec<String>,
+    #[serde(default)]
+    pub inspected_anchors: Vec<String>,
+    #[serde(default)]
+    pub recovered_snippets: Vec<String>,
 }
 
 impl CompactionSummary {
@@ -92,6 +96,35 @@ impl CompactionSummary {
             "Pending & Unresolved Errors",
             &self.pending_and_errors,
         );
+        if !self.inspected_anchors.is_empty() {
+            write_bullet_section(
+                &mut out,
+                "Inspected Files & Line Anchors (Read-Tracker Valid)",
+                &self.inspected_anchors,
+            );
+            let _ = writeln!(
+                out,
+                "Note: In-memory `read_tracker` hashes remain valid across compaction; \
+                 prefer targeted reads or direct edits over redundant full-repo searches.\n"
+            );
+        }
+        if !self.recovered_snippets.is_empty() {
+            out.push_str("## Recovered Recent Read Snippets\n");
+            for snippet in &self.recovered_snippets {
+                if let Some((header, body)) = snippet.split_once('\n') {
+                    out.push_str("- ");
+                    out.push_str(header);
+                    out.push_str("\n```text\n");
+                    out.push_str(body.trim_end());
+                    out.push_str("\n```\n");
+                } else {
+                    out.push_str("- ");
+                    out.push_str(snippet);
+                    out.push('\n');
+                }
+            }
+            out.push('\n');
+        }
         out.trim_end().to_string()
     }
 }
@@ -298,6 +331,8 @@ impl CompactionSummarizer for DeterministicFallbackSummarizer {
         }
 
         let hard_constraints = extract_hard_constraints(prefix_messages);
+        let inspected_anchors = extract_inspected_anchors(prefix_messages);
+        let recovered_snippets = extract_recent_read_snippets(prefix_messages);
 
         Ok(CompactionSummary {
             goal,
@@ -305,6 +340,8 @@ impl CompactionSummarizer for DeterministicFallbackSummarizer {
             key_decisions: decisions,
             hard_constraints,
             pending_and_errors: errors,
+            inspected_anchors,
+            recovered_snippets,
         })
     }
 }
@@ -420,7 +457,7 @@ impl CompactionSummarizer for ResilientCompactionSummarizer {
             .await
         {
             Ok(mut summary) if !summary.goal.trim().is_empty() => {
-                merge_deterministic_modified_files(&mut summary, prefix_messages);
+                merge_deterministic_compaction_artifacts(&mut summary, prefix_messages);
                 Ok(summary)
             }
             Ok(_) | Err(_) => self.fallback.summarize(prefix_messages, cancel).await,
@@ -440,6 +477,7 @@ pub struct CompactionRecord {
 
 /// Result of evaluating [`compact_if_needed`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum CompactionOutcome {
     /// Below high watermark — zero mutation pass-through preserving 100% of Prompt Cache.
     PassThrough { estimated_tokens: u64 },
@@ -469,6 +507,30 @@ pub async fn compact_if_needed(
         return Ok(CompactionOutcome::PassThrough {
             estimated_tokens: effective_tokens,
         });
+    }
+
+    if !force
+        && let Some((micro, compacted_count, kept_count)) = micro_compact_messages(messages, 3)
+        && validate_tool_call_closure(&micro).is_ok()
+    {
+        let tokens_after = system_and_tools_tokens.saturating_add(estimate_messages_tokens(&micro));
+        if tokens_after < config.high_watermark_tokens() {
+            return Ok(CompactionOutcome::Compacted {
+                messages: micro,
+                record: CompactionRecord {
+                    summary: CompactionSummary {
+                        goal:
+                            "Micro-compacted stale tool outputs while preserving ToolCall history"
+                                .to_owned(),
+                        ..Default::default()
+                    },
+                    compacted_message_count: compacted_count,
+                    kept_message_count: kept_count,
+                    tokens_before: effective_tokens,
+                    tokens_after,
+                },
+            });
+        }
     }
 
     let Some(split_idx) = find_atomic_split_index(
@@ -548,6 +610,273 @@ fn extract_modified_files(prefix_messages: &[Message]) -> Vec<String> {
         }
     }
     files
+}
+
+/// Zero-API Level-1 observation masking: keep the latest `keep_recent_groups` atomic
+/// turns verbatim and fold oversized (`>240` bytes) `ToolResult` payloads in older groups
+/// into compact metadata placeholders while preserving every `ToolCall` skeleton.
+pub fn micro_compact_messages(
+    messages: &[Message],
+    keep_recent_groups: usize,
+) -> Option<(Vec<Message>, usize, usize)> {
+    let groups = partition_atomic_groups(messages);
+    let keep = keep_recent_groups.max(1);
+    if groups.len() <= keep {
+        return None;
+    }
+
+    let split_group = groups.len() - keep;
+    let prefix_end = groups[split_group].start;
+    let prefix = &messages[..prefix_end];
+    let kept_tail = &messages[prefix_end..];
+
+    let mut call_meta: HashMap<&str, (&str, String)> = HashMap::new();
+    for msg in prefix {
+        for block in &msg.content {
+            if let ContentBlock::ToolCall {
+                id,
+                name,
+                arguments,
+            } = block
+            {
+                let hint = arguments
+                    .get("path")
+                    .or_else(|| arguments.get("file_path"))
+                    .or_else(|| arguments.get("pattern"))
+                    .or_else(|| arguments.get("command"))
+                    .and_then(|v| v.as_str())
+                    .map_or_default(|s| format!("({})", truncate_inline(s, 80)));
+                call_meta.insert(id.as_str(), (name.as_str(), hint));
+            }
+        }
+    }
+
+    let mut changed = false;
+    let mut compacted = Vec::with_capacity(messages.len());
+    for msg in prefix {
+        let mut cloned = msg.clone();
+        for block in &mut cloned.content {
+            if let ContentBlock::ToolResult {
+                tool_call_id,
+                content,
+                is_error,
+            } = block
+                && content.len() > 240
+            {
+                let (tool_name, hint) = call_meta
+                    .get(tool_call_id.as_str())
+                    .map_or(("tool", ""), |(n, h)| (*n, h.as_str()));
+                let bytes = content.len();
+                *content = format!(
+                    "[micro-compacted {tool_name}{hint}: {bytes} bytes omitted, err={is_error}]"
+                );
+                changed = true;
+            }
+        }
+        compacted.push(cloned);
+    }
+    compacted.extend(kept_tail.iter().cloned());
+
+    changed.then_some((compacted, prefix.len(), kept_tail.len()))
+}
+
+fn extract_inspected_anchors(prefix_messages: &[Message]) -> Vec<String> {
+    let failed_call_ids: HashSet<&str> = prefix_messages
+        .iter()
+        .flat_map(|msg| msg.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_call_id,
+                is_error: true,
+                ..
+            } => Some(tool_call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    let mut anchors = Vec::new();
+    let mut seen = HashSet::new();
+    for msg in prefix_messages {
+        for block in &msg.content {
+            let ContentBlock::ToolCall {
+                id,
+                name,
+                arguments,
+            } = block
+            else {
+                continue;
+            };
+            if failed_call_ids.contains(id.as_str()) {
+                continue;
+            }
+            let entry = match name.as_str() {
+                "read" => {
+                    let Some(path) = arguments
+                        .get("path")
+                        .or_else(|| arguments.get("file_path"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                    else {
+                        continue;
+                    };
+                    let offset = arguments.get("offset").and_then(serde_json::Value::as_u64);
+                    let limit = arguments.get("limit").and_then(serde_json::Value::as_u64);
+                    match (offset, limit) {
+                        (Some(off), Some(lim)) if lim > 0 => {
+                            format!(
+                                "read:{path}:{off}-{}",
+                                off.saturating_add(lim).saturating_sub(1)
+                            )
+                        }
+                        (Some(off), _) => format!("read:{path}:{off}+"),
+                        _ => format!("read:{path}"),
+                    }
+                }
+                "grep" => {
+                    let Some(pattern) = arguments
+                        .get("pattern")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                    else {
+                        continue;
+                    };
+                    let scope = arguments
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty());
+                    match scope {
+                        Some(p) => format!("grep:`{}` in {p}", truncate_inline(pattern, 48)),
+                        None => format!("grep:`{}`", truncate_inline(pattern, 48)),
+                    }
+                }
+                "glob" => {
+                    let Some(pattern) = arguments
+                        .get("pattern")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                    else {
+                        continue;
+                    };
+                    format!("glob:`{}`", truncate_inline(pattern, 48))
+                }
+                _ => continue,
+            };
+            if seen.insert(entry.clone()) {
+                anchors.push(entry);
+            }
+        }
+    }
+    if anchors.len() > 12 {
+        anchors = anchors.split_off(anchors.len() - 12);
+    }
+    anchors
+}
+
+fn extract_recent_read_snippets(prefix_messages: &[Message]) -> Vec<String> {
+    let mut ok_results: HashMap<&str, &str> = HashMap::new();
+    for msg in prefix_messages {
+        for block in &msg.content {
+            if let ContentBlock::ToolResult {
+                tool_call_id,
+                content,
+                is_error: false,
+            } = block
+                && !content.trim().is_empty()
+            {
+                ok_results.insert(tool_call_id.as_str(), content.as_str());
+            }
+        }
+    }
+
+    let mut snippets = Vec::new();
+    let mut seen_paths = HashSet::new();
+    for msg in prefix_messages.iter().rev() {
+        for block in msg.content.iter().rev() {
+            if let ContentBlock::ToolCall {
+                id,
+                name,
+                arguments,
+            } = block
+                && name == "read"
+                && let Some(path) = arguments
+                    .get("path")
+                    .or_else(|| arguments.get("file_path"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                && let Some(content) = ok_results.get(id.as_str())
+                && seen_paths.insert(path.to_string())
+            {
+                let off = arguments
+                    .get("offset")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(1);
+                snippets.push(format!(
+                    "[{path}:{off}]\n{}",
+                    truncate_multiline_code(content, 24, 900)
+                ));
+                if snippets.len() >= 2 {
+                    snippets.reverse();
+                    return snippets;
+                }
+            }
+        }
+    }
+    snippets.reverse();
+    snippets
+}
+
+fn truncate_multiline_code(text: &str, max_lines: usize, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut truncated = false;
+
+    for (lines_taken, line) in text.lines().enumerate() {
+        if lines_taken >= max_lines {
+            truncated = true;
+            break;
+        }
+        let sep_chars = usize::from(!out.is_empty());
+        if out.chars().count() + line.chars().count() + sep_chars > max_chars {
+            if out.is_empty() {
+                out.extend(line.chars().take(max_chars));
+            }
+            truncated = true;
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+
+    if truncated {
+        out.push_str("\n... (truncated)");
+    }
+    out
+}
+
+/// Merge all deterministic compaction artifacts (`modified_files`, `inspected_anchors`,
+/// and `recovered_snippets`) from `prefix_messages` into `summary`.
+pub fn merge_deterministic_compaction_artifacts(
+    summary: &mut CompactionSummary,
+    prefix_messages: &[Message],
+) {
+    merge_deterministic_modified_files(summary, prefix_messages);
+
+    let mut seen_anchors: HashSet<String> = summary.inspected_anchors.iter().cloned().collect();
+    for anchor in extract_inspected_anchors(prefix_messages) {
+        if seen_anchors.insert(anchor.clone()) {
+            summary.inspected_anchors.push(anchor);
+        }
+    }
+
+    if summary.recovered_snippets.is_empty() {
+        summary.recovered_snippets = extract_recent_read_snippets(prefix_messages);
+    }
 }
 
 /// Merge deterministically extracted edited/created file paths from `prefix_messages` into
@@ -659,6 +988,8 @@ fn parse_summary_with_flag(raw: &str) -> (CompactionSummary, bool) {
         key_decisions: Vec::new(),
         hard_constraints: Vec::new(),
         pending_and_errors: Vec::new(),
+        inspected_anchors: Vec::new(),
+        recovered_snippets: Vec::new(),
     };
     (summary, false)
 }
@@ -1018,6 +1349,8 @@ mod tests {
             key_decisions: vec!["Adjust boundary slice".into()],
             hard_constraints: Vec::new(),
             pending_and_errors: vec![],
+            inspected_anchors: Vec::new(),
+            recovered_snippets: Vec::new(),
         };
 
         merge_deterministic_modified_files(&mut summary, &prefix);
@@ -1146,5 +1479,110 @@ mod tests {
         assert!(md.contains("## Hard Constraints"));
         assert!(md.contains("MUST NOT modify lines 42-58 of src/auth.rs"));
         assert!(md.contains("timeout_secs = 30"));
+    }
+
+    #[tokio::test]
+    async fn micro_compact_folds_stale_tool_results_below_watermark_without_llm_call() {
+        let mut history = Vec::new();
+        for i in 1..=5 {
+            let call_id = format!("c_{i}");
+            let big_body = format!("line_{i}: {}", "x".repeat(480));
+            history.push(Message::user(format!("inspect file {i}")));
+            history.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolCall {
+                    id: call_id.clone(),
+                    name: "read".to_owned(),
+                    arguments: json!({"path": format!("src/mod_{i}.rs"), "offset": 10, "limit": 40}),
+                }],
+            });
+            history.push(Message::tool_result(call_id, big_body, false));
+        }
+
+        let full_tokens = estimate_messages_tokens(&history);
+        let cfg = CompactionConfig {
+            context_window: full_tokens,
+            watermark_ratio: 0.90,
+            protected_tail_ratio: 0.25,
+            min_protected_groups: 1,
+        };
+        let vcr = Arc::new(VcrProvider::from_interactions(
+            ProviderFamily::OpenAiChat,
+            vec![],
+            false,
+        ));
+        let llm = LlmCompactionSummarizer::new(vcr, "mock-model");
+        let outcome = compact_if_needed(
+            &history,
+            0,
+            None,
+            false,
+            &cfg,
+            &llm,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("micro_compact succeeds with 0 LLM calls");
+
+        let CompactionOutcome::Compacted { messages, record } = outcome else {
+            panic!("expected micro-compaction");
+        };
+        assert!(record.tokens_after < record.tokens_before);
+        assert!(validate_tool_call_closure(&messages).is_ok());
+        let folded = match &messages[2].content[0] {
+            ContentBlock::ToolResult { content, .. } => content.as_str(),
+            other => panic!("expected ToolResult, got {other:?}"),
+        };
+        assert!(folded.contains("[micro-compacted read(src/mod_1.rs)"));
+        let kept_last = match &messages.last().expect("last").content[0] {
+            ContentBlock::ToolResult { content, .. } => content.as_str(),
+            other => panic!("expected ToolResult, got {other:?}"),
+        };
+        assert!(kept_last.contains("line_5:"));
+    }
+
+    #[test]
+    fn merge_deterministic_compaction_artifacts_extracts_inspected_anchors_and_snippets() {
+        let prefix = vec![
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::ToolCall {
+                        id: "r1".into(),
+                        name: "read".into(),
+                        arguments: json!({"path": "lib/axes.py", "offset": 6660, "limit": 60}),
+                    },
+                    ContentBlock::ToolCall {
+                        id: "g1".into(),
+                        name: "grep".into(),
+                        arguments: json!({"pattern": "hist_kwargs", "path": "lib/"}),
+                    },
+                ],
+            },
+            Message::tool_result(
+                "r1",
+                "6686: if density and not stacked:\n6687: hist_kwargs = dict(density=density)",
+                false,
+            ),
+            Message::tool_result("g1", "lib/axes.py:6686", false),
+        ];
+        let mut summary = CompactionSummary {
+            goal: "Fix hist density".into(),
+            ..Default::default()
+        };
+        merge_deterministic_compaction_artifacts(&mut summary, &prefix);
+        assert_eq!(
+            summary.inspected_anchors,
+            vec!["read:lib/axes.py:6660-6719", "grep:`hist_kwargs` in lib/"]
+        );
+        assert_eq!(summary.recovered_snippets.len(), 1);
+        assert!(summary.recovered_snippets[0].contains("[lib/axes.py:6660]\n"));
+        assert!(summary.recovered_snippets[0].contains(
+            "6686: if density and not stacked:\n6687: hist_kwargs = dict(density=density)"
+        ));
+        let md = summary.render_markdown();
+        assert!(md.contains("## Inspected Files & Line Anchors (Read-Tracker Valid)"));
+        assert!(md.contains("## Recovered Recent Read Snippets"));
+        assert!(md.contains("```text\n"));
     }
 }
