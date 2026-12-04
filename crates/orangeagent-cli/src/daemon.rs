@@ -24,8 +24,8 @@ use orangeagent_spine::transport::{
     SessionSnapshot, SessionSummary, SubmitTurnRequest, SubmitTurnResponse, serve_acp_stdio,
 };
 use orangeagent_spine::{
-    JsonlSessionStore, MemorySearchTool, SchedulerConfig, SpineScheduler, SqliteSessionIndex,
-    TurnContext, TurnExecutor, TurnRequest,
+    JsonlSessionStore, MemorySearchTool, PoolConfig, SchedulerConfig, SpineScheduler,
+    SqliteSessionIndex, TurnContext, TurnExecutor, TurnRequest,
 };
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -249,7 +249,15 @@ impl TurnExecutor for DaemonTurnExecutor {
             self.runtime.os_sandbox.clone(),
         );
         if let Some(index) = &self.runtime.memory_index {
-            registry.register(Arc::new(MemorySearchTool::new(Arc::clone(index))));
+            let rewrite_model = self
+                .runtime
+                .explore_model
+                .as_deref()
+                .unwrap_or(&self.runtime.model);
+            registry.register(Arc::new(
+                MemorySearchTool::new(Arc::clone(index))
+                    .with_hybrid_rewrite(Arc::clone(&self.runtime.provider), rewrite_model),
+            ));
         }
         if let Some(mcp) = &self.runtime.mcp_manager {
             let _ = register_mcp_tools(&mut registry, Arc::clone(mcp), DEFAULT_MCP_LAZY_THRESHOLD);
@@ -414,10 +422,21 @@ struct BackendInitParams<'a> {
     vcr_replay: Option<&'a std::path::Path>,
     vcr_record: Option<&'a std::path::Path>,
     vcr_strict_hash: bool,
+    pools: PoolConfig,
 }
 
 impl CliDaemonBackend {
     pub async fn from_serve_args(args: &ServeArgs) -> Result<Arc<Self>, String> {
+        let mut pools = PoolConfig::server_default();
+        if let Some(user) = args.user_concurrency {
+            pools.user_concurrency = user.max(1);
+        }
+        if let Some(system) = args.system_concurrency {
+            pools.system_concurrency = system.max(1);
+        }
+        if let Some(shared) = args.shared_concurrency {
+            pools.shared_concurrency = shared;
+        }
         Self::from_init_params(BackendInitParams {
             workspace: &args.workspace,
             model: &args.model,
@@ -432,6 +451,7 @@ impl CliDaemonBackend {
             vcr_replay: args.vcr_replay.as_deref(),
             vcr_record: args.vcr_record.as_deref(),
             vcr_strict_hash: args.vcr_strict_hash,
+            pools,
         })
         .await
     }
@@ -451,6 +471,7 @@ impl CliDaemonBackend {
             vcr_replay: args.vcr_replay.as_deref(),
             vcr_record: args.vcr_record.as_deref(),
             vcr_strict_hash: args.vcr_strict_hash,
+            pools: PoolConfig::default(),
         })
         .await
     }
@@ -503,7 +524,13 @@ impl CliDaemonBackend {
         let executor = Arc::new(DaemonTurnExecutor {
             runtime: Arc::clone(&runtime),
         });
-        let scheduler = SpineScheduler::new(executor, SchedulerConfig::default());
+        let scheduler = SpineScheduler::new(
+            executor,
+            SchedulerConfig {
+                pools: params.pools,
+                ..SchedulerConfig::server_default()
+            },
+        );
 
         Ok(Arc::new(Self {
             runtime,
@@ -894,11 +921,18 @@ mod tests {
             vcr_replay: Some(cassette_path),
             vcr_record: None,
             vcr_strict_hash: false,
+            user_concurrency: None,
+            system_concurrency: None,
+            shared_concurrency: None,
         };
 
         let backend = CliDaemonBackend::from_serve_args(&args)
             .await
             .expect("build backend");
+        let pool_stats = backend.scheduler.pool_stats();
+        assert_eq!(pool_stats.user_capacity, 6);
+        assert_eq!(pool_stats.system_capacity, 2);
+        assert_eq!(pool_stats.shared_capacity, 2);
         let handle = DaemonServer::start(
             backend.clone(),
             DaemonConfig {

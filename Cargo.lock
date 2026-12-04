@@ -1444,6 +1444,7 @@ name = "orangeagent-spine"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures",
  "orangeagent-ai",
  "orangeagent-core",
  "rusqlite",

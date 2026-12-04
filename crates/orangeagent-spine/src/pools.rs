@@ -38,6 +38,14 @@ impl PoolConfig {
             shared_concurrency,
         }
     }
+
+    /// Construct the recommended elastic server/daemon default (`6 + 2 + 2`).
+    ///
+    /// Preserves 6 guaranteed foreground user slots while allowing background
+    /// `Cron`/`Subagent` bursts to spill into 2 elastic shared slots.
+    pub const fn server_default() -> Self {
+        Self::elastic(6, 2, 2)
+    }
 }
 
 impl Default for PoolConfig {
@@ -260,5 +268,12 @@ mod tests {
         assert_eq!(after.user_in_flight, 0);
         assert_eq!(after.system_in_flight, 0);
         assert_eq!(after.shared_in_flight, 0);
+    }
+
+    #[test]
+    fn server_default_uses_elastic_6_2_2_layout() {
+        let cfg = PoolConfig::server_default();
+        assert_eq!(cfg, PoolConfig::elastic(6, 2, 2));
+        assert_ne!(cfg, PoolConfig::default());
     }
 }

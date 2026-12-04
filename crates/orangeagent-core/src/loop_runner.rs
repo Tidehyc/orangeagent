@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -223,6 +223,7 @@ impl AgentLoop {
         let mut total_usage = TokenUsage::default();
         let mut iterations = 0usize;
         let mut recovery = RecoveryState::new(self.config.recovery);
+        let mut consecutive_tool_failures: HashMap<String, usize> = HashMap::new();
 
         emit(
             events,
@@ -275,6 +276,7 @@ impl AgentLoop {
                     messages,
                     steer,
                     &mut recovery,
+                    &mut consecutive_tool_failures,
                     &mut total_usage,
                     events,
                     &cancel,
@@ -308,6 +310,7 @@ impl AgentLoop {
         messages: &mut Vec<Message>,
         steer: &SteerQueue,
         recovery: &mut RecoveryState,
+        consecutive_tool_failures: &mut HashMap<String, usize>,
         total_usage: &mut TokenUsage,
         events: Option<&EventSink>,
         cancel: &CancellationToken,
@@ -355,6 +358,7 @@ impl AgentLoop {
                 turn_id,
                 prepared,
                 messages,
+                consecutive_tool_failures,
                 events,
                 cancel,
                 iterations,
@@ -651,11 +655,13 @@ impl AgentLoop {
         turn_id: &str,
         calls: Vec<PreparedToolCall>,
         messages: &mut Vec<Message>,
+        consecutive_tool_failures: &mut HashMap<String, usize>,
         events: Option<&EventSink>,
         cancel: &CancellationToken,
         iterations: usize,
         total_usage: TokenUsage,
     ) -> Option<TurnOutcome> {
+        let mut tool_outcomes: Vec<(String, bool)> = Vec::new();
         for batch in partition_tool_batches(calls, &self.registry) {
             if cancel.is_cancelled() {
                 return Some(TurnOutcome::Interrupted {
@@ -673,7 +679,12 @@ impl AgentLoop {
                     let results = join_all(futures).await;
                     for result in results {
                         match result {
-                            SingleToolOutcome::Completed { call_id, output } => {
+                            SingleToolOutcome::Completed {
+                                call_id,
+                                name,
+                                output,
+                            } => {
+                                tool_outcomes.push((name, output.is_error));
                                 let content = match &self.context_governance {
                                     Some(gov) => {
                                         gov.maybe_spill(turn_id, &call_id, output.content).await
@@ -698,7 +709,12 @@ impl AgentLoop {
                 }
                 ToolBatch::Sequential(call) => {
                     match self.run_single_tool(turn_id, call, events, cancel).await {
-                        SingleToolOutcome::Completed { call_id, output } => {
+                        SingleToolOutcome::Completed {
+                            call_id,
+                            name,
+                            output,
+                        } => {
+                            tool_outcomes.push((name, output.is_error));
                             let content = match &self.context_governance {
                                 Some(gov) => {
                                     gov.maybe_spill(turn_id, &call_id, output.content).await
@@ -718,6 +734,8 @@ impl AgentLoop {
                 }
             }
         }
+
+        record_tool_circuit_breaker(&tool_outcomes, consecutive_tool_failures, messages, events);
 
         None
     }
@@ -823,12 +841,16 @@ impl AgentLoop {
             events,
             AgentEvent::ToolCallFinished {
                 call_id: call_id.clone(),
-                name,
+                name: name.clone(),
                 is_error: output.is_error,
                 output_preview: truncate_preview(&output.content, self.config.output_preview_chars),
             },
         );
-        SingleToolOutcome::Completed { call_id, output }
+        SingleToolOutcome::Completed {
+            call_id,
+            name,
+            output,
+        }
     }
 
     async fn finish_turn(
@@ -898,13 +920,56 @@ struct PreparedToolCall {
     malformed_error: Option<String>,
 }
 
+fn record_tool_circuit_breaker(
+    tool_outcomes: &[(String, bool)],
+    consecutive_tool_failures: &mut HashMap<String, usize>,
+    messages: &mut Vec<Message>,
+    events: Option<&EventSink>,
+) {
+    const TOOL_CIRCUIT_BREAKER_THRESHOLD: usize = 3;
+    for (tool_name, is_error) in tool_outcomes {
+        if !is_error {
+            consecutive_tool_failures.remove(tool_name);
+            continue;
+        }
+        let count = consecutive_tool_failures
+            .entry(tool_name.clone())
+            .or_insert(0);
+        *count += 1;
+        if *count >= TOOL_CIRCUIT_BREAKER_THRESHOLD {
+            let attempt = *count;
+            *count = 0;
+            emit(
+                events,
+                AgentEvent::RecoveryTriggered {
+                    attempt,
+                    reason: format!("tool `{tool_name}` failed {attempt} consecutive times"),
+                },
+            );
+            let guidance = if tool_name == "edit" {
+                "Tool circuit breaker: `edit` failed 3 consecutive times. Stop retrying `edit` with the same assumptions — first call `read` to inspect the exact current file content, or use `write` to rewrite the file cleanly."
+                    .to_owned()
+            } else {
+                format!(
+                    "Tool circuit breaker: `{tool_name}` failed 3 consecutive times. Stop repeating the failing call; inspect the error, verify inputs with read-only tools (`read`/`glob`/`grep`), or switch approach."
+                )
+            };
+            messages.push(Message::user(guidance));
+        }
+    }
+}
+
 enum ToolBatch {
     Parallel(Vec<PreparedToolCall>),
     Sequential(PreparedToolCall),
 }
 
 enum SingleToolOutcome {
-    Completed { call_id: String, output: ToolOutput },
+    Completed {
+        call_id: String,
+        name: String,
+        output: ToolOutput,
+    },
     ShortCircuit(String),
 }
 
@@ -1751,5 +1816,86 @@ mod tests {
             TurnOutcome::Completed { ref final_text, .. } if final_text.contains("Recovered")
         ));
         assert!(gov.take_last_compaction().is_some());
+    }
+
+    struct AlwaysFailEditTool;
+
+    #[async_trait::async_trait]
+    impl Tool for AlwaysFailEditTool {
+        fn name(&self) -> &str {
+            "edit"
+        }
+
+        fn description(&self) -> &str {
+            "failing edit mock"
+        }
+
+        fn parameters_schema(&self) -> Value {
+            json!({ "type": "object" })
+        }
+
+        fn concurrency_mode(&self) -> ConcurrencyMode {
+            ConcurrencyMode::ExclusiveSequential
+        }
+
+        async fn execute(&self, _args: Value, _ctx: &ToolContext) -> ToolOutput {
+            ToolOutput::error("missing old_text")
+        }
+    }
+
+    #[tokio::test]
+    async fn consecutive_tool_failures_inject_circuit_breaker_guidance() {
+        let mut turns = Vec::new();
+        for idx in 1..=3 {
+            turns.push(vec![
+                StreamEvent::ToolCallStart {
+                    index: 0,
+                    id: format!("e{idx}"),
+                    name: "edit".into(),
+                },
+                StreamEvent::ToolCallArgsDelta {
+                    index: 0,
+                    json_fragment: "{}".into(),
+                },
+                StreamEvent::Done {
+                    reason: FinishReason::ToolCalls,
+                },
+            ]);
+        }
+        turns.push(vec![
+            StreamEvent::TextDelta {
+                text: "Switched to read.".into(),
+            },
+            StreamEvent::Done {
+                reason: FinishReason::Stop,
+            },
+        ]);
+
+        let provider = replay_provider(turns);
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(AlwaysFailEditTool));
+        let agent = AgentLoop::new(
+            provider,
+            registry,
+            CompositeHook::new(),
+            LoopConfig::new("mock-model"),
+        );
+
+        let mut messages = vec![Message::user("fix file")];
+        let outcome = agent
+            .run_turn(
+                "turn_cb",
+                &mut messages,
+                &SteerQueue::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        assert!(messages.iter().any(|m| {
+            m.role == orangeagent_ai::Role::User
+                && m.text_content()
+                    .contains("Tool circuit breaker: `edit` failed 3 consecutive times")
+        }));
     }
 }

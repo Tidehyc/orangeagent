@@ -87,7 +87,11 @@ where
 
     let memory_index = open_optional_memory_index(&data_dir);
     if let Some(index) = &memory_index {
-        registry.register(Arc::new(MemorySearchTool::new(Arc::clone(index))));
+        let rewrite_model = args.explore_model.as_deref().unwrap_or(&args.model);
+        registry.register(Arc::new(
+            MemorySearchTool::new(Arc::clone(index))
+                .with_hybrid_rewrite(Arc::clone(&provider), rewrite_model),
+        ));
     }
 
     let mcp_manager = setup_run_mcp(workspace.root(), &data_dir, &mut registry, &mut stderr).await;

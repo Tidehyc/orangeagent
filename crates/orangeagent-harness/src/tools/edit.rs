@@ -56,7 +56,7 @@ impl Tool for EditTool {
     }
 
     fn description(&self) -> &str {
-        "Atomically apply one or more search-and-replace hunks to an existing workspace file and return a unified diff."
+        "Atomically replace `old_text` with `new_text` in an existing workspace file (after `read`) and return a unified diff."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -69,31 +69,19 @@ impl Tool for EditTool {
                 },
                 "old_text": {
                     "type": "string",
-                    "description": "Shorthand single-hunk text to find (mutually exclusive with `edits`)."
+                    "description": "Exact existing text in the file to find and replace."
                 },
                 "new_text": {
                     "type": "string",
-                    "description": "Shorthand single-hunk replacement text (used with `old_text`)."
+                    "description": "Replacement text."
                 },
                 "replace_all": {
                     "type": "boolean",
-                    "description": "Replace every occurrence for the shorthand single hunk (default: false)."
-                },
-                "edits": {
-                    "type": "array",
-                    "description": "Ordered list of atomic hunks; all hunks must match or no changes are written.",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "old_text": { "type": "string" },
-                            "new_text": { "type": "string" },
-                            "replace_all": { "type": "boolean" }
-                        },
-                        "required": ["old_text", "new_text"]
-                    }
+                    "description": "Replace every occurrence of `old_text` (default: false)."
                 }
             },
-            "required": ["path"]
+            "required": ["path", "old_text", "new_text"],
+            "additionalProperties": false
         })
     }
 
@@ -108,7 +96,11 @@ impl Tool for EditTool {
 
         let parsed: EditArgs = match serde_json::from_value(args) {
             Ok(v) => v,
-            Err(err) => return ToolOutput::error(format!("invalid arguments for `edit`: {err}")),
+            Err(err) => {
+                return ToolOutput::error(format!(
+                    "invalid arguments for `edit`: {err}. Required JSON: {{\"path\": \"...\", \"old_text\": \"...\", \"new_text\": \"...\"}}"
+                ));
+            }
         };
 
         let (raw_path, hunks) = match resolve_hunks(parsed) {
@@ -564,5 +556,17 @@ mod tests {
                 "        let x = 10;\n          let nested = x + 1;\n        let y = 20;\n"
             )
         );
+    }
+
+    #[test]
+    fn edit_schema_is_single_required_flat_shape() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = WorkspaceContext::new(dir.path()).expect("ws");
+        let schema = EditTool::new(ws).parameters_schema();
+        let required = schema["required"].as_array().expect("required array");
+        let req_names: Vec<&str> = required.iter().filter_map(Value::as_str).collect();
+        assert_eq!(req_names, vec!["path", "old_text", "new_text"]);
+        assert!(schema["properties"].get("edits").is_none());
+        assert_eq!(schema["additionalProperties"], json!(false));
     }
 }

@@ -624,6 +624,7 @@ async fn await_turn(
     handle.await
 }
 
+#[allow(clippy::too_many_lines)]
 fn spawn_turn_task(
     ctx: &EventLoopCtx,
     mut messages: Vec<Message>,
@@ -660,7 +661,11 @@ fn spawn_turn_task(
         let mut registry = ToolRegistry::new();
         register_core_tools_with_sandbox(&mut registry, workspace.clone(), os_sandbox);
         if let Some(index) = &memory_index {
-            registry.register(Arc::new(MemorySearchTool::new(Arc::clone(index))));
+            let rewrite_model = explore_model.as_deref().unwrap_or(&model);
+            registry.register(Arc::new(
+                MemorySearchTool::new(Arc::clone(index))
+                    .with_hybrid_rewrite(Arc::clone(&provider), rewrite_model),
+            ));
         }
 
         let hook_session = session_id.clone();

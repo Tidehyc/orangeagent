@@ -30,6 +30,17 @@ impl Default for SchedulerConfig {
     }
 }
 
+impl SchedulerConfig {
+    /// Recommended configuration for long-running `orangeagent serve` daemons
+    /// using [`PoolConfig::server_default`] (`6 + 2 + 2` elastic spillover).
+    pub fn server_default() -> Self {
+        Self {
+            pools: PoolConfig::server_default(),
+            ..Self::default()
+        }
+    }
+}
+
 /// Summary returned by [`SpineScheduler::shutdown`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShutdownReport {

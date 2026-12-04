@@ -264,6 +264,18 @@ pub struct ServeArgs {
     /// Enforce strict request-fingerprint matching when replaying a VCR cassette.
     #[arg(long, default_value_t = false)]
     pub vcr_strict_hash: bool,
+
+    /// Reserved foreground user concurrency slots (defaults to `6` in server mode).
+    #[arg(long, env = "ORANGEAGENT_USER_CONCURRENCY")]
+    pub user_concurrency: Option<usize>,
+
+    /// Reserved background system concurrency slots (defaults to `2` in server mode).
+    #[arg(long, env = "ORANGEAGENT_SYSTEM_CONCURRENCY")]
+    pub system_concurrency: Option<usize>,
+
+    /// Elastic shared spillover concurrency slots (defaults to `2` in server mode; `0` = hard isolated).
+    #[arg(long, env = "ORANGEAGENT_SHARED_CONCURRENCY")]
+    pub shared_concurrency: Option<usize>,
 }
 
 /// Arguments for `orangeagent attach`.
