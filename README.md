@@ -12,7 +12,7 @@
 
 ## English
 
-OrangeAgent is a terminal-first AI coding agent engineered for predictable performance, strict OS-level isolation, and multi-surface workflows. It compiles to a single `12.7 MB` binary with `< 3 ms` cold-start latency and `#![forbid(unsafe_code)]` across the entire workspace.
+OrangeAgent is a terminal-first AI coding agent engineered for predictable performance, strict OS-level isolation, and multi-surface workflows. It compiles to a single `12.74 MB` binary with `8.64 ms` cold-start latency (P50, P95 10.88 ms, n=20, `orangeagent --help`) and `#![forbid(unsafe_code)]` across the entire workspace.
 
 ### Features
 
@@ -118,7 +118,7 @@ Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your 
 
 ## 中文
 
-OrangeAgent 是一个完全基于纯 Rust 打造的终端原生 AI Coding Agent。它将整个运行时编译为单个 **`12.7 MB`** 可执行文件，冷启动低于 **`3 ms`**，全仓启用 `#![forbid(unsafe_code)]`，兼顾极简交互体验与生产级 OS 沙箱、并发调度及多端接入能力。
+OrangeAgent 是一个完全基于纯 Rust 打造的终端原生 AI Coding Agent。它将整个运行时编译为单个 **`12.74 MB`** 可执行文件，冷启动 P50 **`8.64 ms`**（P95 10.88 ms，n=20，`orangeagent --help`），全仓启用 `#![forbid(unsafe_code)]`，兼顾极简交互体验与生产级 OS 沙箱、并发调度及多端接入能力。
 
 > 📖 交互式教程：[Learn OrangeAgent](https://tidehyc.github.io/learn-orangeagent/) —— 13 节课逐个拆解本仓的里程碑机制，并对照 codex-rs 实现。
 
