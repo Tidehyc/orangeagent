@@ -120,6 +120,8 @@ Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your 
 
 OrangeAgent 是一个完全基于纯 Rust 打造的终端原生 AI Coding Agent。它将整个运行时编译为单个 **`12.7 MB`** 可执行文件，冷启动低于 **`3 ms`**，全仓启用 `#![forbid(unsafe_code)]`，兼顾极简交互体验与生产级 OS 沙箱、并发调度及多端接入能力。
 
+> 📖 交互式教程：[Learn OrangeAgent](https://tidehyc.github.io/learn-orangeagent/) —— 13 节课逐个拆解本仓的里程碑机制，并对照 codex-rs 实现。
+
 ### 核心特性
 
 - **原生内联终端界面（Inline TUI）**：不接管 Alternate Screen，完整保留终端原生滚轮与历史输出；支持流式 Markdown 与 Diff 渲染、可折叠工具卡片、交互式审批弹窗，以及 `/tree` 会话分支与 Shadow-Git 工作区时光机回滚。
