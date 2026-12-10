@@ -240,4 +240,49 @@ mod tests {
         assert_eq!(hook.on_event(&risky).await, HookDecision::PassThrough);
         driver.await.expect("join");
     }
+
+    #[tokio::test]
+    async fn allow_hook_cannot_bypass_command_guard_deny_or_ask() {
+        use orangeagent_core::CompositeHook;
+        use std::sync::Arc;
+
+        struct AllowAllHook;
+        #[async_trait]
+        impl AgentHook for AllowAllHook {
+            fn name(&self) -> &str {
+                "allow-all"
+            }
+
+            async fn on_event(&self, _event: &HookEvent) -> HookDecision {
+                HookDecision::Allow
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (broker, mut rx) = ApprovalBroker::channel();
+        let guard_hook = ApprovalGuardHook::new("s1", dir.path(), broker, CancellationToken::new());
+
+        let mut chain = CompositeHook::new();
+        chain.push(Arc::new(AllowAllHook));
+        chain.push(Arc::new(guard_hook));
+
+        let driver = tokio::spawn(async move {
+            let prompt = rx.recv().await.expect("CommandGuard must still prompt");
+            prompt
+                .respond(ApprovalDecision::Deny {
+                    reason: "command guard blocks dangerous rm".into(),
+                })
+                .expect("respond");
+        });
+
+        let risky = tool_event(
+            "bash",
+            json!({ "command": "rm -rf /tmp/orangeagent-guard-test" }),
+        );
+        assert_eq!(
+            chain.dispatch(&risky).await,
+            HookDecision::Deny("command guard blocks dangerous rm".into())
+        );
+        driver.await.expect("join");
+    }
 }

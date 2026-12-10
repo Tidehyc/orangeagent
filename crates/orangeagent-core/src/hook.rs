@@ -32,6 +32,9 @@ pub struct HookEvent {
 pub enum HookDecision {
     /// Allow execution to continue unmodified.
     PassThrough,
+    /// Explicit allow from a hook. In [`CompositeHook`], `Allow` never overrides
+    /// static security/approval checks (`Deny` or `ShortCircuit` from other hooks).
+    Allow,
     /// Replace the current stage payload (e.g., rewrite tool arguments or append LSP diagnostics).
     Modify(Value),
     /// Reject the action and feed `reason` back to the model as a tool error.
@@ -77,7 +80,7 @@ impl CompositeHook {
 
         for hook in &self.hooks {
             match hook.on_event(&current).await {
-                HookDecision::PassThrough => {}
+                HookDecision::PassThrough | HookDecision::Allow => {}
                 HookDecision::Modify(next_payload) => {
                     current.payload = next_payload;
                     modified = true;
@@ -159,6 +162,37 @@ mod tests {
             turn_id: "turn_1".into(),
             tool_name: Some("bash".into()),
             payload: json!({ "tags": [] }),
+        };
+        assert_eq!(
+            chain.dispatch(&bash_event).await,
+            HookDecision::Deny("bash blocked by policy".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn allow_hook_does_not_override_subsequent_deny() {
+        struct AlwaysAllowHook;
+
+        #[async_trait]
+        impl AgentHook for AlwaysAllowHook {
+            fn name(&self) -> &str {
+                "always-allow"
+            }
+
+            async fn on_event(&self, _event: &HookEvent) -> HookDecision {
+                HookDecision::Allow
+            }
+        }
+
+        let mut chain = CompositeHook::new();
+        chain.push(Arc::new(AlwaysAllowHook));
+        chain.push(Arc::new(DenyBashHook));
+
+        let bash_event = HookEvent {
+            phase: HookPhase::BeforeToolUse,
+            turn_id: "turn_allow".into(),
+            tool_name: Some("bash".into()),
+            payload: json!({ "command": "rm -rf /" }),
         };
         assert_eq!(
             chain.dispatch(&bash_event).await,

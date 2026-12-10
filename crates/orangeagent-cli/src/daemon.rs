@@ -301,15 +301,15 @@ impl TurnExecutor for DaemonTurnExecutor {
         register_agent_tools(&mut registry, subagent, ask_user);
 
         let mut hooks = CompositeHook::new();
+        if let Some(ext) = &self.runtime.external_hooks {
+            hooks.push(Arc::clone(ext) as Arc<dyn orangeagent_core::AgentHook>);
+        }
         hooks.push(Arc::new(ApprovalGuardHook::new(
             session.session_id.clone(),
             self.runtime.workspace.root(),
             session.approval_broker.clone(),
             ctx.cancel.clone(),
         )));
-        if let Some(ext) = &self.runtime.external_hooks {
-            hooks.push(Arc::clone(ext) as Arc<dyn orangeagent_core::AgentHook>);
-        }
         if let Some(lsp) = &self.runtime.lsp_manager {
             hooks.push(Arc::new(LspDiagnosticsHook::new(Arc::clone(lsp))));
         }

@@ -257,9 +257,10 @@ impl AgentLoop {
             .await;
 
         if let Some(early) = handle_turn_level_decision(before_turn, iterations, total_usage) {
-            return self.finish_turn(&turn_id, early, events).await;
+            return self.finish_turn(&turn_id, early, events, true).await;
         }
 
+        let mut stop_hook_active = false;
         while iterations < self.config.max_iterations {
             if cancel.is_cancelled() {
                 return self
@@ -271,6 +272,7 @@ impl AgentLoop {
                             total_usage,
                         },
                         events,
+                        !stop_hook_active,
                     )
                     .await;
             }
@@ -297,7 +299,21 @@ impl AgentLoop {
                 )
                 .await
             {
-                return self.finish_turn(&turn_id, outcome, events).await;
+                let dispatch_after_turn = if matches!(outcome, TurnOutcome::Completed { .. }) {
+                    if !stop_hook_active
+                        && self
+                            .check_stop_hook(&turn_id, &outcome, &mut stop_hook_active, messages)
+                            .await
+                    {
+                        continue;
+                    }
+                    false
+                } else {
+                    !stop_hook_active
+                };
+                return self
+                    .finish_turn(&turn_id, outcome, events, dispatch_after_turn)
+                    .await;
             }
         }
 
@@ -312,6 +328,7 @@ impl AgentLoop {
                 total_usage,
             },
             events,
+            !stop_hook_active,
         )
         .await
     }
@@ -781,7 +798,7 @@ impl AgentLoop {
             .await;
 
         match before {
-            HookDecision::PassThrough => {}
+            HookDecision::PassThrough | HookDecision::Allow => {}
             HookDecision::Modify(updated_args) => args = updated_args,
             HookDecision::Deny(reason) => {
                 let output = ToolOutput::error(format!("Tool call denied: {reason}"));
@@ -829,8 +846,17 @@ impl AgentLoop {
             .await;
 
         match after {
-            HookDecision::PassThrough => {}
+            HookDecision::PassThrough | HookDecision::Allow => {}
             HookDecision::Modify(updated) => {
+                if updated.get("preventContinuation").and_then(Value::as_bool) == Some(true) {
+                    let reason = updated
+                        .get("stopReason")
+                        .or_else(|| updated.get("reason"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("stopped by post-tool hook")
+                        .to_string();
+                    return SingleToolOutcome::ShortCircuit(reason);
+                }
                 if let Some(content) = updated.get("content").and_then(Value::as_str) {
                     output.content = content.to_string();
                 }
@@ -870,21 +896,56 @@ impl AgentLoop {
         }
     }
 
-    async fn finish_turn(
+    /// Dispatch `AfterTurn` (`Stop`) hook on completion; returns `true` if the hook
+    /// blocked completion and injected a self-correction prompt (setting `stop_hook_active`).
+    async fn check_stop_hook(
         &self,
         turn_id: &str,
-        outcome: TurnOutcome,
-        events: Option<&EventSink>,
-    ) -> TurnOutcome {
-        let _ = self
+        outcome: &TurnOutcome,
+        stop_hook_active: &mut bool,
+        messages: &mut Vec<Message>,
+    ) -> bool {
+        let mut payload = serde_json::to_value(outcome).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("stop_hook_active".to_string(), Value::Bool(false));
+        }
+        let decision = self
             .hooks
             .dispatch(&HookEvent {
                 phase: HookPhase::AfterTurn,
                 turn_id: turn_id.to_string(),
                 tool_name: None,
-                payload: serde_json::to_value(&outcome).unwrap_or(Value::Null),
+                payload,
             })
             .await;
+        if let HookDecision::Deny(reason) = decision {
+            *stop_hook_active = true;
+            messages.push(Message::user(format!(
+                "Stop hook blocked completion: {reason}"
+            )));
+            return true;
+        }
+        false
+    }
+
+    async fn finish_turn(
+        &self,
+        turn_id: &str,
+        outcome: TurnOutcome,
+        events: Option<&EventSink>,
+        dispatch_after_turn: bool,
+    ) -> TurnOutcome {
+        if dispatch_after_turn {
+            let _ = self
+                .hooks
+                .dispatch(&HookEvent {
+                    phase: HookPhase::AfterTurn,
+                    turn_id: turn_id.to_string(),
+                    tool_name: None,
+                    payload: serde_json::to_value(&outcome).unwrap_or(Value::Null),
+                })
+                .await;
+        }
 
         emit(
             events,
@@ -1107,7 +1168,7 @@ fn handle_turn_level_decision(
     total_usage: TokenUsage,
 ) -> Option<TurnOutcome> {
     match decision {
-        HookDecision::PassThrough | HookDecision::Modify(_) => None,
+        HookDecision::PassThrough | HookDecision::Allow | HookDecision::Modify(_) => None,
         HookDecision::Deny(reason) => Some(TurnOutcome::Failed {
             error: format!("blocked by hook: {reason}"),
             iterations,
@@ -2024,5 +2085,164 @@ mod tests {
                 && m.text_content()
                     .contains("Tool circuit breaker: `edit` failed 3 consecutive times")
         }));
+    }
+
+    #[tokio::test]
+    async fn stop_hook_active_prevents_infinite_self_correction_loop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct AlwaysDenyStopHook {
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl AgentHook for AlwaysDenyStopHook {
+            fn name(&self) -> &str {
+                "always-deny-stop"
+            }
+
+            async fn on_event(&self, event: &HookEvent) -> HookDecision {
+                if event.phase == HookPhase::AfterTurn {
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    HookDecision::Deny("checks still failing".into())
+                } else {
+                    HookDecision::PassThrough
+                }
+            }
+        }
+
+        let stop_hook = Arc::new(AlwaysDenyStopHook {
+            calls: AtomicUsize::new(0),
+        });
+        let mut hooks = CompositeHook::new();
+        hooks.push(stop_hook.clone());
+
+        let provider = replay_provider(vec![
+            vec![
+                StreamEvent::TextDelta {
+                    text: "First attempt.".into(),
+                },
+                StreamEvent::Done {
+                    reason: FinishReason::Stop,
+                },
+            ],
+            vec![
+                StreamEvent::TextDelta {
+                    text: "Second attempt after stop hook.".into(),
+                },
+                StreamEvent::Done {
+                    reason: FinishReason::Stop,
+                },
+            ],
+        ]);
+
+        let agent = AgentLoop::new(
+            provider,
+            ToolRegistry::new(),
+            hooks,
+            LoopConfig::new("mock-model"),
+        );
+
+        let mut messages = vec![Message::user("finish task")];
+        let outcome = agent
+            .run_turn(
+                "turn_stop_lock",
+                &mut messages,
+                &SteerQueue::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert!(matches!(
+            outcome,
+            TurnOutcome::Completed {
+                ref final_text,
+                iterations: 2,
+                ..
+            } if final_text == "Second attempt after stop hook."
+        ));
+        assert_eq!(
+            stop_hook.calls.load(Ordering::SeqCst),
+            1,
+            "Stop hook must fire at most once per turn when stopHookActive is set"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_tool_use_prevent_continuation_gracefully_stops_turn() {
+        struct EchoTool;
+        #[async_trait]
+        impl Tool for EchoTool {
+            fn name(&self) -> &str {
+                "echo"
+            }
+
+            fn description(&self) -> &str {
+                "Echo"
+            }
+
+            fn parameters_schema(&self) -> Value {
+                json!({ "type": "object" })
+            }
+
+            async fn execute(&self, _args: Value, _ctx: &ToolContext) -> ToolOutput {
+                ToolOutput::ok("done")
+            }
+        }
+
+        struct PreventContinuationHook;
+        #[async_trait]
+        impl AgentHook for PreventContinuationHook {
+            fn name(&self) -> &str {
+                "prevent-continuation"
+            }
+
+            async fn on_event(&self, event: &HookEvent) -> HookDecision {
+                if event.phase == HookPhase::AfterToolUse {
+                    HookDecision::ShortCircuit("post-tool hook requested stop".into())
+                } else {
+                    HookDecision::PassThrough
+                }
+            }
+        }
+
+        let mut hooks = CompositeHook::new();
+        hooks.push(Arc::new(PreventContinuationHook));
+
+        let provider = replay_provider(vec![vec![
+            StreamEvent::ToolCallStart {
+                index: 0,
+                id: "call_echo_1".into(),
+                name: "echo".into(),
+            },
+            StreamEvent::ToolCallArgsDelta {
+                index: 0,
+                json_fragment: "{}".into(),
+            },
+            StreamEvent::Done {
+                reason: FinishReason::ToolCalls,
+            },
+        ]]);
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(EchoTool));
+        let agent = AgentLoop::new(provider, registry, hooks, LoopConfig::new("mock-model"));
+
+        let mut messages = vec![Message::user("run echo")];
+        let outcome = agent
+            .run_turn(
+                "turn_prevent",
+                &mut messages,
+                &SteerQueue::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert!(matches!(
+            outcome,
+            TurnOutcome::Interrupted { ref reason, .. } if reason == "post-tool hook requested stop"
+        ));
     }
 }

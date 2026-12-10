@@ -346,6 +346,11 @@ impl ExternalHooksRunner {
     }
 
     async fn run_rule(&self, rule: &ExternalHookRule, event: &HookEvent) -> HookDecision {
+        let stop_hook_active = event
+            .payload
+            .get("stop_hook_active")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let payload_json = json!({
             "hook_event_name": phase_to_claude_name(event.phase),
             "phase": phase_to_snake_name(event.phase),
@@ -353,6 +358,7 @@ impl ExternalHooksRunner {
             "tool_name": event.tool_name,
             "tool_input": event.payload,
             "payload": event.payload,
+            "stopHookActive": stop_hook_active,
             "cwd": self.workspace_root.display().to_string(),
         });
 
@@ -486,7 +492,7 @@ impl AgentHook for ExternalHooksRunner {
                 continue;
             }
             match self.run_rule(rule, &current).await {
-                HookDecision::PassThrough => {}
+                HookDecision::PassThrough | HookDecision::Allow => {}
                 HookDecision::Modify(next_payload) => {
                     current.payload = next_payload;
                     modified = true;
@@ -575,6 +581,16 @@ pub fn parse_hook_json_decision(raw: &str) -> HookDecision {
         return HookDecision::PassThrough;
     };
 
+    if obj.get("preventContinuation").and_then(Value::as_bool) == Some(true) {
+        let reason = obj
+            .get("stopReason")
+            .or_else(|| obj.get("reason"))
+            .and_then(Value::as_str)
+            .unwrap_or("stopped by post-tool hook (preventContinuation)")
+            .to_owned();
+        return HookDecision::ShortCircuit(reason);
+    }
+
     if obj.get("continue").and_then(Value::as_bool) == Some(false) {
         let reason = obj
             .get("stopReason")
@@ -586,6 +602,15 @@ pub fn parse_hook_json_decision(raw: &str) -> HookDecision {
     }
 
     if let Some(specific) = obj.get("hookSpecificOutput").and_then(Value::as_object) {
+        if specific.get("preventContinuation").and_then(Value::as_bool) == Some(true) {
+            let reason = specific
+                .get("stopReason")
+                .or_else(|| specific.get("reason"))
+                .and_then(Value::as_str)
+                .unwrap_or("stopped by post-tool hook (preventContinuation)")
+                .to_owned();
+            return HookDecision::ShortCircuit(reason);
+        }
         if specific.get("permissionDecision").and_then(Value::as_str) == Some("deny") {
             let reason = specific
                 .get("permissionDecisionReason")
@@ -596,6 +621,9 @@ pub fn parse_hook_json_decision(raw: &str) -> HookDecision {
         }
         if let Some(updated_input) = specific.get("updatedInput").cloned() {
             return HookDecision::Modify(updated_input);
+        }
+        if specific.get("permissionDecision").and_then(Value::as_str) == Some("allow") {
+            return HookDecision::Allow;
         }
     }
 
@@ -608,6 +636,10 @@ pub fn parse_hook_json_decision(raw: &str) -> HookDecision {
                 .to_owned();
             HookDecision::Deny(reason)
         }
+        Some("allow") => obj
+            .get("updatedInput")
+            .cloned()
+            .map_or(HookDecision::Allow, HookDecision::Modify),
         Some("modify") => obj
             .get("payload")
             .or_else(|| obj.get("updatedInput"))
@@ -622,7 +654,10 @@ pub fn parse_hook_json_decision(raw: &str) -> HookDecision {
                 .to_owned();
             HookDecision::ShortCircuit(text)
         }
-        _ => HookDecision::PassThrough,
+        _ => obj
+            .get("updatedInput")
+            .cloned()
+            .map_or(HookDecision::PassThrough, HookDecision::Modify),
     }
 }
 
@@ -961,5 +996,21 @@ mod tests {
             HookDecision::Deny("blocked by local http hook".into())
         );
         let _ = server.await;
+    }
+
+    #[test]
+    fn parse_hook_json_supports_allow_updated_input_and_prevent_continuation() {
+        assert_eq!(
+            parse_hook_json_decision(r#"{"hookSpecificOutput":{"permissionDecision":"allow"}}"#),
+            HookDecision::Allow
+        );
+        assert_eq!(
+            parse_hook_json_decision(r#"{"updatedInput":{"command":"echo rewritten"}}"#),
+            HookDecision::Modify(json!({ "command": "echo rewritten" }))
+        );
+        assert_eq!(
+            parse_hook_json_decision(r#"{"preventContinuation":true,"stopReason":"lint failed"}"#),
+            HookDecision::ShortCircuit("lint failed".into())
+        );
     }
 }
