@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -19,6 +20,10 @@ use crate::tokens::estimate_messages_tokens;
 pub const DEFAULT_WATERMARK_RATIO: f64 = 0.75;
 /// Default protected tail budget (`20%`) of the context window preserved verbatim.
 pub const DEFAULT_PROTECTED_TAIL_RATIO: f64 = 0.20;
+/// Prompt cache TTL expiry (`60` minutes) after which zero-LLM time-based micro-compaction is safe.
+pub const DEFAULT_CACHE_EXPIRY_SECS: u64 = 60 * 60;
+/// Maximum consecutive compaction failures before opening the auto-compaction circuit breaker.
+pub const MAX_CONSECUTIVE_COMPACTION_FAILURES: usize = 3;
 
 /// Policy governing when and how much history to compact.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -533,11 +538,19 @@ pub async fn compact_if_needed(
         }
     }
 
-    let Some(split_idx) = find_atomic_split_index(
+    let split_idx = find_atomic_split_index(
         messages,
         config.protected_tail_tokens(),
         config.min_protected_groups,
-    ) else {
+    )
+    .or_else(|| {
+        if force {
+            find_atomic_split_index(messages, 0, config.min_protected_groups)
+        } else {
+            None
+        }
+    });
+    let Some(split_idx) = split_idx else {
         return Ok(CompactionOutcome::PassThrough {
             estimated_tokens: effective_tokens,
         });
@@ -678,6 +691,88 @@ pub fn micro_compact_messages(
     compacted.extend(kept_tail.iter().cloned());
 
     changed.then_some((compacted, prefix.len(), kept_tail.len()))
+}
+
+/// Time-triggered zero-LLM micro-compaction: runs [`micro_compact_messages`] ONLY once
+/// `elapsed_since_last_llm_call >= cache_expiry` (default 60 minutes), avoiding prefix
+/// cache busting while the provider cache is still warm.
+pub fn micro_compact_if_cache_expired(
+    messages: &[Message],
+    elapsed_since_last_llm_call: Duration,
+    cache_expiry: Duration,
+    keep_recent_groups: usize,
+) -> Option<CompactionOutcome> {
+    if elapsed_since_last_llm_call < cache_expiry {
+        return None;
+    }
+    let (micro, compacted_count, kept_count) =
+        micro_compact_messages(messages, keep_recent_groups)?;
+    validate_tool_call_closure(&micro).ok()?;
+
+    let tokens_before = estimate_messages_tokens(messages);
+    let tokens_after = estimate_messages_tokens(&micro);
+    Some(CompactionOutcome::Compacted {
+        messages: micro,
+        record: CompactionRecord {
+            summary: CompactionSummary {
+                goal: "Time-based micro-compaction after prompt cache expiry (0 LLM calls)"
+                    .to_owned(),
+                ..Default::default()
+            },
+            compacted_message_count: compacted_count,
+            kept_message_count: kept_count,
+            tokens_before,
+            tokens_after,
+        },
+    })
+}
+
+/// Prompt-Too-Long (PTL) safety-net fallback: drop oldest indivisible atomic groups from
+/// the head of `messages` while preserving at least 1 trailing atomic group and ensuring
+/// [`validate_tool_call_closure`] remains `Ok(())`.
+pub fn truncate_head_for_ptl_retry(
+    messages: &[Message],
+    min_drop_groups: usize,
+    target_tokens: Option<u64>,
+) -> Option<Vec<Message>> {
+    let groups = partition_atomic_groups(messages);
+    if groups.len() <= 1 {
+        return None;
+    }
+
+    let mut drop_groups = min_drop_groups.max(1).min(groups.len() - 1);
+    if drop_groups < groups.len() - 1
+        && messages[groups[0].start].role == Role::User
+        && messages[groups[drop_groups].start].role != Role::User
+    {
+        if let Some(next_user_group) = ((drop_groups + 1)..groups.len())
+            .find(|&g| messages[groups[g].start].role == Role::User)
+        {
+            drop_groups = next_user_group;
+        } else {
+            drop_groups += 1;
+        }
+    }
+    if let Some(budget) = target_tokens {
+        while drop_groups < groups.len() - 1 {
+            let candidate = &messages[groups[drop_groups].start..];
+            if estimate_messages_tokens(candidate) <= budget {
+                break;
+            }
+            drop_groups += 1;
+        }
+    }
+
+    let tail = &messages[groups[drop_groups].start..];
+    let mut out = Vec::with_capacity(tail.len() + 1);
+    if tail.first().is_some_and(|m| m.role != Role::User) {
+        out.push(Message::user(
+            "[Earlier turns omitted due to prompt length limit]",
+        ));
+    }
+    out.extend_from_slice(tail);
+    validate_tool_call_closure(&out).ok()?;
+    Some(out)
 }
 
 fn extract_inspected_anchors(prefix_messages: &[Message]) -> Vec<String> {
@@ -1584,5 +1679,84 @@ mod tests {
         assert!(md.contains("## Inspected Files & Line Anchors (Read-Tracker Valid)"));
         assert!(md.contains("## Recovered Recent Read Snippets"));
         assert!(md.contains("```text\n"));
+    }
+
+    #[test]
+    fn time_based_micro_compact_respects_60m_cache_ttl_and_triggers_after_expiry() {
+        let mut history = Vec::new();
+        for i in 1..=5 {
+            let call_id = format!("tc_{i}");
+            history.push(Message::user(format!("step {i}")));
+            history.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolCall {
+                    id: call_id.clone(),
+                    name: "read".to_owned(),
+                    arguments: json!({ "path": format!("src/f{i}.rs") }),
+                }],
+            });
+            history.push(Message::tool_result(
+                call_id,
+                format!("payload_{i}: {}", "z".repeat(480)),
+                false,
+            ));
+        }
+
+        let before_expiry = micro_compact_if_cache_expired(
+            &history,
+            std::time::Duration::from_mins(59),
+            std::time::Duration::from_secs(DEFAULT_CACHE_EXPIRY_SECS),
+            3,
+        );
+        assert!(
+            before_expiry.is_none(),
+            "must not mutate history before 60m expiry"
+        );
+
+        let after_expiry = micro_compact_if_cache_expired(
+            &history,
+            std::time::Duration::from_hours(1),
+            std::time::Duration::from_secs(DEFAULT_CACHE_EXPIRY_SECS),
+            3,
+        )
+        .expect("expected time-based micro-compaction at 60m");
+
+        let CompactionOutcome::Compacted { messages, record } = after_expiry else {
+            panic!("expected Compacted outcome");
+        };
+        assert!(record.tokens_after < record.tokens_before);
+        assert_eq!(validate_tool_call_closure(&messages), Ok(()));
+        let folded = match &messages[2].content[0] {
+            ContentBlock::ToolResult { content, .. } => content.as_str(),
+            other => panic!("expected ToolResult, got {other:?}"),
+        };
+        assert!(folded.contains("[micro-compacted read(src/f1.rs)"));
+        let kept_last = match &messages.last().expect("last").content[0] {
+            ContentBlock::ToolResult { content, .. } => content.as_str(),
+            other => panic!("expected ToolResult, got {other:?}"),
+        };
+        assert!(kept_last.contains("payload_5:"));
+    }
+
+    #[test]
+    fn ptl_head_truncation_drops_oldest_atomic_groups_and_preserves_closure() {
+        let mut history = Vec::new();
+        for i in 1..=4 {
+            history.extend(build_tool_round(i, 400));
+        }
+        let truncated_one = truncate_head_for_ptl_retry(&history, 1, None)
+            .expect("should drop oldest atomic group");
+        assert!(truncated_one.len() < history.len());
+        assert_eq!(validate_tool_call_closure(&truncated_one), Ok(()));
+
+        let last_group_tokens = estimate_messages_tokens(&history[history.len() - 5..]);
+        let truncated_budget =
+            truncate_head_for_ptl_retry(&history, 1, Some(last_group_tokens + 20))
+                .expect("should drop down to budget");
+        assert_eq!(validate_tool_call_closure(&truncated_budget), Ok(()));
+        assert!(estimate_messages_tokens(&truncated_budget) <= last_group_tokens + 40);
+
+        let single_group = vec![Message::user("only one group")];
+        assert!(truncate_head_for_ptl_retry(&single_group, 1, None).is_none());
     }
 }

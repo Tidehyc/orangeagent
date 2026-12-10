@@ -12,7 +12,10 @@ pub mod tool;
 
 pub use events::{AgentEvent, EventSink};
 pub use hook::{AgentHook, CompositeHook, HookDecision, HookEvent, HookPhase};
-pub use loop_runner::{AgentLoop, ContextGovernance, LoopConfig, SteerQueue};
+pub use loop_runner::{
+    AgentLoop, CompactionRequest, CompactionRequestMode, CompactionTrigger, ContextGovernance,
+    LoopConfig, SteerQueue,
+};
 pub use outcome::TurnOutcome;
 pub use recovery::{RecoveryConfig, RecoveryState, TransientDecision, parse_tool_arguments};
 pub use tool::{ConcurrencyMode, Tool, ToolContext, ToolOutput, ToolRegistry};

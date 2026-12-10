@@ -13,6 +13,7 @@ use orangeagent_ai::{
 };
 use orangeagent_context::{
     CompactionConfig, CompactionRecord, CompactionSummarizer, ContextAssembler, SpillConfig,
+    TurnToolOutputItem, truncate_head_for_ptl_retry,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
@@ -122,6 +123,58 @@ impl LoopConfig {
     }
 }
 
+/// Requested compaction strategy triggered by the model's `compact` tool.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CompactionRequestMode {
+    /// Summarize older prefix history into a structured `[Compaction Summary]`.
+    #[default]
+    Full,
+    /// Zero-LLM observation masking of stale `ToolResult` payloads.
+    Micro,
+}
+
+/// Pending compaction request scheduled by a tool call and consumed before the next model turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompactionRequest {
+    pub mode: CompactionRequestMode,
+    pub reason: Option<String>,
+}
+
+/// Thread-safe handle allowing `compact` tool calls to schedule context compaction
+/// on [`ContextGovernance`] before the next LLM invocation.
+#[derive(Debug, Clone, Default)]
+pub struct CompactionTrigger {
+    pending: Arc<Mutex<Option<CompactionRequest>>>,
+}
+
+impl CompactionTrigger {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn request(&self, req: CompactionRequest) {
+        let mut guard = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(req);
+    }
+
+    pub fn take(&self) -> Option<CompactionRequest> {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+}
+
 /// Cache-first context governance attached to [`AgentLoop`] via
 /// [`AgentLoop::with_context_governance`].
 #[derive(Clone)]
@@ -130,6 +183,7 @@ pub struct ContextGovernance {
     summarizer: Arc<dyn CompactionSummarizer>,
     spill_artifacts_dir: Option<PathBuf>,
     last_compaction: Arc<Mutex<Option<CompactionRecord>>>,
+    trigger: CompactionTrigger,
 }
 
 impl ContextGovernance {
@@ -144,7 +198,18 @@ impl ContextGovernance {
             summarizer,
             spill_artifacts_dir,
             last_compaction: Arc::new(Mutex::new(None)),
+            trigger: CompactionTrigger::new(),
         }
+    }
+
+    /// Handle passed to [`CompactTool`] so the model can trigger compaction before the next turn.
+    pub fn compaction_trigger(&self) -> CompactionTrigger {
+        self.trigger.clone()
+    }
+
+    /// Consume any pending model-requested compaction trigger.
+    pub fn take_requested_compaction(&self) -> Option<CompactionRequest> {
+        self.trigger.take()
     }
 
     /// Take the most recent [`CompactionRecord`] emitted during a turn (if any).
@@ -174,6 +239,37 @@ impl ContextGovernance {
             Ok(outcome) if outcome.spilled_path.is_some() => outcome.inline_content,
             Ok(_) | Err(_) => content,
         }
+    }
+
+    async fn enforce_turn_tool_budget(
+        &self,
+        turn_id: &str,
+        items: &mut [TurnToolOutputItem],
+    ) -> usize {
+        let Some(dir) = &self.spill_artifacts_dir else {
+            return 0;
+        };
+        let guard = self.assembler.lock().await;
+        guard
+            .enforce_turn_tool_budget(dir, turn_id, items)
+            .unwrap_or(0)
+    }
+
+    async fn micro_compact_now(
+        &self,
+        system: Option<&str>,
+        tools: &[ToolDefinition],
+        messages: &mut Vec<Message>,
+    ) -> Option<CompactionRecord> {
+        let mut guard = self.assembler.lock().await;
+        let assembled = guard.micro_compact_now(system, tools, messages).ok()?;
+        let record = assembled.compaction_record?;
+        *messages = assembled.messages;
+        *self
+            .last_compaction
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(record.clone());
+        Some(record)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -507,6 +603,7 @@ impl AgentLoop {
     ) -> Result<ModelTurn, TurnOutcome> {
         recovery.begin_model_call();
         let mut overflow_compactions = 0usize;
+        let mut ptl_truncations = 0usize;
 
         loop {
             if cancel.is_cancelled() {
@@ -563,6 +660,7 @@ impl AgentLoop {
                         messages,
                         &tools,
                         &mut overflow_compactions,
+                        &mut ptl_truncations,
                         active_route,
                         recovery,
                         total_usage,
@@ -576,6 +674,59 @@ impl AgentLoop {
     }
 
     #[allow(clippy::too_many_arguments)]
+    async fn recover_from_overflow(
+        &self,
+        messages: &mut Vec<Message>,
+        tools: &[orangeagent_ai::ToolDefinition],
+        overflow_compactions: &mut usize,
+        ptl_truncations: &mut usize,
+        events: Option<&EventSink>,
+        cancel: &CancellationToken,
+    ) -> bool {
+        if *overflow_compactions == 0
+            && let Some(gov) = &self.context_governance
+            && let Some(record) = gov
+                .maybe_compact(
+                    self.config.system.as_deref(),
+                    tools,
+                    messages,
+                    None,
+                    true,
+                    cancel.clone(),
+                )
+                .await
+        {
+            *overflow_compactions += 1;
+            emit(
+                events,
+                AgentEvent::RecoveryTriggered {
+                    attempt: *overflow_compactions,
+                    reason: format!(
+                        "overflow forced compaction ({} -> {} est. tokens)",
+                        record.tokens_before, record.tokens_after
+                    ),
+                },
+            );
+            return true;
+        }
+        if *ptl_truncations < 3
+            && let Some(truncated) = truncate_head_for_ptl_retry(messages, 1, None)
+        {
+            *messages = truncated;
+            *ptl_truncations += 1;
+            emit(
+                events,
+                AgentEvent::RecoveryTriggered {
+                    attempt: *overflow_compactions + *ptl_truncations,
+                    reason: "PTL head truncation dropped oldest atomic group(s)".into(),
+                },
+            );
+            return true;
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn recover_from_stream_error(
         &self,
         err: AiError,
@@ -583,6 +734,7 @@ impl AgentLoop {
         messages: &mut Vec<Message>,
         tools: &[orangeagent_ai::ToolDefinition],
         overflow_compactions: &mut usize,
+        ptl_truncations: &mut usize,
         active_route: &mut ActiveModelRoute,
         recovery: &mut RecoveryState,
         total_usage: &TokenUsage,
@@ -592,30 +744,17 @@ impl AgentLoop {
         let verdict = err.verdict();
 
         if verdict.should_compress {
-            if *overflow_compactions == 0
-                && let Some(gov) = &self.context_governance
-                && let Some(record) = gov
-                    .maybe_compact(
-                        self.config.system.as_deref(),
-                        tools,
-                        messages,
-                        None,
-                        true,
-                        cancel.clone(),
-                    )
-                    .await
-            {
-                *overflow_compactions += 1;
-                emit(
+            if self
+                .recover_from_overflow(
+                    messages,
+                    tools,
+                    overflow_compactions,
+                    ptl_truncations,
                     events,
-                    AgentEvent::RecoveryTriggered {
-                        attempt: *overflow_compactions,
-                        reason: format!(
-                            "overflow forced compaction ({} -> {} est. tokens)",
-                            record.tokens_before, record.tokens_after
-                        ),
-                    },
-                );
+                    cancel,
+                )
+                .await
+            {
                 return Ok(());
             }
             return Err(TurnOutcome::Failed {
@@ -712,9 +851,18 @@ impl AgentLoop {
         let tools = self.registry.definitions();
         if let Some(gov) = &self.context_governance {
             let last_input = (total_usage.input_tokens > 0).then_some(total_usage.input_tokens);
-            let force_compaction = self.config.force_compaction_at_iter == Some(iterations);
-            if let Some(record) = gov
-                .maybe_compact(
+            let requested = gov.take_requested_compaction();
+            let compacted = if let Some(CompactionRequest {
+                mode: CompactionRequestMode::Micro,
+                ..
+            }) = requested
+            {
+                gov.micro_compact_now(self.config.system.as_deref(), &tools, messages)
+                    .await
+            } else {
+                let force_compaction =
+                    requested.is_some() || self.config.force_compaction_at_iter == Some(iterations);
+                gov.maybe_compact(
                     self.config.system.as_deref(),
                     &tools,
                     messages,
@@ -723,7 +871,8 @@ impl AgentLoop {
                     cancel.clone(),
                 )
                 .await
-            {
+            };
+            if let Some(record) = compacted {
                 emit(
                     events,
                     AgentEvent::RecoveryTriggered {
@@ -908,6 +1057,7 @@ impl AgentLoop {
         total_usage: TokenUsage,
     ) -> Option<TurnOutcome> {
         let mut tool_outcomes: Vec<(String, bool)> = Vec::new();
+        let mut pending_results: Vec<(String, String, String, bool)> = Vec::new();
         for batch in partition_tool_batches(calls, &self.registry) {
             if cancel.is_cancelled() {
                 return Some(TurnOutcome::Interrupted {
@@ -938,11 +1088,7 @@ impl AgentLoop {
                                     }
                                     None => output.content,
                                 };
-                                messages.push(Message::tool_result(
-                                    call_id,
-                                    content,
-                                    output.is_error,
-                                ));
+                                pending_results.push((call_id, name, content, output.is_error));
                             }
                             SingleToolOutcome::ShortCircuit(final_text) => {
                                 return Some(TurnOutcome::Interrupted {
@@ -969,7 +1115,7 @@ impl AgentLoop {
                                 }
                                 None => output.content,
                             };
-                            messages.push(Message::tool_result(call_id, content, output.is_error));
+                            pending_results.push((call_id, name, content, output.is_error));
                         }
                         SingleToolOutcome::ShortCircuit(final_text) => {
                             return Some(TurnOutcome::Interrupted {
@@ -981,6 +1127,31 @@ impl AgentLoop {
                     }
                 }
             }
+        }
+
+        if let Some(gov) = &self.context_governance
+            && !pending_results.is_empty()
+        {
+            let mut budget_items: Vec<TurnToolOutputItem> = pending_results
+                .iter()
+                .map(|(call_id, name, content, _)| TurnToolOutputItem {
+                    call_id: call_id.clone(),
+                    tool_name: name.clone(),
+                    content: content.clone(),
+                })
+                .collect();
+            let spilled = gov
+                .enforce_turn_tool_budget(turn_id, &mut budget_items)
+                .await;
+            if spilled > 0 {
+                for (entry, budgeted) in pending_results.iter_mut().zip(budget_items) {
+                    entry.2 = budgeted.content;
+                }
+            }
+        }
+
+        for (call_id, _name, content, is_error) in pending_results {
+            messages.push(Message::tool_result(call_id, content, is_error));
         }
 
         record_tool_circuit_breaker(&tool_outcomes, consecutive_tool_failures, messages, events);
@@ -3375,5 +3546,358 @@ mod tests {
                 "truncated tool call on MaxTokens must not emit malformed JSON warning: {ev:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn step33_turn_tool_budget_spills_ten_parallel_25kb_outputs() {
+        struct Parallel25KbTool;
+
+        #[async_trait]
+        impl Tool for Parallel25KbTool {
+            fn name(&self) -> &'static str {
+                "big_probe"
+            }
+
+            fn description(&self) -> &'static str {
+                "Returns 25KB output"
+            }
+
+            fn parameters_schema(&self) -> Value {
+                json!({ "type": "object" })
+            }
+
+            fn concurrency_mode(&self) -> ConcurrencyMode {
+                ConcurrencyMode::ReadOnlyParallel
+            }
+
+            async fn execute(&self, args: Value, _ctx: &ToolContext) -> ToolOutput {
+                let idx = args.get("idx").and_then(Value::as_u64).unwrap_or(0);
+                ToolOutput::ok(format!("probe-{idx}: {}", "k".repeat(25 * 1024)))
+            }
+        }
+
+        let mut iter1_items = Vec::new();
+        for i in 1..=10 {
+            iter1_items.push(VcrItem::Event {
+                event: StreamEvent::ToolCallStart {
+                    index: i - 1,
+                    id: format!("p_{i}"),
+                    name: "big_probe".into(),
+                },
+            });
+            iter1_items.push(VcrItem::Event {
+                event: StreamEvent::ToolCallArgsDelta {
+                    index: i - 1,
+                    json_fragment: json!({ "idx": i }).to_string(),
+                },
+            });
+        }
+        iter1_items.push(VcrItem::Event {
+            event: StreamEvent::Done {
+                reason: FinishReason::ToolCalls,
+            },
+        });
+
+        let provider: Arc<dyn LlmProvider> = Arc::new(VcrProvider::from_interactions(
+            ProviderFamily::OpenAiChat,
+            vec![
+                VcrInteraction {
+                    request_hash: "ignored".into(),
+                    model: "gpt-4o".into(),
+                    initial_error: None,
+                    items: iter1_items,
+                },
+                VcrInteraction {
+                    request_hash: "ignored".into(),
+                    model: "gpt-4o".into(),
+                    initial_error: None,
+                    items: vec![
+                        VcrItem::Event {
+                            event: StreamEvent::TextDelta {
+                                text: "All 10 probes done.".into(),
+                            },
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::Done {
+                                reason: FinishReason::Stop,
+                            },
+                        },
+                    ],
+                },
+            ],
+            false,
+        ));
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(Parallel25KbTool));
+
+        let spill_dir =
+            std::env::temp_dir().join(format!("oa-step33-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&spill_dir);
+        let gov = ContextGovernance::new(
+            CompactionConfig::default(),
+            SpillConfig::default(),
+            Arc::new(orangeagent_context::DeterministicFallbackSummarizer),
+            Some(spill_dir.clone()),
+        );
+        let agent = AgentLoop::new(
+            provider,
+            registry,
+            CompositeHook::new(),
+            LoopConfig::new("gpt-4o"),
+        )
+        .with_context_governance(gov);
+
+        let mut messages = vec![Message::user("run 10 probes")];
+        let outcome = agent
+            .run_turn(
+                "turn_budget_10x25",
+                &mut messages,
+                &SteerQueue::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+
+        let tool_bytes: usize = messages
+            .iter()
+            .filter(|m| m.role == orangeagent_ai::Role::Tool)
+            .flat_map(|m| m.content.iter())
+            .map(|b| match b {
+                ContentBlock::ToolResult { content, .. } => content.len(),
+                _ => 0,
+            })
+            .sum();
+        assert!(
+            tool_bytes > 0 && tool_bytes <= orangeagent_context::DEFAULT_TURN_TOOL_BUDGET_BYTES,
+            "total tool result bytes {tool_bytes} must be > 0 and <= 200KB turn budget"
+        );
+        let spilled_files = std::fs::read_dir(spill_dir.join("turn_budget_10x25"))
+            .expect("spill dir created")
+            .count();
+        assert!(
+            spilled_files >= 3,
+            "expected >=3 largest outputs spilled to disk, got {spilled_files}"
+        );
+        let _ = std::fs::remove_dir_all(&spill_dir);
+    }
+
+    #[tokio::test]
+    async fn step33_ptl_overflow_falls_back_to_head_truncation_when_compaction_unavailable() {
+        let provider: Arc<dyn LlmProvider> = Arc::new(VcrProvider::from_interactions(
+            ProviderFamily::OpenAiChat,
+            vec![
+                VcrInteraction {
+                    request_hash: "ignored".into(),
+                    model: "gpt-4o".into(),
+                    initial_error: Some(orangeagent_ai::VcrErrorKind::ContextOverflow {
+                        message: "prompt is too long".into(),
+                    }),
+                    items: vec![],
+                },
+                VcrInteraction {
+                    request_hash: "ignored".into(),
+                    model: "gpt-4o".into(),
+                    initial_error: None,
+                    items: vec![
+                        VcrItem::Event {
+                            event: StreamEvent::TextDelta {
+                                text: "Recovered via PTL head truncation.".into(),
+                            },
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::Done {
+                                reason: FinishReason::Stop,
+                            },
+                        },
+                    ],
+                },
+            ],
+            false,
+        ));
+
+        let agent = AgentLoop::new(
+            provider,
+            ToolRegistry::new(),
+            CompositeHook::new(),
+            LoopConfig::new("gpt-4o"),
+        );
+
+        let mut messages = vec![
+            Message::user("round 1"),
+            Message {
+                role: orangeagent_ai::Role::Assistant,
+                content: vec![ContentBlock::ToolCall {
+                    id: "c1".into(),
+                    name: "read".into(),
+                    arguments: json!({ "path": "a.rs" }),
+                }],
+            },
+            Message::tool_result("c1", "a".repeat(500), false),
+            Message::user("round 2: final question"),
+        ];
+
+        let outcome = agent
+            .run_turn(
+                "turn_ptl_head_drop",
+                &mut messages,
+                &SteerQueue::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert!(matches!(
+            outcome,
+            TurnOutcome::Completed { ref final_text, .. }
+                if final_text == "Recovered via PTL head truncation."
+        ));
+        assert_eq!(
+            orangeagent_context::validate_tool_call_closure(&messages),
+            Ok(())
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn step33_compaction_trigger_forces_compaction_before_next_model_turn() {
+        struct TriggerCompactTool {
+            trigger: CompactionTrigger,
+        }
+
+        #[async_trait]
+        impl Tool for TriggerCompactTool {
+            fn name(&self) -> &'static str {
+                "compact"
+            }
+
+            fn description(&self) -> &'static str {
+                "Compact history"
+            }
+
+            fn parameters_schema(&self) -> Value {
+                json!({ "type": "object" })
+            }
+
+            async fn execute(&self, _args: Value, _ctx: &ToolContext) -> ToolOutput {
+                self.trigger.request(CompactionRequest {
+                    mode: CompactionRequestMode::Full,
+                    reason: Some("phase 1 complete".into()),
+                });
+                ToolOutput::ok("Compaction scheduled.")
+            }
+        }
+
+        let provider: Arc<dyn LlmProvider> = Arc::new(VcrProvider::from_interactions(
+            ProviderFamily::OpenAiChat,
+            vec![
+                VcrInteraction {
+                    request_hash: "ignored".into(),
+                    model: "gpt-4o".into(),
+                    initial_error: None,
+                    items: vec![
+                        VcrItem::Event {
+                            event: StreamEvent::ToolCallStart {
+                                index: 0,
+                                id: "cmp_1".into(),
+                                name: "compact".into(),
+                            },
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::ToolCallArgsDelta {
+                                index: 0,
+                                json_fragment: "{}".into(),
+                            },
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::Done {
+                                reason: FinishReason::ToolCalls,
+                            },
+                        },
+                    ],
+                },
+                VcrInteraction {
+                    request_hash: "ignored".into(),
+                    model: "gpt-4o".into(),
+                    initial_error: None,
+                    items: vec![
+                        VcrItem::Event {
+                            event: StreamEvent::TextDelta {
+                                text: "Continued after compact.".into(),
+                            },
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::Done {
+                                reason: FinishReason::Stop,
+                            },
+                        },
+                    ],
+                },
+            ],
+            false,
+        ));
+
+        let gov = ContextGovernance::new(
+            CompactionConfig {
+                context_window: 200_000,
+                watermark_ratio: 0.75,
+                protected_tail_ratio: 0.25,
+                min_protected_groups: 1,
+            },
+            SpillConfig::default(),
+            Arc::new(orangeagent_context::DeterministicFallbackSummarizer),
+            None,
+        );
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(TriggerCompactTool {
+            trigger: gov.compaction_trigger(),
+        }));
+
+        let agent = AgentLoop::new(
+            provider,
+            registry,
+            CompositeHook::new(),
+            LoopConfig::new("gpt-4o"),
+        )
+        .with_context_governance(gov.clone());
+
+        let mut messages = vec![
+            Message::user("old goal"),
+            Message {
+                role: orangeagent_ai::Role::Assistant,
+                content: vec![ContentBlock::ToolCall {
+                    id: "old_1".into(),
+                    name: "read".into(),
+                    arguments: json!({ "path": "old.rs" }),
+                }],
+            },
+            Message::tool_result("old_1", "old file content", false),
+            Message::user("now compact"),
+        ];
+
+        let outcome = agent
+            .run_turn(
+                "turn_compact_tool",
+                &mut messages,
+                &SteerQueue::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        assert!(gov.take_last_compaction().is_some());
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.text_content().contains("[Compaction Summary]")),
+            "expected [Compaction Summary] after compact tool call"
+        );
+        assert_eq!(
+            orangeagent_context::validate_tool_call_closure(&messages),
+            Ok(())
+        );
     }
 }

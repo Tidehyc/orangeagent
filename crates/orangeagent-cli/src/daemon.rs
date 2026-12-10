@@ -10,11 +10,11 @@ use orangeagent_core::{
     AgentEvent, AgentLoop, CompositeHook, LoopConfig, ToolRegistry, TurnOutcome,
 };
 use orangeagent_harness::{
-    AskUserAnswer, AskUserBroker, AskUserTool, ChannelSubagentSink, DEFAULT_MCP_LAZY_THRESHOLD,
-    ExternalHooksRunner, LspDiagnosticsHook, LspManager, McpClientManager, PendingQuestion,
-    SubagentHooksFactory, SubagentRuntimeConfig, SubagentTool, WorkspaceContext,
-    WorkspaceExtensions, WorktreeManager, register_agent_tools, register_core_tools_with_sandbox,
-    register_mcp_tools,
+    AskUserAnswer, AskUserBroker, AskUserTool, ChannelSubagentSink, CompactTool,
+    DEFAULT_MCP_LAZY_THRESHOLD, ExternalHooksRunner, LspDiagnosticsHook, LspManager,
+    McpClientManager, PendingQuestion, SubagentHooksFactory, SubagentRuntimeConfig, SubagentTool,
+    WorkspaceContext, WorkspaceExtensions, WorktreeManager, register_agent_tools,
+    register_core_tools_with_sandbox, register_mcp_tools,
 };
 use orangeagent_sandbox::{ApprovalBroker, ApprovalDecision, OsSandbox, PendingApproval};
 use orangeagent_spine::transport::{
@@ -243,12 +243,20 @@ impl TurnExecutor for DaemonTurnExecutor {
         }
         messages.push(Message::user(&ctx.text));
 
+        let context_governance = build_context_governance(
+            Arc::clone(&self.runtime.provider),
+            &self.runtime.model,
+            &self.runtime.data_dir,
+        );
         let mut registry = ToolRegistry::new();
         register_core_tools_with_sandbox(
             &mut registry,
             self.runtime.workspace.clone(),
             self.runtime.os_sandbox.clone(),
         );
+        registry.register(Arc::new(CompactTool::new(
+            context_governance.compaction_trigger(),
+        )));
         if let Some(index) = &self.runtime.memory_index {
             let rewrite_model = self
                 .runtime
@@ -327,11 +335,6 @@ impl TurnExecutor for DaemonTurnExecutor {
             }
         });
 
-        let context_governance = build_context_governance(
-            Arc::clone(&self.runtime.provider),
-            &self.runtime.model,
-            &self.runtime.data_dir,
-        );
         let agent_loop =
             AgentLoop::new(Arc::clone(&self.runtime.provider), registry, hooks, config)
                 .with_context_governance(context_governance.clone());

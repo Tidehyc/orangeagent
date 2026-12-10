@@ -44,6 +44,7 @@ pub use tools::ask_user::{
     PendingQuestion, QuestionOption,
 };
 pub use tools::bash::BashTool;
+pub use tools::compact::CompactTool;
 pub use tools::edit::EditTool;
 pub use tools::glob::GlobTool;
 pub use tools::grep::GrepTool;

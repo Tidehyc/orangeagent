@@ -13,11 +13,12 @@ pub mod tokens;
 pub use assembler::{AssembledContext, ContextAssembler};
 pub use compaction::{
     ClosureViolation, CompactionConfig, CompactionOutcome, CompactionRecord, CompactionSummarizer,
-    CompactionSummary, DEFAULT_PROTECTED_TAIL_RATIO, DEFAULT_WATERMARK_RATIO,
-    DeterministicFallbackSummarizer, LlmCompactionSummarizer, ResilientCompactionSummarizer,
-    compact_if_needed, find_atomic_split_index, merge_deterministic_compaction_artifacts,
-    merge_deterministic_modified_files, micro_compact_messages, partition_atomic_groups,
-    validate_tool_call_closure,
+    CompactionSummary, DEFAULT_CACHE_EXPIRY_SECS, DEFAULT_PROTECTED_TAIL_RATIO,
+    DEFAULT_WATERMARK_RATIO, DeterministicFallbackSummarizer, LlmCompactionSummarizer,
+    MAX_CONSECUTIVE_COMPACTION_FAILURES, ResilientCompactionSummarizer, compact_if_needed,
+    find_atomic_split_index, merge_deterministic_compaction_artifacts,
+    merge_deterministic_modified_files, micro_compact_if_cache_expired, micro_compact_messages,
+    partition_atomic_groups, truncate_head_for_ptl_retry, validate_tool_call_closure,
 };
 pub use error::ContextError;
 pub use prefix::{
@@ -27,7 +28,8 @@ pub use prefix::{
 };
 pub use spill::{
     DEFAULT_HEAD_LINES, DEFAULT_MAX_INLINE_BYTES, DEFAULT_MAX_INLINE_LINES, DEFAULT_TAIL_LINES,
-    SpillConfig, SpillOutcome, spill_tool_output,
+    DEFAULT_TURN_TOOL_BUDGET_BYTES, SpillConfig, SpillOutcome, TurnToolOutputItem,
+    enforce_turn_tool_result_budget, spill_tool_output,
 };
 pub use tokens::{
     estimate_block_tokens, estimate_message_tokens, estimate_messages_tokens,

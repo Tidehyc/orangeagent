@@ -8,6 +8,8 @@ use crate::ContextError;
 
 /// Default inline byte cap before spilling full tool output to disk (`30 KB`).
 pub const DEFAULT_MAX_INLINE_BYTES: usize = 30 * 1024;
+/// Default aggregate per-turn tool output byte budget before largest-first spilling (`200 KB`).
+pub const DEFAULT_TURN_TOOL_BUDGET_BYTES: usize = 200 * 1024;
 /// Default inline line cap before spilling full tool output to disk (`500` lines).
 pub const DEFAULT_MAX_INLINE_LINES: usize = 500;
 /// Default head lines preserved in the inline pointer preview.
@@ -88,6 +90,95 @@ pub fn spill_tool_output(
         original_bytes,
         original_lines,
     })
+}
+
+/// Single tool result candidate evaluated by [`enforce_turn_tool_result_budget`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnToolOutputItem {
+    pub call_id: String,
+    pub tool_name: String,
+    pub content: String,
+}
+
+/// Enforce an aggregate per-turn byte budget across all tool outputs in a turn by
+/// spilling the largest eligible outputs to disk first.
+///
+/// Exempts `read` outputs (to prevent read/spill loops) and outputs already replaced
+/// by a spill pointer. Returns the number of items spilled by this pass.
+pub fn enforce_turn_tool_result_budget(
+    artifacts_root: &Path,
+    turn_id: &str,
+    items: &mut [TurnToolOutputItem],
+    turn_budget_bytes: usize,
+    config: &SpillConfig,
+) -> Result<usize, ContextError> {
+    let mut total_bytes: usize = items.iter().map(|it| it.content.len()).sum();
+    if total_bytes <= turn_budget_bytes {
+        return Ok(0);
+    }
+
+    let mut candidate_indices: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            (item.tool_name != "read"
+                && !item.content.is_empty()
+                && !item.content.contains("[Full output saved to "))
+            .then_some(idx)
+        })
+        .collect();
+    candidate_indices.sort_by(|&a, &b| {
+        items[b]
+            .content
+            .len()
+            .cmp(&items[a].content.len())
+            .then(a.cmp(&b))
+    });
+
+    let mut spilled_count = 0usize;
+    let safe_turn = sanitize_segment(turn_id);
+    let target_dir = artifacts_root.join(safe_turn);
+
+    for idx in candidate_indices {
+        if total_bytes <= turn_budget_bytes {
+            break;
+        }
+        let old_len = items[idx].content.len();
+        if old_len <= SINGLE_LINE_HEAD_BYTES + SINGLE_LINE_TAIL_BYTES {
+            continue;
+        }
+        fs::create_dir_all(&target_dir)?;
+        let safe_call = sanitize_segment(&items[idx].call_id);
+        let target_path = target_dir.join(format!("{safe_call}.txt"));
+        atomic_write(&target_path, items[idx].content.as_bytes())?;
+
+        let compact_cfg = SpillConfig {
+            max_inline_bytes: config.max_inline_bytes,
+            max_inline_lines: config.max_inline_lines,
+            head_lines: config.head_lines.min(16),
+            tail_lines: config.tail_lines.min(16),
+        };
+        let lines: Vec<&str> = items[idx].content.lines().collect();
+        let mut preview = build_preview(&items[idx].content, &lines, &target_path, &compact_cfg);
+        if preview.len() > SINGLE_LINE_HEAD_BYTES + SINGLE_LINE_TAIL_BYTES + 512 {
+            // Fall back to byte-bounded head+tail preview when lines themselves are wide.
+            let head = utf8_prefix(&items[idx].content, SINGLE_LINE_HEAD_BYTES);
+            let tail = utf8_suffix(&items[idx].content, SINGLE_LINE_TAIL_BYTES);
+            let omitted = old_len.saturating_sub(head.len() + tail.len());
+            preview = format!(
+                "{head}\n... [omitted {omitted} bytes / {old_len} total bytes] ...\n{tail}\n\n[Full output saved to {}, use read/grep to inspect]",
+                target_path.display()
+            );
+        }
+
+        if preview.len() < old_len {
+            total_bytes = total_bytes.saturating_sub(old_len - preview.len());
+            items[idx].content = preview;
+            spilled_count += 1;
+        }
+    }
+
+    Ok(spilled_count)
 }
 
 fn sanitize_segment(raw: &str) -> String {
@@ -233,5 +324,53 @@ mod tests {
         );
         assert!(outcome2.inline_content.len() < 5_000);
         assert!(outcome2.inline_content.contains("use read/grep to inspect"));
+    }
+
+    #[test]
+    fn turn_tool_budget_spills_ten_25kb_outputs_largest_first_and_exempts_read() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = SpillConfig::default();
+
+        let mut items: Vec<TurnToolOutputItem> = (1..=10)
+            .map(|i| TurnToolOutputItem {
+                call_id: format!("call_{i}"),
+                tool_name: "bash".to_owned(),
+                content: format!("item-{i:02}: {}", "x".repeat(25 * 1024)),
+            })
+            .collect();
+        items.push(TurnToolOutputItem {
+            call_id: "call_read".to_owned(),
+            tool_name: "read".to_owned(),
+            content: "r".repeat(25 * 1024),
+        });
+
+        let spilled = enforce_turn_tool_result_budget(
+            dir.path(),
+            "turn_budget",
+            &mut items,
+            DEFAULT_TURN_TOOL_BUDGET_BYTES,
+            &cfg,
+        )
+        .expect("enforce budget");
+
+        assert!(
+            spilled >= 3,
+            "expected >=3 largest bash outputs spilled, got {spilled}"
+        );
+        let non_read_bytes: usize = items
+            .iter()
+            .filter(|it| it.tool_name != "read")
+            .map(|it| it.content.len())
+            .sum();
+        assert!(
+            non_read_bytes <= DEFAULT_TURN_TOOL_BUDGET_BYTES,
+            "non-read bytes {non_read_bytes} still exceeded budget"
+        );
+        let read_item = items
+            .iter()
+            .find(|it| it.tool_name == "read")
+            .expect("read item");
+        assert_eq!(read_item.content.len(), 25 * 1024);
+        assert!(!read_item.content.contains("[Full output saved to "));
     }
 }

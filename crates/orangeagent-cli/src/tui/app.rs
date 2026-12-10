@@ -15,10 +15,11 @@ use orangeagent_core::{
 };
 use orangeagent_harness::{
     AskUserBroker, AskUserId, AskUserRequest, AskUserTool, BackgroundSubagentReport,
-    BackgroundSubagentSink, DEFAULT_MCP_LAZY_THRESHOLD, ExternalHooksRunner, LspDiagnosticsHook,
-    LspManager, McpClientManager, PendingQuestion, QuestionOption, SubagentHooksFactory,
-    SubagentRuntimeConfig, SubagentTool, WorkspaceContext, WorkspaceExtensions, WorktreeManager,
-    register_agent_tools, register_core_tools_with_sandbox, register_mcp_tools,
+    BackgroundSubagentSink, CompactTool, DEFAULT_MCP_LAZY_THRESHOLD, ExternalHooksRunner,
+    LspDiagnosticsHook, LspManager, McpClientManager, PendingQuestion, QuestionOption,
+    SubagentHooksFactory, SubagentRuntimeConfig, SubagentTool, WorkspaceContext,
+    WorkspaceExtensions, WorktreeManager, register_agent_tools, register_core_tools_with_sandbox,
+    register_mcp_tools,
 };
 use orangeagent_sandbox::{
     ApprovalBroker, ApprovalDecision, ApprovalId, ApprovalRequest, OsSandbox, PendingApproval,
@@ -661,8 +662,12 @@ fn spawn_turn_task(
         let initial_len = messages.len();
         messages.push(Message::user(prompt));
 
+        let context_governance = build_context_governance(Arc::clone(&provider), &model, &data_dir);
         let mut registry = ToolRegistry::new();
         register_core_tools_with_sandbox(&mut registry, workspace.clone(), os_sandbox);
+        registry.register(Arc::new(CompactTool::new(
+            context_governance.compaction_trigger(),
+        )));
         if let Some(index) = &memory_index {
             let rewrite_model = explore_model.as_deref().unwrap_or(&model);
             registry.register(Arc::new(
@@ -717,7 +722,6 @@ fn spawn_turn_task(
             cancel.clone(),
         )));
 
-        let context_governance = build_context_governance(Arc::clone(&provider), &model, &data_dir);
         let mut config = LoopConfig::new(model);
         config.system = Some(system_prompt);
         config.max_iterations = max_iterations;

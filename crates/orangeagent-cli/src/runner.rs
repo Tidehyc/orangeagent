@@ -17,10 +17,10 @@ use orangeagent_core::{
     AgentLoop, CompositeHook, ContextGovernance, LoopConfig, SteerQueue, ToolRegistry, TurnOutcome,
 };
 use orangeagent_harness::{
-    AskUserBroker, AskUserTool, ChannelSubagentSink, DEFAULT_MCP_LAZY_THRESHOLD, LspConfig,
-    LspDiagnosticsHook, LspManager, McpClientManager, McpConfig, ShadowCheckpoint, ShadowGit,
-    ShadowGitConfig, SnapshotOutcome, SubagentHooksFactory, SubagentRuntimeConfig, SubagentTool,
-    WorkspaceContext, WorkspaceExtensions, WorktreeManager, register_agent_tools,
+    AskUserBroker, AskUserTool, ChannelSubagentSink, CompactTool, DEFAULT_MCP_LAZY_THRESHOLD,
+    LspConfig, LspDiagnosticsHook, LspManager, McpClientManager, McpConfig, ShadowCheckpoint,
+    ShadowGit, ShadowGitConfig, SnapshotOutcome, SubagentHooksFactory, SubagentRuntimeConfig,
+    SubagentTool, WorkspaceContext, WorkspaceExtensions, WorktreeManager, register_agent_tools,
     register_core_tools_with_sandbox, register_mcp_tools,
 };
 use orangeagent_sandbox::{OsSandbox, SandboxPolicy};
@@ -172,8 +172,10 @@ where
     )?;
 
     let os_sandbox = init_optional_os_sandbox(workspace.root(), &data_dir);
+    let context_gov = build_context_governance(Arc::clone(&provider), &args.model, &data_dir);
     let mut registry = ToolRegistry::new();
     register_core_tools_with_sandbox(&mut registry, workspace.clone(), os_sandbox);
+    registry.register(Arc::new(CompactTool::new(context_gov.compaction_trigger())));
 
     let memory_index = open_optional_memory_index(&data_dir);
     if let Some(index) = &memory_index {
@@ -245,7 +247,6 @@ where
     if let Some(lsp_mgr) = build_optional_lsp_manager(args.lsp, workspace.root()) {
         hooks.push(Arc::new(LspDiagnosticsHook::new(lsp_mgr)));
     }
-    let context_gov = build_context_governance(Arc::clone(&provider), &args.model, &data_dir);
     let agent = AgentLoop::new(provider, registry, hooks, config)
         .with_context_governance(context_gov.clone());
 
