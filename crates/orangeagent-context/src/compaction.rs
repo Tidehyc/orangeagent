@@ -82,6 +82,8 @@ pub struct CompactionSummary {
     #[serde(default)]
     pub pending_and_errors: Vec<String>,
     #[serde(default)]
+    pub pending_tasks: Vec<String>,
+    #[serde(default)]
     pub inspected_anchors: Vec<String>,
     #[serde(default)]
     pub recovered_snippets: Vec<String>,
@@ -101,6 +103,7 @@ impl CompactionSummary {
             "Pending & Unresolved Errors",
             &self.pending_and_errors,
         );
+        write_bullet_section(&mut out, "Pending Tasks", &self.pending_tasks);
         if !self.inspected_anchors.is_empty() {
             write_bullet_section(
                 &mut out,
@@ -345,6 +348,7 @@ impl CompactionSummarizer for DeterministicFallbackSummarizer {
             key_decisions: decisions,
             hard_constraints,
             pending_and_errors: errors,
+            pending_tasks: extract_pending_tasks(prefix_messages),
             inspected_anchors,
             recovered_snippets,
         })
@@ -972,6 +976,67 @@ pub fn merge_deterministic_compaction_artifacts(
     if summary.recovered_snippets.is_empty() {
         summary.recovered_snippets = extract_recent_read_snippets(prefix_messages);
     }
+
+    let det_tasks = extract_pending_tasks(prefix_messages);
+    let mut seen_tasks: HashSet<String> = summary.pending_tasks.iter().cloned().collect();
+    for task in det_tasks {
+        if seen_tasks.insert(task.clone()) {
+            summary.pending_tasks.push(task);
+        }
+    }
+}
+
+fn extract_pending_tasks(prefix_messages: &[Message]) -> Vec<String> {
+    let failed_call_ids: HashSet<&str> = prefix_messages
+        .iter()
+        .flat_map(|msg| msg.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_call_id,
+                is_error: true,
+                ..
+            } => Some(tool_call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    let mut latest_todos: Option<Vec<String>> = None;
+    for msg in prefix_messages {
+        for block in &msg.content {
+            if let ContentBlock::ToolCall {
+                id,
+                name,
+                arguments,
+            } = block
+                && !failed_call_ids.contains(id.as_str())
+                && name == "todo_write"
+                && let Some(todos) = arguments.get("todos").and_then(|v| v.as_array())
+            {
+                let mut pending = Vec::new();
+                for item in todos {
+                    let status = item
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("pending");
+                    if status == "completed" {
+                        continue;
+                    }
+                    let Some(content) = item.get("content").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let active = item
+                        .get("active_form")
+                        .or_else(|| item.get("activeForm"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map_or_else(String::new, |s| format!(" ({s})"));
+                    pending.push(format!("[{status}] {content}{active}"));
+                }
+                latest_todos = Some(pending);
+            }
+        }
+    }
+    latest_todos.unwrap_or_default()
 }
 
 /// Merge deterministically extracted edited/created file paths from `prefix_messages` into
@@ -1083,6 +1148,7 @@ fn parse_summary_with_flag(raw: &str) -> (CompactionSummary, bool) {
         key_decisions: Vec::new(),
         hard_constraints: Vec::new(),
         pending_and_errors: Vec::new(),
+        pending_tasks: Vec::new(),
         inspected_anchors: Vec::new(),
         recovered_snippets: Vec::new(),
     };
@@ -1444,6 +1510,7 @@ mod tests {
             key_decisions: vec!["Adjust boundary slice".into()],
             hard_constraints: Vec::new(),
             pending_and_errors: vec![],
+            pending_tasks: Vec::new(),
             inspected_anchors: Vec::new(),
             recovered_snippets: Vec::new(),
         };
@@ -1758,5 +1825,46 @@ mod tests {
 
         let single_group = vec![Message::user("only one group")];
         assert!(truncate_head_for_ptl_retry(&single_group, 1, None).is_none());
+    }
+
+    #[test]
+    fn step37_compaction_preserves_unfinished_todo_tasks() {
+        let messages = vec![
+            Message::user("plan work"),
+            Message {
+                role: orangeagent_ai::Role::Assistant,
+                content: vec![ContentBlock::ToolCall {
+                    id: "tc1".into(),
+                    name: "todo_write".into(),
+                    arguments: serde_json::json!({
+                        "todos": [
+                            { "content": "Done step", "status": "completed" },
+                            { "content": "Active step", "status": "in_progress", "active_form": "Running active step" },
+                            { "content": "Next step", "status": "pending" }
+                        ]
+                    }),
+                }],
+            },
+            Message::tool_result("tc1", "{\"updated\":true}", false),
+        ];
+
+        let mut summary = CompactionSummary {
+            goal: "Ship Step 37".into(),
+            ..CompactionSummary::default()
+        };
+        merge_deterministic_compaction_artifacts(&mut summary, &messages);
+
+        assert_eq!(
+            summary.pending_tasks,
+            vec![
+                "[in_progress] Active step (Running active step)".to_string(),
+                "[pending] Next step".to_string(),
+            ]
+        );
+        let md = summary.render_markdown();
+        assert!(md.contains("## Pending Tasks"));
+        assert!(md.contains("Active step (Running active step)"));
+        assert!(md.contains("Next step"));
+        assert!(!md.contains("Done step"));
     }
 }

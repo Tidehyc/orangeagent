@@ -56,6 +56,7 @@ pub use tools::subagent::{
     SubagentHooksFactory, SubagentIsolation, SubagentMode, SubagentRuntimeConfig, SubagentTool,
     SubagentTracker,
 };
+pub use tools::todo::{TodoItem, TodoNagHook, TodoStatus, TodoTracker, TodoWriteTool};
 pub use tools::write::WriteTool;
 pub use workspace::{ReadFileTracker, WorkspaceContext};
 pub use worktree::{
@@ -106,6 +107,7 @@ pub fn register_core_tools_with_runtime(
     let bash_task = BashTaskTool::new(bash.tracker().clone());
     registry.register(Arc::new(bash));
     registry.register(Arc::new(bash_task));
+    registry.register(Arc::new(TodoWriteTool::new()));
 }
 
 /// Register the Step 20 delegation & clarification tools (`subagent` + `ask_user`) into `registry`.

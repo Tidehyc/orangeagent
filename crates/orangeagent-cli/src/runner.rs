@@ -24,7 +24,9 @@ use orangeagent_harness::{
     register_core_tools_with_runtime, register_mcp_tools,
 };
 use orangeagent_sandbox::{OsSandbox, SandboxPolicy};
-use orangeagent_spine::{EntryKind, JsonlSessionStore, MemorySearchTool, SqliteSessionIndex};
+use orangeagent_spine::{
+    EntryKind, JsonlSessionStore, MemorySearchTool, SqliteSessionIndex, TaskGraphTool, TaskStore,
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -182,6 +184,9 @@ where
         Some(steer.clone()),
     );
     registry.register(Arc::new(CompactTool::new(context_gov.compaction_trigger())));
+    registry.register(Arc::new(TaskGraphTool::new(TaskStore::new(
+        workspace.root().join(".tasks"),
+    ))));
 
     let memory_index = open_optional_memory_index(&data_dir);
     if let Some(index) = &memory_index {

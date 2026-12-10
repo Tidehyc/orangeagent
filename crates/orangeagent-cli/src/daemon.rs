@@ -25,7 +25,7 @@ use orangeagent_spine::transport::{
 };
 use orangeagent_spine::{
     JsonlSessionStore, MemorySearchTool, PoolConfig, SchedulerConfig, SpineScheduler,
-    SqliteSessionIndex, TurnContext, TurnExecutor, TurnRequest,
+    SqliteSessionIndex, TaskGraphTool, TaskStore, TurnContext, TurnExecutor, TurnRequest,
 };
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -258,6 +258,9 @@ impl TurnExecutor for DaemonTurnExecutor {
         registry.register(Arc::new(CompactTool::new(
             context_governance.compaction_trigger(),
         )));
+        registry.register(Arc::new(TaskGraphTool::new(TaskStore::new(
+            self.runtime.workspace.root().join(".tasks"),
+        ))));
         if let Some(index) = &self.runtime.memory_index {
             let rewrite_model = self
                 .runtime

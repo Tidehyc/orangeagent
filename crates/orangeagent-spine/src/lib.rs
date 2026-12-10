@@ -9,6 +9,7 @@ pub mod memory_search;
 pub mod pools;
 pub mod scheduler;
 pub mod session;
+pub mod tasks;
 pub mod transport;
 pub mod turn;
 
@@ -23,6 +24,7 @@ pub use session::sqlite::{
     MemorySearchHit, RebuildReport, SessionRecord, SqliteIndexError, SqliteSessionIndex,
     UsageLedgerEntry, UsageSummary,
 };
+pub use tasks::{TaskError, TaskGraphTool, TaskRecord, TaskStatus, TaskStore};
 pub use turn::{
     BusyPolicy, Origin, SpineError, TurnContext, TurnExecutor, TurnHandle, TurnReceipt, TurnRequest,
 };

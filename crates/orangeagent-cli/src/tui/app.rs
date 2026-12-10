@@ -30,7 +30,8 @@ use orangeagent_spine::transport::{
     PendingQuestionInfo, QuestionReply,
 };
 use orangeagent_spine::{
-    BusyPolicy, MemorySearchTool, OriginPools, PoolConfig, SqliteSessionIndex,
+    BusyPolicy, MemorySearchTool, OriginPools, PoolConfig, SqliteSessionIndex, TaskGraphTool,
+    TaskStore,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::text::{Line, Span};
@@ -673,6 +674,9 @@ fn spawn_turn_task(
         registry.register(Arc::new(CompactTool::new(
             context_governance.compaction_trigger(),
         )));
+        registry.register(Arc::new(TaskGraphTool::new(TaskStore::new(
+            workspace.root().join(".tasks"),
+        ))));
         if let Some(index) = &memory_index {
             let rewrite_model = explore_model.as_deref().unwrap_or(&model);
             registry.register(Arc::new(
