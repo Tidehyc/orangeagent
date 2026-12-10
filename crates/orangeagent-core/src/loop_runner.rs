@@ -20,9 +20,9 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    AgentEvent, CompositeHook, ConcurrencyMode, EventSink, HookDecision, HookEvent, HookPhase,
-    RecoveryConfig, RecoveryState, Tool, ToolContext, ToolOutput, ToolRegistry, TransientDecision,
-    TurnOutcome, parse_tool_arguments,
+    AgentEvent, CompositeHook, EventSink, HookDecision, HookEvent, HookPhase, RecoveryConfig,
+    RecoveryState, Tool, ToolContext, ToolOutput, ToolRegistry, TransientDecision, TurnOutcome,
+    parse_tool_arguments,
 };
 
 /// Thread-safe FIFO mailbox for injecting mid-turn user steering messages.
@@ -311,8 +311,8 @@ impl ContextGovernance {
 /// Responsibilities:
 /// - Stream LLM deltas into structured assistant messages + [`AgentEvent`]s.
 /// - Dispatch all 6 [`HookPhase`] checkpoints via [`CompositeHook`].
-/// - Batch contiguous [`ConcurrencyMode::ReadOnlyParallel`] tool calls via `join_all`
-///   while executing [`ConcurrencyMode::ExclusiveSequential`] calls strictly in order.
+/// - Batch contiguous concurrency-safe tool calls ([`Tool::is_concurrency_safe`]) via `join_all`
+///   while executing sequential calls strictly in order.
 /// - Self-heal empty responses and malformed tool JSON within bounded budgets.
 /// - Drain [`SteerQueue`] after tool execution and honor [`CancellationToken`] promptly.
 /// - Optionally enforce [`ContextGovernance`] (30KB spill-to-disk + 75% watermark compaction).
@@ -1596,8 +1596,8 @@ fn build_tool_call_assistant_message(
     }
 }
 
-/// Group contiguous [`ConcurrencyMode::ReadOnlyParallel`] calls into parallel batches
-/// while isolating [`ConcurrencyMode::ExclusiveSequential`] (and unknown/malformed) calls.
+/// Group contiguous concurrency-safe calls (via [`Tool::is_concurrency_safe`]) into parallel
+/// batches while isolating sequential and unknown/malformed calls.
 fn partition_tool_batches(calls: Vec<PreparedToolCall>, registry: &ToolRegistry) -> Vec<ToolBatch> {
     let mut batches = Vec::new();
     let mut current_parallel = Vec::new();
@@ -1606,7 +1606,7 @@ fn partition_tool_batches(calls: Vec<PreparedToolCall>, registry: &ToolRegistry)
         let is_parallel = call.malformed_error.is_none()
             && registry
                 .get(&call.name)
-                .is_some_and(|t| t.concurrency_mode() == ConcurrencyMode::ReadOnlyParallel);
+                .is_some_and(|t| t.is_concurrency_safe(&call.arguments));
 
         if is_parallel {
             current_parallel.push(call);
@@ -1669,7 +1669,7 @@ mod tests {
     use orangeagent_ai::{ProviderFamily, VcrInteraction, VcrItem, VcrProvider};
     use tokio::sync::mpsc;
 
-    use crate::AgentHook;
+    use crate::{AgentHook, ConcurrencyMode};
 
     use super::*;
 
@@ -3898,6 +3898,209 @@ mod tests {
         assert_eq!(
             orangeagent_context::validate_tool_call_closure(&messages),
             Ok(())
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn step34_partition_uses_is_concurrency_safe_for_arg_level_parallelism() {
+        struct ArgBashLikeTool {
+            in_flight: Arc<AtomicUsize>,
+            max_parallel: Arc<AtomicUsize>,
+            log: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl Tool for ArgBashLikeTool {
+            fn name(&self) -> &str {
+                "bash"
+            }
+
+            fn description(&self) -> &str {
+                "arg-level bash mock"
+            }
+
+            fn parameters_schema(&self) -> Value {
+                json!({ "type": "object" })
+            }
+
+            fn concurrency_mode(&self) -> ConcurrencyMode {
+                ConcurrencyMode::ExclusiveSequential
+            }
+
+            fn is_concurrency_safe(&self, args: &Value) -> bool {
+                matches!(
+                    args.get("command").and_then(Value::as_str),
+                    Some("git status" | "ls")
+                )
+            }
+
+            async fn execute(&self, args: Value, _ctx: &ToolContext) -> ToolOutput {
+                let cmd = args
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_parallel.fetch_max(active, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                self.log.lock().expect("lock").push(cmd.clone());
+                ToolOutput::ok(format!("ran {cmd}"))
+            }
+        }
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_parallel = Arc::new(AtomicUsize::new(0));
+        let log = Arc::new(Mutex::new(Vec::new()));
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(ArgBashLikeTool {
+            in_flight: Arc::clone(&in_flight),
+            max_parallel: Arc::clone(&max_parallel),
+            log: Arc::clone(&log),
+        }));
+
+        let calls = vec![
+            PreparedToolCall {
+                id: "c1".into(),
+                name: "bash".into(),
+                arguments: json!({ "command": "git status" }),
+                malformed_error: None,
+            },
+            PreparedToolCall {
+                id: "c2".into(),
+                name: "bash".into(),
+                arguments: json!({ "command": "ls" }),
+                malformed_error: None,
+            },
+            PreparedToolCall {
+                id: "c3".into(),
+                name: "bash".into(),
+                arguments: json!({ "command": "cargo build" }),
+                malformed_error: None,
+            },
+            PreparedToolCall {
+                id: "c4".into(),
+                name: "bash".into(),
+                arguments: json!({ "command": "git status" }),
+                malformed_error: None,
+            },
+        ];
+
+        let batches = partition_tool_batches(calls, &registry);
+        assert_eq!(
+            batches.len(),
+            3,
+            "expected [Parallel(2), Sequential, Parallel(1)]"
+        );
+        assert!(matches!(&batches[0], ToolBatch::Parallel(g) if g.len() == 2));
+        assert!(matches!(&batches[1], ToolBatch::Sequential(c) if c.id == "c3"));
+        assert!(matches!(&batches[2], ToolBatch::Parallel(g) if g.len() == 1));
+
+        let provider: Arc<dyn LlmProvider> = Arc::new(VcrProvider::from_interactions(
+            ProviderFamily::OpenAiChat,
+            vec![
+                VcrInteraction {
+                    request_hash: "ignored".into(),
+                    model: "gpt-4o".into(),
+                    initial_error: None,
+                    items: vec![
+                        VcrItem::Event {
+                            event: StreamEvent::ToolCallStart {
+                                index: 0,
+                                id: "b1".into(),
+                                name: "bash".into(),
+                            },
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::ToolCallArgsDelta {
+                                index: 0,
+                                json_fragment: json!({ "command": "git status" }).to_string(),
+                            },
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::ToolCallStart {
+                                index: 1,
+                                id: "b2".into(),
+                                name: "bash".into(),
+                            },
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::ToolCallArgsDelta {
+                                index: 1,
+                                json_fragment: json!({ "command": "ls" }).to_string(),
+                            },
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::ToolCallStart {
+                                index: 2,
+                                id: "b3".into(),
+                                name: "bash".into(),
+                            },
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::ToolCallArgsDelta {
+                                index: 2,
+                                json_fragment: json!({ "command": "cargo build" }).to_string(),
+                            },
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::Done {
+                                reason: FinishReason::ToolCalls,
+                            },
+                        },
+                    ],
+                },
+                VcrInteraction {
+                    request_hash: "ignored".into(),
+                    model: "gpt-4o".into(),
+                    initial_error: None,
+                    items: vec![
+                        VcrItem::Event {
+                            event: StreamEvent::TextDelta {
+                                text: "done".into(),
+                            },
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::Done {
+                                reason: FinishReason::Stop,
+                            },
+                        },
+                    ],
+                },
+            ],
+            false,
+        ));
+
+        let agent = AgentLoop::new(
+            provider,
+            registry,
+            CompositeHook::new(),
+            LoopConfig::new("gpt-4o"),
+        );
+        let mut messages = vec![Message::user("check status and build")];
+        let outcome = agent
+            .run_turn(
+                "turn_step34",
+                &mut messages,
+                &SteerQueue::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        assert_eq!(
+            max_parallel.load(Ordering::SeqCst),
+            2,
+            "git status + ls must execute concurrently"
+        );
+        let recorded = log.lock().expect("lock").clone();
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(
+            recorded[2], "cargo build",
+            "sequential mutation must run only after parallel group completes"
         );
     }
 }

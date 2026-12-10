@@ -68,6 +68,13 @@ pub trait Tool: Send + Sync {
         ConcurrencyMode::ExclusiveSequential
     }
 
+    /// Parameter-level concurrency classification. Defaults to falling back on
+    /// [`Tool::concurrency_mode`], allowing stateful tools such as `bash` to opt specific
+    /// read-only invocations into parallel execution while keeping mutations sequential.
+    fn is_concurrency_safe(&self, _args: &Value) -> bool {
+        matches!(self.concurrency_mode(), ConcurrencyMode::ReadOnlyParallel)
+    }
+
     /// Export this tool's LLM wire definition.
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
@@ -174,5 +181,54 @@ mod tests {
             reg.get("read").expect("read tool").concurrency_mode(),
             ConcurrencyMode::ReadOnlyParallel
         );
+    }
+
+    #[test]
+    fn step34_is_concurrency_safe_falls_back_to_concurrency_mode_and_allows_override() {
+        struct ArgAwareTool;
+
+        #[async_trait]
+        impl Tool for ArgAwareTool {
+            fn name(&self) -> &str {
+                "arg_aware"
+            }
+
+            fn description(&self) -> &str {
+                "arg-level concurrency test tool"
+            }
+
+            fn parameters_schema(&self) -> Value {
+                json!({ "type": "object" })
+            }
+
+            fn is_concurrency_safe(&self, args: &Value) -> bool {
+                args.get("readonly")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            }
+
+            async fn execute(&self, _args: Value, _ctx: &ToolContext) -> ToolOutput {
+                ToolOutput::ok("ok")
+            }
+        }
+
+        let ro = DummyTool {
+            name: "read",
+            mode: ConcurrencyMode::ReadOnlyParallel,
+        };
+        let rw = DummyTool {
+            name: "write",
+            mode: ConcurrencyMode::ExclusiveSequential,
+        };
+        assert!(ro.is_concurrency_safe(&json!({})));
+        assert!(!rw.is_concurrency_safe(&json!({})));
+
+        let aware = ArgAwareTool;
+        assert_eq!(
+            aware.concurrency_mode(),
+            ConcurrencyMode::ExclusiveSequential
+        );
+        assert!(aware.is_concurrency_safe(&json!({ "readonly": true })));
+        assert!(!aware.is_concurrency_safe(&json!({ "readonly": false })));
     }
 }

@@ -114,6 +114,12 @@ impl Tool for BashTool {
         ConcurrencyMode::ExclusiveSequential
     }
 
+    fn is_concurrency_safe(&self, args: &Value) -> bool {
+        args.get("command")
+            .and_then(Value::as_str)
+            .is_some_and(is_read_only_shell_command)
+    }
+
     async fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
         if ctx.cancel.is_cancelled() {
             return ToolOutput::error("bash cancelled");
@@ -460,6 +466,275 @@ fn format_output(
     out.trim_end().to_owned()
 }
 
+/// Conservatively classify whether a shell command is strictly read-only and safe to run
+/// concurrently with other read-only tools (no redirections, subshells, substitutions,
+/// or state-mutating programs/flags).
+pub(crate) fn is_read_only_shell_command(command: &str) -> bool {
+    let Some(segments) = parse_readonly_segments(command) else {
+        return false;
+    };
+    !segments.is_empty() && segments.iter().all(|seg| is_read_only_segment(seg))
+}
+
+fn parse_readonly_segments(command: &str) -> Option<Vec<Vec<String>>> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut cur_seg: Vec<String> = Vec::new();
+    let mut cur_tok = String::new();
+    let mut has_tok = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut chars = trimmed.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if matches!(ch, '\n' | '\r' | '\0' | '`') {
+            return None;
+        }
+        if escaped {
+            cur_tok.push(ch);
+            has_tok = true;
+            escaped = false;
+            continue;
+        }
+        if !in_single && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if !in_single && ch == '$' {
+            // Reject parameter/command expansions (`$VAR`, `$(...)`, `${...}`) outside single quotes.
+            return None;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            has_tok = true;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            has_tok = true;
+            continue;
+        }
+        if in_single || in_double {
+            cur_tok.push(ch);
+            has_tok = true;
+            continue;
+        }
+
+        match ch {
+            '<' | '>' | '(' | ')' | '{' | '}' => return None,
+            ';' | '&' | '|' => {
+                if ch == '&' && chars.peek() != Some(&'&') {
+                    return None;
+                }
+                if (ch == '&' || ch == '|') && chars.peek() == Some(&ch) {
+                    let _ = chars.next();
+                }
+                flush_token(&mut cur_tok, &mut has_tok, &mut cur_seg);
+                if cur_seg.is_empty() {
+                    return None;
+                }
+                segments.push(std::mem::take(&mut cur_seg));
+            }
+            c if c.is_whitespace() => flush_token(&mut cur_tok, &mut has_tok, &mut cur_seg),
+            other => {
+                cur_tok.push(other);
+                has_tok = true;
+            }
+        }
+    }
+
+    if in_single || in_double || escaped {
+        return None;
+    }
+    flush_token(&mut cur_tok, &mut has_tok, &mut cur_seg);
+    if cur_seg.is_empty() {
+        return None;
+    }
+    segments.push(cur_seg);
+    Some(segments)
+}
+
+fn flush_token(tok: &mut String, has_tok: &mut bool, seg: &mut Vec<String>) {
+    if *has_tok {
+        seg.push(std::mem::take(tok));
+        *has_tok = false;
+    }
+}
+
+fn normalize_readonly_cmd(raw: &str) -> Option<&str> {
+    if raw.is_empty() || raw.contains('=') {
+        return None;
+    }
+    if !raw.contains('/') {
+        return Some(raw);
+    }
+    raw.strip_prefix("/bin/")
+        .or_else(|| raw.strip_prefix("/usr/bin/"))
+        .or_else(|| raw.strip_prefix("/usr/local/bin/"))
+        .filter(|name| !name.is_empty() && !name.contains('/'))
+}
+
+fn is_read_only_segment(tokens: &[String]) -> bool {
+    let Some(cmd) = tokens.first().and_then(|t| normalize_readonly_cmd(t)) else {
+        return false;
+    };
+    let rest = &tokens[1..];
+    match cmd {
+        "ls" | "dir" | "vdir" | "pwd" | "cat" | "tac" | "nl" | "head" | "tail" | "wc" | "cut"
+        | "tr" | "uniq" | "rev" | "fold" | "fmt" | "column" | "expand" | "unexpand" | "grep"
+        | "egrep" | "fgrep" | "ag" | "ack" | "stat" | "file" | "readlink" | "realpath"
+        | "basename" | "dirname" | "du" | "df" | "which" | "uname" | "id" | "whoami"
+        | "hostname" | "date" | "printenv" | "echo" | "printf" | "diff" | "cmp" | "comm"
+        | "md5sum" | "sha1sum" | "sha256sum" | "sha512sum" | "cksum" | "tree" | "jq" => true,
+        "rg" => !rest.iter().any(|t| t == "--pre" || t.starts_with("--pre=")),
+        "sort" => !rest.iter().any(|t| {
+            t == "--output"
+                || t.starts_with("--output=")
+                || t == "--compress-program"
+                || t.starts_with("--compress-program=")
+                || (!t.starts_with("--") && t.starts_with('-') && t[1..].contains('o'))
+        }),
+        "find" => is_read_only_find(rest),
+        "git" => is_read_only_git(rest),
+        _ => false,
+    }
+}
+
+fn is_read_only_find(args: &[String]) -> bool {
+    !args.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "-delete"
+                | "-exec"
+                | "-execdir"
+                | "-ok"
+                | "-okdir"
+                | "-fls"
+                | "-fprint"
+                | "-fprint0"
+                | "-fprintf"
+        ) || t.starts_with("-exec")
+            || t.starts_with("-ok")
+            || t.starts_with("-fprint")
+    })
+}
+
+fn is_read_only_git(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !arg.starts_with('-') {
+            break;
+        }
+        match arg {
+            "-p"
+            | "--paginate"
+            | "--no-pager"
+            | "-P"
+            | "--literal-pathspecs"
+            | "--glob-pathspecs"
+            | "--noglob-pathspecs"
+            | "--no-optional-locks"
+            | "--bare" => {
+                i += 1;
+            }
+            "-C" | "--git-dir" | "--work-tree" => {
+                if i + 1 >= args.len() {
+                    return false;
+                }
+                i += 2;
+            }
+            a if a.starts_with("-C")
+                || a.starts_with("--git-dir=")
+                || a.starts_with("--work-tree=") =>
+            {
+                i += 1;
+            }
+            _ => return false,
+        }
+    }
+
+    let Some(sub) = args.get(i).map(String::as_str) else {
+        return false;
+    };
+    let sub_args = &args[i + 1..];
+    match sub {
+        "status" | "diff" | "log" | "show" | "blame" | "shortlog" | "grep" | "ls-files"
+        | "ls-tree" | "rev-parse" | "rev-list" | "describe" | "merge-base" | "cat-file"
+        | "check-ignore" => !sub_args
+            .iter()
+            .any(|a| a == "--output" || a.starts_with("--output=")),
+        "branch" => is_read_only_git_branch(sub_args),
+        "tag" => is_read_only_git_tag(sub_args),
+        "remote" => {
+            sub_args.is_empty()
+                || matches!(
+                    sub_args.first().map(String::as_str),
+                    Some("-v" | "--verbose" | "show" | "get-url")
+                ) && sub_args.len() <= 2
+        }
+        "reflog" => {
+            sub_args.is_empty() || matches!(sub_args.first().map(String::as_str), Some("show"))
+        }
+        "stash" => matches!(sub_args.first().map(String::as_str), Some("list" | "show")),
+        _ => false,
+    }
+}
+
+fn is_read_only_git_branch(args: &[String]) -> bool {
+    let mut explicitly_list = false;
+    let mut expect_flag_val = false;
+    for arg in args {
+        if expect_flag_val {
+            expect_flag_val = false;
+            continue;
+        }
+        match arg.as_str() {
+            "-a" | "--all" | "-r" | "--remotes" | "-v" | "-vv" | "--verbose" | "--show-current"
+            | "--abbrev" | "--no-abbrev" | "--color" | "--no-color" => {}
+            "-l" | "--list" => explicitly_list = true,
+            "--merged" | "--no-merged" | "--contains" | "--no-contains" | "--points-at"
+            | "--sort" => expect_flag_val = true,
+            a if a.starts_with("--merged=")
+                || a.starts_with("--no-merged=")
+                || a.starts_with("--contains=")
+                || a.starts_with("--no-contains=")
+                || a.starts_with("--points-at=")
+                || a.starts_with("--sort=") => {}
+            a if !a.starts_with('-') && explicitly_list => {}
+            _ => return false,
+        }
+    }
+    !expect_flag_val
+}
+
+fn is_read_only_git_tag(args: &[String]) -> bool {
+    let mut explicitly_list = false;
+    let mut expect_val = false;
+    for arg in args {
+        if expect_val {
+            expect_val = false;
+            continue;
+        }
+        match arg.as_str() {
+            "-l" | "--list" => explicitly_list = true,
+            "--sort" | "--contains" | "--no-contains" | "--merged" | "--no-merged"
+            | "--points-at" => expect_val = true,
+            a if a.starts_with("--sort=")
+                || a.starts_with("--contains=")
+                || a.starts_with("--points-at=") => {}
+            a if !a.starts_with('-') && explicitly_list => {}
+            _ => return false,
+        }
+    }
+    !expect_val
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
@@ -625,5 +900,272 @@ mod tests {
             blocked.content
         );
         assert!(!target.exists());
+    }
+
+    #[test]
+    fn step34_bash_is_concurrency_safe_allows_readonly_whitelist_and_rejects_mutations() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = WorkspaceContext::new(dir.path()).expect("ws");
+        let tool = BashTool::new(ws);
+
+        assert_eq!(
+            tool.concurrency_mode(),
+            ConcurrencyMode::ExclusiveSequential
+        );
+
+        let safe_cmds = [
+            "git status",
+            "git status -s",
+            "git diff HEAD~1 -- crates/orangeagent-core/src/tool.rs",
+            "git log -n 5 --oneline",
+            "git show HEAD:Cargo.toml",
+            "git branch --show-current",
+            "git branch -a",
+            "ls",
+            "ls -la crates/",
+            "pwd",
+            "cat Cargo.toml",
+            "rg 'fn execute' crates/",
+            "head -n 20 Cargo.toml",
+            "tail -n 20 Cargo.toml",
+            "wc -l Cargo.toml",
+            "git log -n 5 --oneline | head -n 2",
+            "pwd && ls -la",
+            "find crates -name '*.rs'",
+            "which cargo",
+        ];
+        for cmd in safe_cmds {
+            assert!(
+                tool.is_concurrency_safe(&json!({ "command": cmd })),
+                "expected read-only command to be concurrency-safe: `{cmd}`"
+            );
+        }
+
+        let unsafe_cmds = [
+            "echo hi > out.txt",
+            "cat a >> b",
+            "cat < in.txt",
+            "git status 2> err.log",
+            "rm -rf target",
+            "rm marker.txt",
+            "cargo build",
+            "cargo test",
+            "git checkout -- .",
+            "git commit -m 'msg'",
+            "git push origin main",
+            "git branch new-branch",
+            "git tag v1.0",
+            "ls && rm a",
+            "ls; touch b",
+            "cat $(echo a)",
+            "cat `echo a`",
+            "cat <(ls)",
+            "tee out.txt",
+            "ls | tee out.txt",
+            "find . -delete",
+            "find . -exec rm {} +",
+            "sort -o sorted.txt Cargo.toml",
+            "sed -i 's/a/b/' file.txt",
+            "rg --pre cat foo",
+            "echo hi &",
+            "FOO=bar ls",
+            "./ls -la",
+            "git status\nrm -rf target",
+            "",
+            "   ",
+        ];
+        for cmd in unsafe_cmds {
+            assert!(
+                !tool.is_concurrency_safe(&json!({ "command": cmd })),
+                "expected command to remain strictly sequential: `{cmd}`"
+            );
+        }
+        assert!(!tool.is_concurrency_safe(&json!({})));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn step34_agent_loop_runs_readonly_bash_calls_concurrently_and_serializes_writes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use async_trait::async_trait;
+        use orangeagent_ai::{
+            FinishReason, LlmProvider, Message, ProviderFamily, StreamEvent, VcrInteraction,
+            VcrItem, VcrProvider,
+        };
+        use orangeagent_core::{
+            AgentHook, AgentLoop, CompositeHook, HookDecision, HookEvent, HookPhase, LoopConfig,
+            SteerQueue, ToolRegistry, TurnOutcome,
+        };
+
+        struct ConcurrencyProbeHook {
+            in_flight: AtomicUsize,
+            max_during_readonly: AtomicUsize,
+            active_when_write_started: AtomicUsize,
+            completed_before_write: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl AgentHook for ConcurrencyProbeHook {
+            fn name(&self) -> &str {
+                "concurrency-probe"
+            }
+
+            async fn on_event(&self, event: &HookEvent) -> HookDecision {
+                if event.phase == HookPhase::BeforeToolUse
+                    && event.tool_name.as_deref() == Some("bash")
+                {
+                    let cmd = event
+                        .payload
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    if cmd.contains('>') {
+                        self.active_when_write_started
+                            .store(active, Ordering::SeqCst);
+                    } else {
+                        self.max_during_readonly.fetch_max(active, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                    }
+                } else if event.phase == HookPhase::AfterToolUse
+                    && event.tool_name.as_deref() == Some("bash")
+                {
+                    let cmd = event
+                        .payload
+                        .get("arguments")
+                        .and_then(|a| a.get("command"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    if !cmd.contains('>') {
+                        self.completed_before_write.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                HookDecision::PassThrough
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("hello.txt"), "world").expect("write");
+        let ws = WorkspaceContext::new(dir.path()).expect("ws");
+        let bash = Arc::new(BashTool::new(ws));
+
+        let mut registry = ToolRegistry::new();
+        registry.register(bash);
+
+        let probe = Arc::new(ConcurrencyProbeHook {
+            in_flight: AtomicUsize::new(0),
+            max_during_readonly: AtomicUsize::new(0),
+            active_when_write_started: AtomicUsize::new(0),
+            completed_before_write: AtomicUsize::new(0),
+        });
+        let mut hooks = CompositeHook::new();
+        hooks.push(Arc::clone(&probe) as Arc<dyn AgentHook>);
+
+        let provider: Arc<dyn LlmProvider> = Arc::new(VcrProvider::from_interactions(
+            ProviderFamily::OpenAiChat,
+            vec![
+                VcrInteraction {
+                    request_hash: "turn-0".into(),
+                    model: "gpt-4o".into(),
+                    initial_error: None,
+                    items: vec![
+                        VcrItem::Event {
+                            event: StreamEvent::ToolCallStart {
+                                index: 0,
+                                id: "b1".into(),
+                                name: "bash".into(),
+                            },
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::ToolCallArgsDelta {
+                                index: 0,
+                                json_fragment: json!({ "command": "git status" }).to_string(),
+                            },
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::ToolCallStart {
+                                index: 1,
+                                id: "b2".into(),
+                                name: "bash".into(),
+                            },
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::ToolCallArgsDelta {
+                                index: 1,
+                                json_fragment: json!({ "command": "ls" }).to_string(),
+                            },
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::ToolCallStart {
+                                index: 2,
+                                id: "b3".into(),
+                                name: "bash".into(),
+                            },
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::ToolCallArgsDelta {
+                                index: 2,
+                                json_fragment: json!({ "command": "echo hi > written.txt" })
+                                    .to_string(),
+                            },
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::Done {
+                                reason: FinishReason::ToolCalls,
+                            },
+                        },
+                    ],
+                },
+                VcrInteraction {
+                    request_hash: "turn-1".into(),
+                    model: "gpt-4o".into(),
+                    initial_error: None,
+                    items: vec![
+                        VcrItem::Event {
+                            event: StreamEvent::TextDelta { text: "ok".into() },
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::Done {
+                                reason: FinishReason::Stop,
+                            },
+                        },
+                    ],
+                },
+            ],
+            false,
+        ));
+
+        let agent = AgentLoop::new(provider, registry, hooks, LoopConfig::new("gpt-4o"));
+        let mut messages = vec![Message::user("inspect and write")];
+        let outcome = agent
+            .run_turn(
+                "turn_bash_step34",
+                &mut messages,
+                &SteerQueue::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        assert_eq!(
+            probe.max_during_readonly.load(Ordering::SeqCst),
+            2,
+            "`bash(\"git status\")` and `bash(\"ls\")` must run in parallel"
+        );
+        assert_eq!(
+            probe.active_when_write_started.load(Ordering::SeqCst),
+            1,
+            "redirection write must execute sequentially after parallel batch finishes"
+        );
+        assert_eq!(probe.completed_before_write.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("written.txt"))
+                .expect("written.txt created")
+                .trim(),
+            "hi"
+        );
     }
 }
