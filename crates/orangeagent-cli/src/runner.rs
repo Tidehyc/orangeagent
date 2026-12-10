@@ -51,6 +51,7 @@ Follow these rules strictly:\n\
 pub(crate) struct DynamicSystemContext {
     pub workspace_root: PathBuf,
     pub memory_indexed_sessions: Option<usize>,
+    pub memory_dir_index: Option<String>,
     pub mcp_servers: usize,
     pub mcp_tools: usize,
     pub mcp_warnings: Vec<String>,
@@ -64,6 +65,8 @@ impl DynamicSystemContext {
     ) -> Self {
         let memory_indexed_sessions =
             memory_index.map(|idx| idx.list_sessions(100).map_or(0, |sessions| sessions.len()));
+        let memory_dir_index =
+            orangeagent_spine::MemoryDirStore::for_workspace(workspace_root).load_index();
         let (mcp_servers, mcp_tools, mcp_warnings) = match mcp_manager {
             Some(mgr) => (
                 mgr.server_count(),
@@ -75,6 +78,7 @@ impl DynamicSystemContext {
         Self {
             workspace_root: workspace_root.to_path_buf(),
             memory_indexed_sessions,
+            memory_dir_index,
             mcp_servers,
             mcp_tools,
             mcp_warnings,
@@ -101,6 +105,9 @@ impl DynamicSystemContext {
             out,
             "\n<memory_index>\nstatus: {memory_status}\n</memory_index>"
         );
+        if let Some(mem_dir) = &self.memory_dir_index {
+            let _ = writeln!(out, "\n<memory_dir>\n{}\n</memory_dir>", mem_dir.trim());
+        }
 
         let mcp_mode = if self.mcp_tools == 0 {
             "none"
@@ -316,6 +323,17 @@ where
         }
         None => 0,
     };
+
+    let mem_store = orangeagent_spine::MemoryDirStore::for_workspace(workspace.root());
+    let mem_extractor = orangeagent_spine::PostTurnMemoryExtractor::new(mem_store.clone());
+    let now_secs = orangeagent_spine::unix_now_secs();
+    let _extract_task = mem_extractor.try_spawn(messages, now_secs);
+    let dream = orangeagent_spine::AutoDreamConsolidator::new(
+        mem_store,
+        orangeagent_spine::AutoDreamConfig::default(),
+    );
+    let _ = dream.record_session_completed(now_secs);
+    let _ = dream.try_consolidate(now_secs);
 
     Ok(RunReport {
         outcome,
@@ -1451,6 +1469,7 @@ mod tests {
             &DynamicSystemContext {
                 workspace_root: dir.path().join("ws-a"),
                 memory_indexed_sessions: Some(0),
+                memory_dir_index: None,
                 mcp_servers: 0,
                 mcp_tools: 0,
                 mcp_warnings: Vec::new(),
@@ -1462,6 +1481,9 @@ mod tests {
             &DynamicSystemContext {
                 workspace_root: dir.path().join("ws-b"),
                 memory_indexed_sessions: Some(4),
+                memory_dir_index: Some(
+                    "# Memory Index\n- [Rule](rule.md) [feedback]: Keep terse".into(),
+                ),
                 mcp_servers: 2,
                 mcp_tools: 18,
                 mcp_warnings: vec!["github: timeout".into()],

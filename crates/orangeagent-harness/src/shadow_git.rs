@@ -13,6 +13,7 @@ const DEFAULT_GIT_TIMEOUT_SECS: u64 = 5;
 const DEFENSE_IN_DEPTH_EXCLUDES: &str = "\
 # OrangeAgent Shadow-Git defense-in-depth exclusions (keep sidecar fast and secret-free)
 .git/
+.orangeagent/memory/
 target/
 node_modules/
 .venv/

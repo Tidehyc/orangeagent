@@ -5,6 +5,7 @@
 
 mod lane;
 pub mod lock;
+pub mod memory_dir;
 pub mod memory_search;
 pub mod pools;
 pub mod scheduler;
@@ -14,6 +15,13 @@ pub mod transport;
 pub mod turn;
 
 pub use lock::{LockLease, ProcessFileLock};
+pub use memory_dir::{
+    AUTODREAM_MIN_INTERVAL_SECS, AUTODREAM_MIN_SESSIONS, AUTODREAM_STALE_LOCK_SECS,
+    AUTODREAM_THROTTLE_SECS, AutoDreamConfig, AutoDreamConsolidator, AutoDreamOutcome,
+    AutoDreamState, MAX_MEMORY_INDEX_BYTES, MAX_MEMORY_INDEX_LINES, MemoryCategory, MemoryDirStore,
+    MemoryEntry, PostTurnMemoryExtractor, parse_memory_file, render_memory_file, sanitize_slug,
+    truncate_memory_index, unix_now_secs,
+};
 pub use memory_search::MemorySearchTool;
 pub use pools::{OriginPools, PoolConfig, PoolStats};
 pub use scheduler::{SchedulerConfig, ShutdownReport, SpineScheduler};
