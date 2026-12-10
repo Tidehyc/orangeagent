@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use orangeagent_spine::{ProcessFileLock, SpineError};
@@ -11,7 +11,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::daemon::CliDaemonBackend;
 
-/// Single scheduled task definition loaded from `cron.json`.
+/// Default maximum lifetime for runtime-scheduled crons (7 days).
+pub const CRON_MAX_LIFETIME_SECS: u64 = 7 * 24 * 3600;
+/// Maximum deterministic anti-thundering-herd jitter window in seconds.
+pub const CRON_MAX_JITTER_SECS: u64 = 30;
+
+/// Single scheduled task definition loaded from `cron.json` or registered at runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CronJobSpec {
     pub id: String,
@@ -20,6 +25,24 @@ pub struct CronJobSpec {
     pub prompt: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub created_at_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_secs: Option<u64>,
+}
+
+/// Compute a deterministic anti-thundering-herd jitter offset in `[0, max_jitter_secs)`
+/// from `job_id` using FNV-1a 64-bit hashing.
+pub fn deterministic_jitter_secs(job_id: &str, max_jitter_secs: u64) -> u64 {
+    if max_jitter_secs <= 1 {
+        return 0;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in job_id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash % max_jitter_secs
 }
 
 fn default_true() -> bool {
@@ -188,18 +211,29 @@ pub enum CronTriggerOutcome {
     Failed(String),
 }
 
+#[derive(Clone)]
 struct CompiledCronJob {
     spec: CronJobSpec,
     schedule: CronSchedule,
 }
 
-/// Lightweight multi-process-safe cron scheduler backed by [`ProcessFileLock`].
+/// Lightweight multi-process-safe cron scheduler backed by [`ProcessFileLock`] and
+/// runtime job management (`schedule_cron` / `list_crons` / `cancel_cron`).
+#[derive(Clone)]
 pub struct CronScheduler {
-    jobs: Vec<CompiledCronJob>,
+    jobs: Arc<StdMutex<Vec<CompiledCronJob>>>,
     lock_dir: PathBuf,
 }
 
 impl CronScheduler {
+    /// Create an empty runtime-capable cron scheduler.
+    pub fn new(lock_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            jobs: Arc::new(StdMutex::new(Vec::new())),
+            lock_dir: lock_dir.into(),
+        }
+    }
+
     /// Load cron jobs from `config_path` if it exists; returns `Ok(None)` when absent.
     pub fn load_optional(
         config_path: &Path,
@@ -229,9 +263,63 @@ impl CronScheduler {
             jobs.push(CompiledCronJob { spec, schedule });
         }
         Ok(Some(Self {
-            jobs,
+            jobs: Arc::new(StdMutex::new(jobs)),
             lock_dir: lock_dir.into(),
         }))
+    }
+
+    /// Register or replace a cron job at runtime with automatic 7-day expiry.
+    pub fn schedule_cron(
+        &self,
+        id: impl Into<String>,
+        session_id: impl Into<String>,
+        schedule_expr: impl Into<String>,
+        prompt: impl Into<String>,
+        now_secs: u64,
+    ) -> Result<CronJobSpec, String> {
+        let id = id.into();
+        let schedule_str = schedule_expr.into();
+        let schedule = CronSchedule::parse(&schedule_str)?;
+        let spec = CronJobSpec {
+            id: id.clone(),
+            schedule: schedule_str,
+            session_id: session_id.into(),
+            prompt: prompt.into(),
+            enabled: true,
+            created_at_secs: now_secs,
+            expires_at_secs: Some(now_secs.saturating_add(CRON_MAX_LIFETIME_SECS)),
+        };
+        let mut guard = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|j| j.spec.id != id);
+        guard.push(CompiledCronJob {
+            spec: spec.clone(),
+            schedule,
+        });
+        Ok(spec)
+    }
+
+    /// List active (non-expired) cron jobs, pruning any past their 7-day expiry.
+    pub fn list_crons(&self, now_secs: u64) -> Vec<CronJobSpec> {
+        let mut guard = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|j| j.spec.expires_at_secs.is_none_or(|exp| now_secs < exp));
+        guard.iter().map(|j| j.spec.clone()).collect()
+    }
+
+    /// Cancel a scheduled cron job by `id`. Returns `true` if a job was removed.
+    pub fn cancel_cron(&self, id: &str) -> bool {
+        let mut guard = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = guard.len();
+        guard.retain(|j| j.spec.id != id);
+        guard.len() < before
     }
 
     /// Acquire a non-blocking `flock` lock for `job` and run `runner` while holding the lease.
@@ -281,13 +369,33 @@ impl CronScheduler {
                             .map_or(0, |d| d.as_secs());
                         let minute_bucket = unix_secs / 60;
 
-                        for job in &self.jobs {
+                        let snapshot: Vec<CompiledCronJob> = {
+                            let mut guard = self
+                                .jobs
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.retain(|j| {
+                                j.spec
+                                    .expires_at_secs
+                                    .is_none_or(|exp| unix_secs < exp)
+                            });
+                            guard.clone()
+                        };
+
+                        for job in &snapshot {
+                            let jitter =
+                                deterministic_jitter_secs(&job.spec.id, CRON_MAX_JITTER_SECS);
                             let should_fire = match &job.schedule {
                                 CronSchedule::Every(dur) => last_every
                                     .get(&job.spec.id)
-                                    .is_none_or(|prev| now_instant.duration_since(*prev) >= *dur),
+                                    .is_none_or(|prev| {
+                                        now_instant.duration_since(*prev)
+                                            >= *dur + Duration::from_secs(jitter % 5)
+                                    }),
                                 CronSchedule::FiveField { .. } => {
-                                    last_minute.get(&job.spec.id).copied() != Some(minute_bucket)
+                                    (unix_secs % 60) >= jitter
+                                        && last_minute.get(&job.spec.id).copied()
+                                            != Some(minute_bucket)
                                         && job.schedule.matches_unix_secs(unix_secs)
                                 }
                             };
@@ -377,6 +485,8 @@ mod tests {
             session_id: "cron-audit".to_owned(),
             prompt: "run audit".to_owned(),
             enabled: true,
+            created_at_secs: 0,
+            expires_at_secs: None,
         };
 
         let entered = Arc::new(Notify::new());
@@ -424,5 +534,43 @@ mod tests {
         .await;
         assert_eq!(third, CronTriggerOutcome::Executed);
         assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn runtime_cron_schedule_list_cancel_jitter_and_seven_day_expiry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let scheduler = CronScheduler::new(dir.path());
+        let t0 = 1_700_000_000;
+
+        let spec = scheduler
+            .schedule_cron("job-a", "sess-1", "@every 60s", "check status", t0)
+            .expect("schedule");
+        assert_eq!(spec.expires_at_secs, Some(t0 + CRON_MAX_LIFETIME_SECS));
+        assert_eq!(scheduler.list_crons(t0 + 100).len(), 1);
+
+        // Deterministic jitter
+        let j1 = deterministic_jitter_secs("job-a", CRON_MAX_JITTER_SECS);
+        let j2 = deterministic_jitter_secs("job-a", CRON_MAX_JITTER_SECS);
+        assert_eq!(j1, j2);
+        assert!(j1 < CRON_MAX_JITTER_SECS);
+
+        // Cancel removes job
+        assert!(scheduler.cancel_cron("job-a"));
+        assert!(!scheduler.cancel_cron("job-a"));
+        assert_eq!(scheduler.list_crons(t0 + 100).len(), 0);
+
+        // 7-day auto-expiry prunes expired jobs
+        scheduler
+            .schedule_cron("job-b", "sess-1", "*/5 * * * *", "nightly", t0)
+            .expect("schedule b");
+        assert_eq!(
+            scheduler.list_crons(t0 + CRON_MAX_LIFETIME_SECS - 1).len(),
+            1
+        );
+        assert_eq!(
+            scheduler.list_crons(t0 + CRON_MAX_LIFETIME_SECS).len(),
+            0,
+            "cron must auto-expire after 7 days"
+        );
     }
 }

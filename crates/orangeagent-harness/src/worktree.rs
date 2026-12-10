@@ -111,6 +111,17 @@ pub enum WorktreeError {
         #[source]
         source: std::io::Error,
     },
+
+    #[error("already inside active session worktree `{id}` at `{path}`")]
+    AlreadyInWorktree { id: String, path: PathBuf },
+
+    #[error("not currently inside an active session worktree")]
+    NotInWorktree,
+
+    #[error(
+        "refusing to exit worktree `{path}` with uncommitted changes ({files}); commit/stash or pass keep_if_dirty=true"
+    )]
+    UncommittedChanges { path: PathBuf, files: String },
 }
 
 /// Active lease representing an isolated detached `git worktree`.
@@ -146,6 +157,7 @@ pub struct WorktreeManager {
     git_meta_lock: Arc<AsyncMutex<()>>,
     next_seq: Arc<AtomicU64>,
     active: Arc<StdMutex<BTreeMap<String, PathBuf>>>,
+    session_lease: Arc<StdMutex<Option<WorktreeLease>>>,
 }
 
 impl WorktreeManager {
@@ -158,6 +170,7 @@ impl WorktreeManager {
             git_meta_lock: Arc::new(AsyncMutex::new(())),
             next_seq: Arc::new(AtomicU64::new(1)),
             active: Arc::new(StdMutex::new(BTreeMap::new())),
+            session_lease: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -182,6 +195,105 @@ impl WorktreeManager {
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
+    }
+
+    /// Return the active main-session worktree lease, if any.
+    pub fn current_session_worktree(&self) -> Option<WorktreeLease> {
+        self.session_lease
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Enter a decoupled main-session isolated worktree.
+    pub async fn enter_worktree(
+        &self,
+        label: Option<&str>,
+    ) -> Result<WorktreeLease, WorktreeError> {
+        if let Some(existing) = self.current_session_worktree() {
+            return Err(WorktreeError::AlreadyInWorktree {
+                id: existing.id,
+                path: existing.path,
+            });
+        }
+        let lease = self.create(label).await?;
+        let conflict = {
+            let mut guard = self
+                .session_lease
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = guard.as_ref() {
+                Some(WorktreeError::AlreadyInWorktree {
+                    id: existing.id.clone(),
+                    path: existing.path.clone(),
+                })
+            } else {
+                *guard = Some(lease.clone());
+                None
+            }
+        };
+        if let Some(err) = conflict {
+            let _ = self.remove_worktree(&lease.id).await;
+            return Err(err);
+        }
+        Ok(lease)
+    }
+
+    /// Exit the active main-session worktree.
+    ///
+    /// Uncommitted changes are blocked by default (`keep_if_dirty = false`) to prevent
+    /// accidental loss of work. When `keep_if_dirty = true`, the lease is cleared while
+    /// preserving the dirty directory on disk.
+    pub async fn exit_worktree(
+        &self,
+        keep_if_dirty: bool,
+    ) -> Result<WorktreeSummary, WorktreeError> {
+        let lease = self
+            .current_session_worktree()
+            .ok_or(WorktreeError::NotInWorktree)?;
+        let status_out = self
+            .run_git(&lease.path, "status porcelain", &["status", "--porcelain"])
+            .await?;
+        let changed_files = parse_porcelain_paths(&status_out);
+        let is_dirty = !changed_files.is_empty();
+        if is_dirty && !keep_if_dirty {
+            return Err(WorktreeError::UncommittedChanges {
+                path: lease.path,
+                files: changed_files.join(", "),
+            });
+        }
+
+        let summary = if is_dirty {
+            WorktreeSummary {
+                id: lease.id.clone(),
+                path: lease.path.clone(),
+                base_head: lease.base_head.clone(),
+                changed_files,
+                diff_stat: String::new(),
+                diff_preview: String::new(),
+                is_dirty: true,
+                removed: false,
+            }
+        } else {
+            self.remove_worktree_path(&lease.id, &lease.path).await?;
+            WorktreeSummary {
+                id: lease.id.clone(),
+                path: lease.path.clone(),
+                base_head: lease.base_head.clone(),
+                changed_files: Vec::new(),
+                diff_stat: String::new(),
+                diff_preview: String::new(),
+                is_dirty: false,
+                removed: true,
+            }
+        };
+
+        let mut guard = self
+            .session_lease
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = None;
+        Ok(summary)
     }
 
     /// Create an isolated detached `git worktree` pointing at current `HEAD`.
@@ -619,5 +731,53 @@ mod tests {
         assert!(summary.removed);
         assert!(!lease.path.exists());
         assert_eq!(mgr.tracked_worktrees().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn enter_and_exit_worktree_blocks_uncommitted_changes_by_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        let wt_base = dir.path().join("wt-base");
+        init_committed_repo(&repo).await;
+
+        let cfg = WorktreeConfig::default_for_workspace(&repo).with_base_dir(&wt_base);
+        let mgr = WorktreeManager::new(&repo, cfg);
+
+        let lease = mgr
+            .enter_worktree(Some("session-feat"))
+            .await
+            .expect("enter");
+        assert!(mgr.current_session_worktree().is_some());
+
+        // Re-entering while active is rejected
+        assert!(matches!(
+            mgr.enter_worktree(Some("nested")).await,
+            Err(WorktreeError::AlreadyInWorktree { .. })
+        ));
+
+        // Dirty file blocks exit_worktree(false)
+        std::fs::write(lease.path.join("uncommitted.txt"), "wip").expect("write dirty");
+        assert!(matches!(
+            mgr.exit_worktree(false).await,
+            Err(WorktreeError::UncommittedChanges { .. })
+        ));
+        assert!(mgr.current_session_worktree().is_some());
+
+        // keep_if_dirty = true detaches while preserving dirty worktree
+        let dirty_summary = mgr.exit_worktree(true).await.expect("exit keep_if_dirty");
+        assert!(dirty_summary.is_dirty);
+        assert!(!dirty_summary.removed);
+        assert!(lease.path.exists());
+        assert!(mgr.current_session_worktree().is_none());
+
+        // Clean enter + exit removes worktree automatically
+        let clean_lease = mgr
+            .enter_worktree(Some("clean-sess"))
+            .await
+            .expect("enter clean");
+        let clean_summary = mgr.exit_worktree(false).await.expect("exit clean");
+        assert!(!clean_summary.is_dirty);
+        assert!(clean_summary.removed);
+        assert!(!clean_lease.path.exists());
     }
 }

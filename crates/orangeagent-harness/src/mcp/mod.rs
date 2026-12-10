@@ -299,7 +299,11 @@ impl McpClientManager {
             match session.list_tools().await {
                 Ok(tools) => {
                     all_tools.extend(tools);
-                    map.insert(name, session);
+                    map.insert(
+                        name,
+                        Arc::new(transport::ReconnectableSession::new(session))
+                            as Arc<dyn McpClientSession>,
+                    );
                 }
                 Err(err) => {
                     warnings.push(err);

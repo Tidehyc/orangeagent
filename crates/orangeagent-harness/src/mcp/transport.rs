@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -11,10 +12,13 @@ use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use serde_json::Value;
 use tokio::process::Command;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::hooks::expand_env_vars_with;
 use crate::mcp::bm25::McpToolEntry;
+
+/// Consecutive terminal transport errors before an MCP session triggers automatic reconnect.
+pub const MCP_RECONNECT_ERROR_THRESHOLD: usize = 3;
 
 /// Normalized tool execution result returned by an [`McpClientSession`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,15 +36,35 @@ pub trait McpClientSession: Send + Sync {
 
     async fn call_tool(&self, tool_name: &str, arguments: Value) -> Result<McpCallOutcome, String>;
 
+    async fn reconnect(&self) -> Result<(), String> {
+        Ok(())
+    }
+
     async fn close(&self);
+}
+
+#[derive(Clone)]
+enum RmcpEndpoint {
+    Stdio {
+        command: String,
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+        cwd: PathBuf,
+    },
+    StreamableHttp {
+        url: String,
+        headers: BTreeMap<String, String>,
+    },
 }
 
 /// Production MCP client session backed by the official `rmcp` SDK.
 pub struct RmcpSession {
     server_name: String,
     timeout: Duration,
-    peer: Peer<RoleClient>,
+    endpoint: RmcpEndpoint,
+    peer: RwLock<Peer<RoleClient>>,
     running: Mutex<Option<RunningService<RoleClient, ()>>>,
+    child_pid: Mutex<Option<u32>>,
 }
 
 impl RmcpSession {
@@ -54,32 +78,21 @@ impl RmcpSession {
         timeout: Duration,
     ) -> Result<Self, String> {
         let server_name = server_name.into();
-        let mut cmd = Command::new(command);
-        cmd.args(args).current_dir(cwd).kill_on_drop(true);
-        for (k, raw_v) in env {
-            let expanded = expand_env_vars_with(raw_v, |key| std::env::var(key).ok());
-            cmd.env(k, expanded);
-        }
-
-        let transport = TokioChildProcess::new(cmd).map_err(|err| {
-            format!("failed to spawn stdio MCP server `{server_name}` (`{command}`): {err}")
-        })?;
-        let service = tokio::time::timeout(timeout, ().serve(transport))
-            .await
-            .map_err(|_| {
-                format!(
-                    "MCP stdio server `{server_name}` handshake timed out after {}ms",
-                    timeout.as_millis()
-                )
-            })?
-            .map_err(|err| format!("MCP stdio server `{server_name}` handshake failed: {err}"))?;
-
+        let endpoint = RmcpEndpoint::Stdio {
+            command: command.to_owned(),
+            args: args.to_vec(),
+            env: env.clone(),
+            cwd: cwd.to_path_buf(),
+        };
+        let (service, pid) = Self::establish(&server_name, &endpoint, timeout).await?;
         let peer = service.peer().clone();
         Ok(Self {
             server_name,
             timeout,
-            peer,
+            endpoint,
+            peer: RwLock::new(peer),
             running: Mutex::new(Some(service)),
+            child_pid: Mutex::new(pid),
         })
     }
 
@@ -91,41 +104,92 @@ impl RmcpSession {
         timeout: Duration,
     ) -> Result<Self, String> {
         let server_name = server_name.into();
-        let mut config = StreamableHttpClientTransportConfig::with_uri(url);
-
-        if !headers.is_empty() {
-            let mut parsed_headers = HashMap::with_capacity(headers.len());
-            for (k, raw_v) in headers {
-                let expanded = expand_env_vars_with(raw_v, |key| std::env::var(key).ok());
-                let name = HeaderName::from_bytes(k.as_bytes()).map_err(|err| {
-                    format!("invalid MCP HTTP header name `{k}` for `{server_name}`: {err}")
-                })?;
-                let value = HeaderValue::from_str(&expanded).map_err(|err| {
-                    format!("invalid MCP HTTP header value `{k}` for `{server_name}`: {err}")
-                })?;
-                parsed_headers.insert(name, value);
-            }
-            config.custom_headers = parsed_headers;
-        }
-
-        let transport = StreamableHttpClientTransport::from_config(config);
-        let service = tokio::time::timeout(timeout, ().serve(transport))
-            .await
-            .map_err(|_| {
-                format!(
-                    "MCP HTTP server `{server_name}` handshake timed out after {}ms",
-                    timeout.as_millis()
-                )
-            })?
-            .map_err(|err| format!("MCP HTTP server `{server_name}` handshake failed: {err}"))?;
-
+        let endpoint = RmcpEndpoint::StreamableHttp {
+            url: url.to_owned(),
+            headers: headers.clone(),
+        };
+        let (service, _) = Self::establish(&server_name, &endpoint, timeout).await?;
         let peer = service.peer().clone();
         Ok(Self {
             server_name,
             timeout,
-            peer,
+            endpoint,
+            peer: RwLock::new(peer),
             running: Mutex::new(Some(service)),
+            child_pid: Mutex::new(None),
         })
+    }
+
+    async fn establish(
+        server_name: &str,
+        endpoint: &RmcpEndpoint,
+        timeout: Duration,
+    ) -> Result<(RunningService<RoleClient, ()>, Option<u32>), String> {
+        match endpoint {
+            RmcpEndpoint::Stdio {
+                command,
+                args,
+                env,
+                cwd,
+            } => {
+                let mut cmd = Command::new(command);
+                cmd.args(args).current_dir(cwd).kill_on_drop(true);
+                for (k, raw_v) in env {
+                    let expanded = expand_env_vars_with(raw_v, |key| std::env::var(key).ok());
+                    cmd.env(k, expanded);
+                }
+
+                let transport = TokioChildProcess::new(cmd).map_err(|err| {
+                    format!("failed to spawn stdio MCP server `{server_name}` (`{command}`): {err}")
+                })?;
+                let pid = transport.id();
+                let service = tokio::time::timeout(timeout, ().serve(transport))
+                    .await
+                    .map_err(|_| {
+                        format!(
+                            "MCP stdio server `{server_name}` handshake timed out after {}ms",
+                            timeout.as_millis()
+                        )
+                    })?
+                    .map_err(|err| {
+                        format!("MCP stdio server `{server_name}` handshake failed: {err}")
+                    })?;
+                Ok((service, pid))
+            }
+            RmcpEndpoint::StreamableHttp { url, headers } => {
+                let mut config = StreamableHttpClientTransportConfig::with_uri(url.as_str());
+                if !headers.is_empty() {
+                    let mut parsed_headers = HashMap::with_capacity(headers.len());
+                    for (k, raw_v) in headers {
+                        let expanded = expand_env_vars_with(raw_v, |key| std::env::var(key).ok());
+                        let name = HeaderName::from_bytes(k.as_bytes()).map_err(|err| {
+                            format!("invalid MCP HTTP header name `{k}` for `{server_name}`: {err}")
+                        })?;
+                        let value = HeaderValue::from_str(&expanded).map_err(|err| {
+                            format!(
+                                "invalid MCP HTTP header value `{k}` for `{server_name}`: {err}"
+                            )
+                        })?;
+                        parsed_headers.insert(name, value);
+                    }
+                    config.custom_headers = parsed_headers;
+                }
+
+                let transport = StreamableHttpClientTransport::from_config(config);
+                let service = tokio::time::timeout(timeout, ().serve(transport))
+                    .await
+                    .map_err(|_| {
+                        format!(
+                            "MCP HTTP server `{server_name}` handshake timed out after {}ms",
+                            timeout.as_millis()
+                        )
+                    })?
+                    .map_err(|err| {
+                        format!("MCP HTTP server `{server_name}` handshake failed: {err}")
+                    })?;
+                Ok((service, None))
+            }
+        }
     }
 }
 
@@ -136,7 +200,8 @@ impl McpClientSession for RmcpSession {
     }
 
     async fn list_tools(&self) -> Result<Vec<McpToolEntry>, String> {
-        let tools = tokio::time::timeout(self.timeout, self.peer.list_all_tools())
+        let peer = self.peer.read().await.clone();
+        let tools = tokio::time::timeout(self.timeout, peer.list_all_tools())
             .await
             .map_err(|_| {
                 format!(
@@ -182,7 +247,8 @@ impl McpClientSession for RmcpSession {
             }
         }
 
-        let res = tokio::time::timeout(self.timeout, self.peer.call_tool(params))
+        let peer = self.peer.read().await.clone();
+        let res = tokio::time::timeout(self.timeout, peer.call_tool(params))
             .await
             .map_err(|_| {
                 format!(
@@ -202,11 +268,143 @@ impl McpClientSession for RmcpSession {
         Ok(format_call_tool_result(res))
     }
 
+    async fn reconnect(&self) -> Result<(), String> {
+        self.close().await;
+        let (service, pid) =
+            Self::establish(&self.server_name, &self.endpoint, self.timeout).await?;
+        let new_peer = service.peer().clone();
+        *self.peer.write().await = new_peer;
+        *self.running.lock().await = Some(service);
+        *self.child_pid.lock().await = pid;
+        Ok(())
+    }
+
     async fn close(&self) {
         let service = self.running.lock().await.take();
         if let Some(svc) = service {
             let _ = tokio::time::timeout(Duration::from_secs(2), svc.cancel()).await;
         }
+        let pid = self.child_pid.lock().await.take();
+        if let Some(pid) = pid {
+            graceful_terminate_pid(pid, Duration::from_millis(250), Duration::from_millis(250))
+                .await;
+        }
+    }
+}
+
+/// Wrapper around any [`McpClientSession`] that triggers `reconnect()` after
+/// [`MCP_RECONNECT_ERROR_THRESHOLD`] (3) consecutive terminal transport errors.
+pub struct ReconnectableSession {
+    inner: std::sync::Arc<dyn McpClientSession>,
+    consecutive_errors: AtomicUsize,
+}
+
+impl ReconnectableSession {
+    pub fn new(inner: std::sync::Arc<dyn McpClientSession>) -> Self {
+        Self {
+            inner,
+            consecutive_errors: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn consecutive_errors(&self) -> usize {
+        self.consecutive_errors.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl McpClientSession for ReconnectableSession {
+    fn server_name(&self) -> &str {
+        self.inner.server_name()
+    }
+
+    async fn list_tools(&self) -> Result<Vec<McpToolEntry>, String> {
+        self.inner.list_tools().await
+    }
+
+    async fn call_tool(&self, tool_name: &str, arguments: Value) -> Result<McpCallOutcome, String> {
+        match self.inner.call_tool(tool_name, arguments).await {
+            Ok(outcome) => {
+                self.consecutive_errors.store(0, Ordering::SeqCst);
+                Ok(outcome)
+            }
+            Err(err) => {
+                let count = self.consecutive_errors.fetch_add(1, Ordering::SeqCst) + 1;
+                if count >= MCP_RECONNECT_ERROR_THRESHOLD {
+                    self.consecutive_errors.store(0, Ordering::SeqCst);
+                    let _ = self.inner.reconnect().await;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn reconnect(&self) -> Result<(), String> {
+        self.consecutive_errors.store(0, Ordering::SeqCst);
+        self.inner.reconnect().await
+    }
+
+    async fn close(&self) {
+        self.inner.close().await;
+    }
+}
+
+/// Gracefully terminate a Unix child process using `SIGINT -> SIGTERM -> SIGKILL` escalation.
+#[cfg(unix)]
+pub async fn graceful_terminate_pid(pid: u32, sigint_grace: Duration, sigterm_grace: Duration) {
+    use nix::sys::signal::{Signal, kill};
+    use nix::unistd::Pid;
+
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return;
+    };
+    let nix_pid = Pid::from_raw(raw_pid);
+
+    if !is_pid_alive(pid) {
+        return;
+    }
+    let _ = kill(nix_pid, Signal::SIGINT);
+    if wait_pid_exit(pid, sigint_grace).await {
+        return;
+    }
+
+    let _ = kill(nix_pid, Signal::SIGTERM);
+    if wait_pid_exit(pid, sigterm_grace).await {
+        return;
+    }
+
+    let _ = kill(nix_pid, Signal::SIGKILL);
+}
+
+#[cfg(not(unix))]
+pub async fn graceful_terminate_pid(_pid: u32, _sigint_grace: Duration, _sigterm_grace: Duration) {}
+
+#[cfg(unix)]
+fn is_pid_alive(pid: u32) -> bool {
+    let stat_path = format!("/proc/{pid}/stat");
+    if let Ok(stat) = std::fs::read_to_string(&stat_path)
+        && let Some(rparen) = stat.rfind(')')
+    {
+        let after = stat[rparen + 1..].trim_start();
+        if after.starts_with('Z') {
+            return false;
+        }
+        return true;
+    }
+    false
+}
+
+#[cfg(unix)]
+async fn wait_pid_exit(pid: u32, timeout: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if !is_pid_alive(pid) {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
     }
 }
 
@@ -433,5 +631,90 @@ done
 
         session.close().await;
         server.abort();
+    }
+
+    struct FlakyReconnectSession {
+        fail_until: AtomicUsize,
+        calls: AtomicUsize,
+        reconnects: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl McpClientSession for FlakyReconnectSession {
+        fn server_name(&self) -> &str {
+            "flaky"
+        }
+
+        async fn list_tools(&self) -> Result<Vec<McpToolEntry>, String> {
+            Ok(Vec::new())
+        }
+
+        async fn call_tool(
+            &self,
+            _tool_name: &str,
+            _arguments: Value,
+        ) -> Result<McpCallOutcome, String> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n < self.fail_until.load(Ordering::SeqCst) {
+                Err("transport closed".to_owned())
+            } else {
+                Ok(McpCallOutcome {
+                    content: "recovered".to_owned(),
+                    is_error: false,
+                })
+            }
+        }
+
+        async fn reconnect(&self) -> Result<(), String> {
+            self.reconnects.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn close(&self) {}
+    }
+
+    #[tokio::test]
+    async fn mcp_reconnects_after_three_consecutive_terminal_errors() {
+        let raw = std::sync::Arc::new(FlakyReconnectSession {
+            fail_until: AtomicUsize::new(3),
+            calls: AtomicUsize::new(0),
+            reconnects: AtomicUsize::new(0),
+        });
+        let wrapped = ReconnectableSession::new(raw.clone());
+
+        assert!(wrapped.call_tool("ping", json!({})).await.is_err());
+        assert_eq!(raw.reconnects.load(Ordering::SeqCst), 0);
+        assert!(wrapped.call_tool("ping", json!({})).await.is_err());
+        assert_eq!(raw.reconnects.load(Ordering::SeqCst), 0);
+        // 3rd consecutive error triggers reconnect
+        assert!(wrapped.call_tool("ping", json!({})).await.is_err());
+        assert_eq!(raw.reconnects.load(Ordering::SeqCst), 1);
+
+        // 4th call succeeds and keeps consecutive_errors at 0
+        let ok = wrapped
+            .call_tool("ping", json!({}))
+            .await
+            .expect("recovered");
+        assert_eq!(ok.content, "recovered");
+        assert_eq!(wrapped.consecutive_errors(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn graceful_terminate_escalates_sigint_sigterm_sigkill() {
+        // Spawn a process that traps SIGINT and SIGTERM so it requires SIGKILL escalation.
+        let mut child = Command::new("sh")
+            .args(["-c", "trap '' INT TERM; sleep 30"])
+            .spawn()
+            .expect("spawn trap child");
+        let pid = child.id().expect("pid");
+
+        graceful_terminate_pid(pid, Duration::from_millis(40), Duration::from_millis(40)).await;
+
+        let status = tokio::time::timeout(Duration::from_secs(2), child.wait())
+            .await
+            .expect("wait timeout")
+            .expect("wait status");
+        assert!(!status.success(), "SIGKILL must terminate trapped child");
     }
 }
