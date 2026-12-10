@@ -110,15 +110,21 @@ impl TaskStore {
         }
 
         let _list_lock = self.acquire_lock(".lock")?;
+        // Pre-validate and load all blockers before mutating `.highwatermark` or any task files.
+        let mut validated_blockers = Vec::with_capacity(blocked_by.len());
+        for blocker_id in blocked_by {
+            let blocker_id = validate_task_id(&blocker_id)?;
+            let blocker = self.read_record_unlocked(&blocker_id)?;
+            validated_blockers.push(blocker);
+        }
+
         let next_id = self.bump_highwatermark()?;
         let id = next_id.to_string();
 
         let mut active_blockers = Vec::new();
-        for blocker_id in blocked_by {
-            let blocker_id = validate_task_id(&blocker_id)?;
-            let mut blocker = self.read_record_unlocked(&blocker_id)?;
+        for mut blocker in validated_blockers {
             if blocker.status != TaskStatus::Completed {
-                active_blockers.push(blocker_id.clone());
+                active_blockers.push(blocker.id.clone());
             }
             if !blocker.blocks.contains(&id) {
                 blocker.blocks.push(id.clone());

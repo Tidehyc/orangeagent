@@ -267,10 +267,13 @@ impl MemoryDirStore {
             {
                 continue;
             }
-            let slug = file_name.trim_end_matches(".md");
-            let raw = fs::read_to_string(&path)
-                .map_err(|err| format!("failed to read memory file `{}`: {err}", path.display()))?;
-            entries.push(parse_memory_file(slug, &raw)?);
+            let slug = file_name.strip_suffix(".md").unwrap_or(file_name);
+            let Ok(raw) = fs::read_to_string(&path) else {
+                continue;
+            };
+            if let Ok(entry) = parse_memory_file(slug, &raw) {
+                entries.push(entry);
+            }
         }
 
         entries.sort_by(|a, b| {
@@ -897,5 +900,32 @@ mod tests {
                 .expect("index")
                 .contains("Remember: always run cargo test")
         );
+    }
+
+    #[test]
+    fn load_entries_skips_malformed_md_files_without_aborting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = MemoryDirStore::for_workspace(dir.path());
+        store
+            .upsert_entry(&MemoryEntry {
+                slug: "build".to_owned(),
+                title: "Use cargo test".to_owned(),
+                description: "Run cargo test before commit".to_owned(),
+                category: MemoryCategory::Project,
+                updated_at_secs: 1_700_000_000,
+                body: "Always run cargo test before commit.".to_owned(),
+            })
+            .expect("upsert valid");
+        std::fs::write(
+            store.dir().join("corrupt.md"),
+            "not valid frontmatter at all",
+        )
+        .expect("write corrupt");
+
+        let entries = store.load_entries().expect("load should skip malformed");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].slug, "build");
+        let index = store.rebuild_index().expect("rebuild index");
+        assert!(index.contains("build.md"));
     }
 }

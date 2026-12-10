@@ -77,6 +77,17 @@ impl ReadFileTracker {
             .is_some_and(|recorded| *recorded == current_digest)
     }
 
+    /// Clear cached `(path, offset, limit)` read-dedup ranges (e.g., after context compaction
+    /// evicts earlier `read` outputs from conversation history) while preserving `hashes` for
+    /// blind-edit safety checks.
+    pub fn clear_ranges(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.ranges.clear();
+    }
+
     /// Return `true` if `canonical_path` has been read at least once in this session.
     pub fn has_read(&self, canonical_path: &Path) -> bool {
         let guard = self
@@ -403,6 +414,27 @@ mod tests {
             ctx.resolve_target_path(&skill_file.display().to_string())
                 .is_err(),
             "extra read root must never grant write access"
+        );
+    }
+
+    #[test]
+    fn clear_ranges_invalidates_dedup_but_preserves_edit_hashes() {
+        let tracker = ReadFileTracker::new();
+        let path = PathBuf::from("/tmp/sample.rs");
+        let bytes = b"fn main() {}\n";
+        tracker.record_read_range(path.clone(), 1, 200, bytes);
+        assert!(tracker.is_unchanged_range(&path, 1, 200, bytes));
+        assert!(tracker.has_read(&path));
+        assert!(tracker.matches_current(&path, bytes));
+
+        tracker.clear_ranges();
+        assert!(
+            !tracker.is_unchanged_range(&path, 1, 200, bytes),
+            "compaction range invalidation must disable FILE_UNCHANGED_STUB"
+        );
+        assert!(
+            tracker.has_read(&path) && tracker.matches_current(&path, bytes),
+            "blind-edit content hash must remain intact across compaction"
         );
     }
 }

@@ -7,9 +7,11 @@ pub mod grep;
 pub mod read;
 pub mod subagent;
 pub mod todo;
+pub mod worktree;
 pub mod write;
 
 pub use bash::{
     BackgroundBashInfo, BackgroundBashStatus, BackgroundBashTracker, BashTaskTool, BashTool,
 };
 pub use todo::{TodoItem, TodoNagHook, TodoStatus, TodoTracker, TodoWriteTool};
+pub use worktree::{EnterWorktreeTool, ExitWorktreeTool};

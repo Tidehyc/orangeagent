@@ -12,6 +12,14 @@ use crate::process;
 
 const PROBE_TIMEOUT_SECS: u64 = 5;
 
+/// Prepared sandboxed child command plus any temporary policy file that must stay
+/// alive until the child exits (e.g., macOS Seatbelt profile).
+pub struct PreparedSandboxCommand {
+    pub command: Command,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    _policy_guard: Option<tempfile::NamedTempFile>,
+}
+
 /// Fail-closed operating-system sandbox runner for shell & process execution.
 pub struct OsSandbox {
     plan: ResolvedFilesystemPlan,
@@ -115,6 +123,17 @@ impl OsSandbox {
         cmd: SandboxCommand,
         cancel: CancellationToken,
     ) -> Result<SandboxOutput, SandboxError> {
+        let prepared = self.prepare_command(&cmd).await?;
+        process::run_managed_command(prepared.command, cmd.timeout, cmd.max_output_bytes, cancel)
+            .await
+    }
+
+    /// Ensure the sandbox has been probed and build a ready-to-spawn [`Command`] wrapped in
+    /// the configured OS sandbox (preserving any temporary Seatbelt profile guard).
+    pub async fn prepare_command(
+        &self,
+        cmd: &SandboxCommand,
+    ) -> Result<PreparedSandboxCommand, SandboxError> {
         if self.plan.mode == SandboxMode::Enforced && !self.probed.load(Ordering::Acquire) {
             self.probe().await?;
         }
@@ -130,13 +149,10 @@ impl OsSandbox {
             for (k, v) in &cmd.env {
                 process_cmd.env(k, v);
             }
-            return process::run_managed_command(
-                process_cmd,
-                cmd.timeout,
-                cmd.max_output_bytes,
-                cancel,
-            )
-            .await;
+            return Ok(PreparedSandboxCommand {
+                command: process_cmd,
+                _policy_guard: None,
+            });
         }
 
         #[cfg(target_os = "linux")]
@@ -157,27 +173,25 @@ impl OsSandbox {
             );
             let process_cmd =
                 crate::linux::build_trampoline_command(helper, &self.plan, &spec, &cmd.env)?;
-            process::run_managed_command(process_cmd, cmd.timeout, cmd.max_output_bytes, cancel)
-                .await
+            Ok(PreparedSandboxCommand {
+                command: process_cmd,
+                _policy_guard: None,
+            })
         }
 
         #[cfg(target_os = "macos")]
         {
             let sb_file = crate::macos::write_seatbelt_file(&self.plan)?;
-            let process_cmd =
-                crate::macos::build_seatbelt_command(sb_file.path(), &self.plan, &cmd);
-            return process::run_managed_command(
-                process_cmd,
-                cmd.timeout,
-                cmd.max_output_bytes,
-                cancel,
-            )
-            .await;
+            let process_cmd = crate::macos::build_seatbelt_command(sb_file.path(), &self.plan, cmd);
+            Ok(PreparedSandboxCommand {
+                command: process_cmd,
+                _policy_guard: Some(sb_file),
+            })
         }
 
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = (cmd, cancel);
+            let _ = cmd;
             Err(SandboxError::UnsupportedPlatform(
                 "OS sandbox is supported on Linux (Landlock+Seccomp) and macOS (Seatbelt)".into(),
             ))

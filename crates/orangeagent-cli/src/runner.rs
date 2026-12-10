@@ -21,7 +21,7 @@ use orangeagent_harness::{
     LspConfig, LspDiagnosticsHook, LspManager, McpClientManager, McpConfig, ShadowCheckpoint,
     ShadowGit, ShadowGitConfig, SnapshotOutcome, SubagentHooksFactory, SubagentRuntimeConfig,
     SubagentTool, WorkspaceContext, WorkspaceExtensions, WorktreeManager, register_agent_tools,
-    register_core_tools_with_runtime, register_mcp_tools,
+    register_mcp_tools,
 };
 use orangeagent_sandbox::{OsSandbox, SandboxPolicy};
 use orangeagent_spine::{
@@ -182,14 +182,27 @@ where
 
     let steer = SteerQueue::new();
     let os_sandbox = init_optional_os_sandbox(workspace.root(), &data_dir);
-    let context_gov = build_context_governance(Arc::clone(&provider), &args.model, &data_dir);
+    let context_gov = build_context_governance(Arc::clone(&provider), &args.model, &data_dir)
+        .with_on_compaction(Arc::new({
+            let ws = workspace.clone();
+            move || ws.read_tracker().clear_ranges()
+        }));
+    let todo_tracker = orangeagent_harness::TodoTracker::new();
+    let bg_cancel = cancel.child_token();
+    let wt_manager = Arc::new(WorktreeManager::with_defaults(workspace.root()));
     let mut registry = ToolRegistry::new();
-    register_core_tools_with_runtime(
+    orangeagent_harness::register_core_tools_with_session_runtime(
         &mut registry,
         workspace.clone(),
-        os_sandbox,
-        Some(steer.clone()),
+        orangeagent_harness::CoreToolsSessionRuntime {
+            sandbox: os_sandbox.clone(),
+            steer: Some(steer.clone()),
+            bash_background_cancel: Some(bg_cancel.clone()),
+            todo_tracker: Some(todo_tracker.clone()),
+            ..orangeagent_harness::CoreToolsSessionRuntime::default()
+        },
     );
+    orangeagent_harness::register_worktree_tools(&mut registry, Arc::clone(&wt_manager));
     registry.register(Arc::new(CompactTool::new(context_gov.compaction_trigger())));
     registry.register(Arc::new(TaskGraphTool::new(TaskStore::new(
         workspace.root().join(".tasks"),
@@ -206,7 +219,6 @@ where
 
     let mcp_manager = setup_run_mcp(workspace.root(), &data_dir, &mut registry, &mut stderr).await;
 
-    let bg_cancel = cancel.child_token();
     let fork_snapshot = orangeagent_core::ForkSnapshotHandle::new();
     let subagent = build_run_subagent(
         args.provider.family(),
@@ -218,6 +230,8 @@ where
         bg_cancel.clone(),
         external_hooks.clone(),
         fork_snapshot.clone(),
+        os_sandbox,
+        wt_manager,
     );
     let ask_user = AskUserTool::new(AskUserBroker::non_interactive(
         "orangeagent run is non-interactive",
@@ -258,11 +272,16 @@ where
         compose_runtime_system_prompt(DEFAULT_SYSTEM_PROMPT, &extensions, &dynamic_ctx)
     }));
     config.max_iterations = args.max_iterations.max(1);
+    config.fallback_model = args.fallback_model.clone();
 
     let mut hooks = CompositeHook::new();
     if let Some(ext) = external_hooks {
         hooks.push(ext);
     }
+    hooks.push(Arc::new(orangeagent_harness::TodoNagHook::new(
+        todo_tracker,
+        steer.clone(),
+    )));
     if let Some(lsp_mgr) = build_optional_lsp_manager(args.lsp, workspace.root()) {
         hooks.push(Arc::new(LspDiagnosticsHook::new(lsp_mgr)));
     }
@@ -327,7 +346,9 @@ where
     let mem_store = orangeagent_spine::MemoryDirStore::for_workspace(workspace.root());
     let mem_extractor = orangeagent_spine::PostTurnMemoryExtractor::new(mem_store.clone());
     let now_secs = orangeagent_spine::unix_now_secs();
-    let _extract_task = mem_extractor.try_spawn(messages, now_secs);
+    if let Some(extract_handle) = mem_extractor.try_spawn(messages, now_secs) {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), extract_handle).await;
+    }
     let dream = orangeagent_spine::AutoDreamConsolidator::new(
         mem_store,
         orangeagent_spine::AutoDreamConfig::default(),
@@ -400,15 +421,19 @@ fn build_run_subagent(
     bg_cancel: CancellationToken,
     external_hooks: Option<Arc<orangeagent_harness::ExternalHooksRunner>>,
     fork_snapshot: orangeagent_core::ForkSnapshotHandle,
+    os_sandbox: Option<Arc<orangeagent_sandbox::OsSandbox>>,
+    wt_manager: Arc<WorktreeManager>,
 ) -> SubagentTool {
     let profile = build_role_model_profile(family, model, explore_model);
-    let wt_manager = Arc::new(WorktreeManager::with_defaults(workspace.root()));
     let bg_sink = Arc::new(ChannelSubagentSink::new(2, Some(steer.clone()), None));
     let mut sub_cfg = SubagentRuntimeConfig::new(workspace.clone(), Arc::clone(provider), profile)
         .with_worktree_manager(wt_manager)
         .with_background_sink(bg_sink)
         .with_background_cancel(bg_cancel)
         .with_fork_snapshot(fork_snapshot);
+    if let Some(sb) = os_sandbox {
+        sub_cfg = sub_cfg.with_sandbox(sb);
+    }
     if let Some(ext) = external_hooks {
         let factory: SubagentHooksFactory = Arc::new(move |_ws_root, _cancel| {
             let mut ch = CompositeHook::new();
@@ -768,6 +793,7 @@ mod tests {
             workspace: workspace.to_path_buf(),
             model: "test-model".into(),
             explore_model: None,
+            fallback_model: None,
             provider: ProviderArg::OpenaiChat,
             base_url: Some("http://localhost:0/v1".into()),
             api_key: None,

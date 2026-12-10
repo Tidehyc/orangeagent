@@ -229,6 +229,7 @@ pub struct ContextGovernance {
     spill_artifacts_dir: Option<PathBuf>,
     last_compaction: Arc<Mutex<Option<CompactionRecord>>>,
     trigger: CompactionTrigger,
+    on_compaction: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl ContextGovernance {
@@ -244,7 +245,27 @@ impl ContextGovernance {
             spill_artifacts_dir,
             last_compaction: Arc::new(Mutex::new(None)),
             trigger: CompactionTrigger::new(),
+            on_compaction: None,
         }
+    }
+
+    /// Register a callback invoked whenever compaction or PTL head truncation evicts
+    /// older messages (e.g., to invalidate `ReadFileTracker` dedup ranges).
+    #[must_use]
+    pub fn with_on_compaction(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.on_compaction = Some(hook);
+        self
+    }
+
+    fn notify_compaction(&self) {
+        if let Some(cb) = &self.on_compaction {
+            cb();
+        }
+    }
+
+    async fn ptl_target_tokens(&self) -> u64 {
+        let guard = self.assembler.lock().await;
+        guard.compaction_config().high_watermark_tokens()
     }
 
     /// Handle passed to [`CompactTool`] so the model can trigger compaction before the next turn.
@@ -310,6 +331,7 @@ impl ContextGovernance {
         let assembled = guard.micro_compact_now(system, tools, messages).ok()?;
         let record = assembled.compaction_record?;
         *messages = assembled.messages;
+        self.notify_compaction();
         *self
             .last_compaction
             .lock()
@@ -343,6 +365,7 @@ impl ContextGovernance {
 
         let record = assembled.compaction_record?;
         *messages = assembled.messages;
+        self.notify_compaction();
         *self
             .last_compaction
             .lock()
@@ -659,7 +682,7 @@ impl AgentLoop {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn run_model_with_recovery(
         &self,
         turn_id: &str,
@@ -713,6 +736,10 @@ impl AgentLoop {
                 });
             }
 
+            let buffer_deltas = !recovery.is_max_tokens_escalated()
+                && active_route
+                    .max_tokens
+                    .is_none_or(|cur| cur < self.config.recovery.max_tokens_escalation_target);
             match self
                 .collect_model_stream(
                     turn_id,
@@ -720,6 +747,7 @@ impl AgentLoop {
                     req,
                     total_usage,
                     events,
+                    buffer_deltas,
                     cancel.clone(),
                 )
                 .await
@@ -733,6 +761,24 @@ impl AgentLoop {
                         model_turn.abort_pre_executed().await;
                         active_route.max_tokens = Some(escalated);
                         continue;
+                    }
+                    if buffer_deltas {
+                        if !model_turn.thinking.is_empty() {
+                            emit(
+                                events,
+                                AgentEvent::ThinkingDelta {
+                                    text: model_turn.thinking.clone(),
+                                },
+                            );
+                        }
+                        if !model_turn.text.is_empty() {
+                            emit(
+                                events,
+                                AgentEvent::TextDelta {
+                                    text: model_turn.text.clone(),
+                                },
+                            );
+                        }
                     }
                     return Ok(model_turn);
                 }
@@ -799,10 +845,17 @@ impl AgentLoop {
             );
             return true;
         }
+        let ptl_target = match &self.context_governance {
+            Some(gov) => Some(gov.ptl_target_tokens().await),
+            None => None,
+        };
         if *ptl_truncations < 3
-            && let Some(truncated) = truncate_head_for_ptl_retry(messages, 1, None)
+            && let Some(truncated) = truncate_head_for_ptl_retry(messages, 1, ptl_target)
         {
             *messages = truncated;
+            if let Some(gov) = &self.context_governance {
+                gov.notify_compaction();
+            }
             *ptl_truncations += 1;
             emit(
                 events,
@@ -1072,6 +1125,7 @@ impl AgentLoop {
     }
 
     #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     async fn collect_model_stream(
         &self,
         turn_id: &str,
@@ -1079,6 +1133,7 @@ impl AgentLoop {
         req: ProviderRequest,
         total_usage: &mut TokenUsage,
         events: Option<&EventSink>,
+        buffer_deltas: bool,
         cancel: CancellationToken,
     ) -> Result<ModelTurn, AiError> {
         let mut stream = provider.stream(req, cancel.clone()).await?;
@@ -1112,14 +1167,18 @@ impl AgentLoop {
             match event {
                 StreamEvent::ThinkingDelta { text: delta } => {
                     thinking.push_str(&delta);
-                    emit(events, AgentEvent::ThinkingDelta { text: delta });
+                    if !buffer_deltas {
+                        emit(events, AgentEvent::ThinkingDelta { text: delta });
+                    }
                 }
                 StreamEvent::ThinkingSignature { signature } => {
                     thinking_signature = Some(signature);
                 }
                 StreamEvent::TextDelta { text: delta } => {
                     text.push_str(&delta);
-                    emit(events, AgentEvent::TextDelta { text: delta });
+                    if !buffer_deltas {
+                        emit(events, AgentEvent::TextDelta { text: delta });
+                    }
                 }
                 StreamEvent::ToolCallStart { index, id, name } => {
                     if let Some(prev_idx) = active_call_index

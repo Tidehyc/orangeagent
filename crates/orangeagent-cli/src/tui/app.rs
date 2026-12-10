@@ -18,7 +18,7 @@ use orangeagent_harness::{
     BackgroundSubagentSink, CompactTool, DEFAULT_MCP_LAZY_THRESHOLD, ExternalHooksRunner,
     LspDiagnosticsHook, LspManager, McpClientManager, PendingQuestion, QuestionOption,
     SubagentRuntimeConfig, SubagentTool, WorkspaceContext, WorkspaceExtensions, WorktreeManager,
-    register_agent_tools, register_core_tools_with_runtime, register_mcp_tools,
+    register_agent_tools, register_mcp_tools,
 };
 use orangeagent_sandbox::{
     ApprovalBroker, ApprovalDecision, ApprovalId, ApprovalRequest, OsSandbox, PendingApproval,
@@ -170,6 +170,18 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
         .draw(|frame| render_frame(&state, frame))
         .map_err(|err| format!("failed to draw initial frame: {err}"))?;
 
+    let context_governance =
+        build_context_governance(Arc::clone(&provider), &args.model, &data_dir).with_on_compaction(
+            Arc::new({
+                let ws = workspace.clone();
+                move || ws.read_tracker().clear_ranges()
+            }),
+        );
+    let bg_bash_tracker = orangeagent_harness::BackgroundBashTracker::new();
+    let bg_bash_cancel = CancellationToken::new();
+    let (bg_bash_tx, mut bg_bash_rx) = mpsc::unbounded_channel::<String>();
+    let todo_tracker = orangeagent_harness::TodoTracker::new();
+
     let loop_res = run_event_loop(
         &mut terminal,
         &mut state,
@@ -182,6 +194,11 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
             worktree_manager,
             subagent_sink,
             bg_subagent_cancel,
+            bg_bash_tracker,
+            bg_bash_cancel,
+            bg_bash_tx,
+            todo_tracker,
+            context_governance,
             os_sandbox,
             memory_index,
             external_hooks,
@@ -192,6 +209,7 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
             provider_family: args.provider.family(),
             model: args.model.clone(),
             explore_model: args.explore_model.clone(),
+            fallback_model: args.fallback_model.clone(),
             system_prompt,
             max_iterations,
             session_id,
@@ -202,6 +220,7 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
         &mut approval_rx,
         &mut question_rx,
         &mut subagent_rx,
+        &mut bg_bash_rx,
     )
     .await;
 
@@ -267,6 +286,11 @@ struct EventLoopCtx {
     worktree_manager: Arc<WorktreeManager>,
     subagent_sink: Arc<dyn BackgroundSubagentSink>,
     bg_subagent_cancel: CancellationToken,
+    bg_bash_tracker: orangeagent_harness::BackgroundBashTracker,
+    bg_bash_cancel: CancellationToken,
+    bg_bash_tx: mpsc::UnboundedSender<String>,
+    todo_tracker: orangeagent_harness::TodoTracker,
+    context_governance: orangeagent_core::ContextGovernance,
     os_sandbox: Option<Arc<OsSandbox>>,
     memory_index: Option<Arc<SqliteSessionIndex>>,
     external_hooks: Option<Arc<ExternalHooksRunner>>,
@@ -277,12 +301,13 @@ struct EventLoopCtx {
     provider_family: ProviderFamily,
     model: String,
     explore_model: Option<String>,
+    fallback_model: Option<String>,
     system_prompt: String,
     max_iterations: usize,
     session_id: String,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     state: &mut TuiState,
@@ -293,11 +318,13 @@ async fn run_event_loop(
     approval_rx: &mut mpsc::UnboundedReceiver<orangeagent_sandbox::PendingApproval>,
     question_rx: &mut mpsc::UnboundedReceiver<PendingQuestion>,
     subagent_rx: &mut mpsc::UnboundedReceiver<BackgroundSubagentReport>,
+    bg_bash_rx: &mut mpsc::UnboundedReceiver<String>,
 ) -> Result<(), String> {
     let mut term_events = EventStream::new();
     let mut active_turn: Option<JoinHandle<TurnCompletion>> = None;
     let mut active_cancel: Option<CancellationToken> = None;
     let mut pending_bg_reports: VecDeque<BackgroundSubagentReport> = VecDeque::new();
+    let mut pending_bg_bash: VecDeque<String> = VecDeque::new();
     let mut spinner_interval = tokio::time::interval(Duration::from_millis(100));
     spinner_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -341,6 +368,13 @@ async fn run_event_loop(
             Some(report) = subagent_rx.recv() => {
                 on_background_subagent_report(state, &ctx, active_turn.is_some(), &mut pending_bg_reports, report);
             }
+            Some(notification) = bg_bash_rx.recv() => {
+                if active_turn.is_some() {
+                    ctx.steer.push(notification);
+                } else {
+                    pending_bg_bash.push_back(notification);
+                }
+            }
             join_res = await_turn(&mut active_turn), if active_turn.is_some() => {
                 active_cancel = None;
                 while let Ok(ev) = event_rx.try_recv() {
@@ -350,6 +384,16 @@ async fn run_event_loop(
                 if let Some(index) = &ctx.memory_index {
                     let _ = index.index_session(time_machine.store(), &PricingCatalog::builtin());
                 }
+                let mem_store = orangeagent_spine::MemoryDirStore::for_workspace(ctx.workspace.root());
+                let mem_extractor = orangeagent_spine::PostTurnMemoryExtractor::new(mem_store.clone());
+                let now_secs = orangeagent_spine::unix_now_secs();
+                let _ = mem_extractor.try_spawn(messages.clone(), now_secs);
+                let dream = orangeagent_spine::AutoDreamConsolidator::new(
+                    mem_store,
+                    orangeagent_spine::AutoDreamConfig::default(),
+                );
+                let _ = dream.record_session_completed(now_secs);
+                let _ = dream.try_consolidate(now_secs);
             }
             _ = spinner_interval.tick(), if state.is_streaming() => {
                 state.on_tick();
@@ -365,6 +409,19 @@ async fn run_event_loop(
                 messages,
                 time_machine,
                 report.format_for_injection(),
+                &mut active_turn,
+                &mut active_cancel,
+            )
+            .await;
+        } else if active_turn.is_none()
+            && !state.has_active_modal()
+            && let Some(notification) = pending_bg_bash.pop_front()
+        {
+            launch_turn(
+                &ctx,
+                messages,
+                time_machine,
+                notification,
                 &mut active_turn,
                 &mut active_cancel,
             )
@@ -488,6 +545,7 @@ async fn handle_tui_action(
         }
         TuiAction::Quit => {
             ctx.bg_subagent_cancel.cancel();
+            ctx.bg_bash_cancel.cancel();
             if let Some(cancel) = active_cancel.as_ref() {
                 cancel.cancel();
             }
@@ -637,13 +695,17 @@ fn spawn_turn_task(
     cancel: CancellationToken,
 ) -> JoinHandle<TurnCompletion> {
     let workspace = ctx.workspace.clone();
-    let data_dir = ctx.data_dir.clone();
     let provider = Arc::clone(&ctx.provider);
     let broker = ctx.broker.clone();
     let ask_broker = ctx.ask_broker.clone();
     let worktree_manager = Arc::clone(&ctx.worktree_manager);
     let subagent_sink = Arc::clone(&ctx.subagent_sink);
     let bg_subagent_cancel = ctx.bg_subagent_cancel.clone();
+    let bg_bash_tracker = ctx.bg_bash_tracker.clone();
+    let bg_bash_cancel = ctx.bg_bash_cancel.clone();
+    let bg_bash_tx = ctx.bg_bash_tx.clone();
+    let todo_tracker = ctx.todo_tracker.clone();
+    let context_governance = ctx.context_governance.clone();
     let os_sandbox = ctx.os_sandbox.clone();
     let memory_index = ctx.memory_index.clone();
     let external_hooks = ctx.external_hooks.clone();
@@ -654,6 +716,7 @@ fn spawn_turn_task(
     let provider_family = ctx.provider_family;
     let model = ctx.model.clone();
     let explore_model = ctx.explore_model.clone();
+    let fallback_model = ctx.fallback_model.clone();
     let system_prompt = ctx.system_prompt.clone();
     let max_iterations = ctx.max_iterations;
     let session_id = ctx.session_id.clone();
@@ -662,14 +725,20 @@ fn spawn_turn_task(
         let initial_len = messages.len();
         messages.push(Message::user(prompt));
 
-        let context_governance = build_context_governance(Arc::clone(&provider), &model, &data_dir);
         let mut registry = ToolRegistry::new();
-        register_core_tools_with_runtime(
+        orangeagent_harness::register_core_tools_with_session_runtime(
             &mut registry,
             workspace.clone(),
-            os_sandbox,
-            Some((*steer).clone()),
+            orangeagent_harness::CoreToolsSessionRuntime {
+                sandbox: os_sandbox.clone(),
+                steer: None,
+                bash_tracker: Some(bg_bash_tracker),
+                bash_background_cancel: Some(bg_bash_cancel),
+                bash_notification_tx: Some(bg_bash_tx),
+                todo_tracker: Some(todo_tracker.clone()),
+            },
         );
+        orangeagent_harness::register_worktree_tools(&mut registry, Arc::clone(&worktree_manager));
         registry.register(Arc::new(CompactTool::new(
             context_governance.compaction_trigger(),
         )));
@@ -694,14 +763,17 @@ fn spawn_turn_task(
         let fork_snapshot = orangeagent_core::ForkSnapshotHandle::new();
 
         let profile = build_role_model_profile(provider_family, &model, explore_model.as_deref());
-        let subagent = SubagentTool::new(
+        let mut sub_cfg =
             SubagentRuntimeConfig::new(workspace.clone(), Arc::clone(&provider), profile)
                 .with_worktree_manager(worktree_manager)
                 .with_background_sink(subagent_sink)
                 .with_background_cancel(bg_subagent_cancel)
                 .with_write_hooks_factory(hooks_factory)
-                .with_fork_snapshot(fork_snapshot.clone()),
-        );
+                .with_fork_snapshot(fork_snapshot.clone());
+        if let Some(sb) = os_sandbox {
+            sub_cfg = sub_cfg.with_sandbox(sb);
+        }
+        let subagent = SubagentTool::new(sub_cfg);
         let ask_user = AskUserTool::new(ask_broker);
         register_agent_tools(&mut registry, subagent, ask_user);
         if let Some(mgr) = mcp_manager {
@@ -713,6 +785,10 @@ fn spawn_turn_task(
         if let Some(ext) = external_hooks {
             hooks.push(ext);
         }
+        hooks.push(Arc::new(orangeagent_harness::TodoNagHook::new(
+            todo_tracker,
+            (*steer).clone(),
+        )));
         if let Some(lsp_mgr) = lsp_manager {
             hooks.push(Arc::new(LspDiagnosticsHook::new(lsp_mgr)));
         }
@@ -726,6 +802,7 @@ fn spawn_turn_task(
         let mut config = LoopConfig::new(model);
         config.system = Some(system_prompt);
         config.max_iterations = max_iterations;
+        config.fallback_model = fallback_model;
 
         let agent = AgentLoop::new(provider, registry, hooks, config)
             .with_context_governance(context_governance.clone())
@@ -1179,15 +1256,24 @@ mod tests {
         ));
         let worktree_manager = Arc::new(WorktreeManager::with_defaults(workspace.root()));
         let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (bg_bash_tx, _bg_bash_rx) = mpsc::unbounded_channel();
+        let data_dir = std::env::temp_dir();
+        let context_governance =
+            build_context_governance(Arc::clone(&provider), "claude-sonnet-4-6", &data_dir);
         let ctx = EventLoopCtx {
             workspace,
-            data_dir: std::env::temp_dir(),
+            data_dir,
             provider,
             broker,
             ask_broker,
             worktree_manager,
             subagent_sink,
             bg_subagent_cancel: CancellationToken::new(),
+            bg_bash_tracker: orangeagent_harness::BackgroundBashTracker::new(),
+            bg_bash_cancel: CancellationToken::new(),
+            bg_bash_tx,
+            todo_tracker: orangeagent_harness::TodoTracker::new(),
+            context_governance,
             os_sandbox: None,
             memory_index: None,
             external_hooks: None,
@@ -1198,6 +1284,7 @@ mod tests {
             provider_family: ProviderFamily::Anthropic,
             model: "claude-sonnet-4-6".into(),
             explore_model: None,
+            fallback_model: None,
             system_prompt: DEFAULT_SYSTEM_PROMPT.into(),
             max_iterations: 10,
             session_id,

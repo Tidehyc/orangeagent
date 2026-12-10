@@ -20,7 +20,7 @@ mod process;
 pub use approval::{
     ApprovalBroker, ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRequest, PendingApproval,
 };
-pub use backend::OsSandbox;
+pub use backend::{OsSandbox, PreparedSandboxCommand};
 pub use error::SandboxError;
 pub use exec::{ProbeReport, SandboxBackendKind, SandboxCommand, SandboxOutput, TerminationReason};
 pub use guard::{CommandGuard, GuardDecision, OperationRequest, RiskAssessment, RiskCategory};

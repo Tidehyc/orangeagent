@@ -13,8 +13,7 @@ use orangeagent_harness::{
     AskUserAnswer, AskUserBroker, AskUserTool, ChannelSubagentSink, CompactTool,
     DEFAULT_MCP_LAZY_THRESHOLD, ExternalHooksRunner, LspDiagnosticsHook, LspManager,
     McpClientManager, PendingQuestion, SubagentRuntimeConfig, SubagentTool, WorkspaceContext,
-    WorkspaceExtensions, WorktreeManager, register_agent_tools, register_core_tools_with_runtime,
-    register_mcp_tools,
+    WorkspaceExtensions, WorktreeManager, register_agent_tools, register_mcp_tools,
 };
 use orangeagent_sandbox::{ApprovalBroker, ApprovalDecision, OsSandbox, PendingApproval};
 use orangeagent_spine::transport::{
@@ -49,21 +48,35 @@ struct ManagedSession {
     active_cancel: Arc<Mutex<Option<CancellationToken>>>,
     approval_broker: ApprovalBroker,
     ask_broker: AskUserBroker,
+    context_governance: orangeagent_core::ContextGovernance,
+    bg_bash_tracker: orangeagent_harness::BackgroundBashTracker,
+    bg_bash_cancel: CancellationToken,
+    todo_tracker: orangeagent_harness::TodoTracker,
 }
 
 impl ManagedSession {
     fn open(
         session_id: String,
         session_path: &std::path::Path,
-        workspace_root: &std::path::Path,
+        runtime: &DaemonRuntimeConfig,
     ) -> Result<Self, String> {
-        let store = open_session_store(session_path, workspace_root)?;
+        let store = open_session_store(session_path, runtime.workspace.root())?;
         let hub = Arc::new(SessionEventHub::new());
         let (approval_broker, approval_rx) = ApprovalBroker::channel();
         let (ask_broker, question_rx) = AskUserBroker::channel();
 
         spawn_approval_forwarder(Arc::clone(&hub), approval_rx);
         spawn_question_forwarder(Arc::clone(&hub), question_rx);
+
+        let context_governance = build_context_governance(
+            Arc::clone(&runtime.provider),
+            &runtime.model,
+            &runtime.data_dir,
+        )
+        .with_on_compaction(Arc::new({
+            let ws = runtime.workspace.clone();
+            move || ws.read_tracker().clear_ranges()
+        }));
 
         Ok(Self {
             session_id,
@@ -73,6 +86,10 @@ impl ManagedSession {
             active_cancel: Arc::new(Mutex::new(None)),
             approval_broker,
             ask_broker,
+            context_governance,
+            bg_bash_tracker: orangeagent_harness::BackgroundBashTracker::new(),
+            bg_bash_cancel: CancellationToken::new(),
+            todo_tracker: orangeagent_harness::TodoTracker::new(),
         })
     }
 }
@@ -155,6 +172,7 @@ struct DaemonRuntimeConfig {
     data_dir: PathBuf,
     model: String,
     explore_model: Option<String>,
+    fallback_model: Option<String>,
     provider_family: ProviderFamily,
     provider: Arc<dyn LlmProvider>,
     system_prompt: String,
@@ -165,6 +183,7 @@ struct DaemonRuntimeConfig {
     mcp_manager: Option<Arc<McpClientManager>>,
     lsp_manager: Option<Arc<LspManager>>,
     worktree_manager: Arc<WorktreeManager>,
+    cron_scheduler: crate::cron::CronScheduler,
     sessions: Arc<Mutex<HashMap<String, Arc<ManagedSession>>>>,
 }
 
@@ -243,17 +262,28 @@ impl TurnExecutor for DaemonTurnExecutor {
         }
         messages.push(Message::user(&ctx.text));
 
-        let context_governance = build_context_governance(
-            Arc::clone(&self.runtime.provider),
-            &self.runtime.model,
-            &self.runtime.data_dir,
-        );
+        let context_governance = session.context_governance.clone();
         let mut registry = ToolRegistry::new();
-        register_core_tools_with_runtime(
+        orangeagent_harness::register_core_tools_with_session_runtime(
             &mut registry,
             self.runtime.workspace.clone(),
-            self.runtime.os_sandbox.clone(),
-            Some(ctx.steer.clone()),
+            orangeagent_harness::CoreToolsSessionRuntime {
+                sandbox: self.runtime.os_sandbox.clone(),
+                steer: Some(ctx.steer.clone()),
+                bash_tracker: Some(session.bg_bash_tracker.clone()),
+                bash_background_cancel: Some(session.bg_bash_cancel.clone()),
+                bash_notification_tx: None,
+                todo_tracker: Some(session.todo_tracker.clone()),
+            },
+        );
+        orangeagent_harness::register_worktree_tools(
+            &mut registry,
+            Arc::clone(&self.runtime.worktree_manager),
+        );
+        crate::cron::register_cron_tools(
+            &mut registry,
+            self.runtime.cron_scheduler.clone(),
+            session.session_id.clone(),
         );
         registry.register(Arc::new(CompactTool::new(
             context_governance.compaction_trigger(),
@@ -289,18 +319,20 @@ impl TurnExecutor for DaemonTurnExecutor {
             self.runtime.external_hooks.clone(),
         );
         let fork_snapshot = orangeagent_core::ForkSnapshotHandle::new();
-        let subagent = SubagentTool::new(
-            SubagentRuntimeConfig::new(
-                self.runtime.workspace.clone(),
-                Arc::clone(&self.runtime.provider),
-                profile,
-            )
-            .with_worktree_manager(Arc::clone(&self.runtime.worktree_manager))
-            .with_background_sink(subagent_sink)
-            .with_background_cancel(bg_cancel)
-            .with_write_hooks_factory(hooks_factory)
-            .with_fork_snapshot(fork_snapshot.clone()),
-        );
+        let mut sub_cfg = SubagentRuntimeConfig::new(
+            self.runtime.workspace.clone(),
+            Arc::clone(&self.runtime.provider),
+            profile,
+        )
+        .with_worktree_manager(Arc::clone(&self.runtime.worktree_manager))
+        .with_background_sink(subagent_sink)
+        .with_background_cancel(bg_cancel)
+        .with_write_hooks_factory(hooks_factory)
+        .with_fork_snapshot(fork_snapshot.clone());
+        if let Some(sb) = &self.runtime.os_sandbox {
+            sub_cfg = sub_cfg.with_sandbox(Arc::clone(sb));
+        }
+        let subagent = SubagentTool::new(sub_cfg);
         let ask_user = AskUserTool::new(session.ask_broker.clone());
         register_agent_tools(&mut registry, subagent, ask_user);
 
@@ -308,6 +340,10 @@ impl TurnExecutor for DaemonTurnExecutor {
         if let Some(ext) = &self.runtime.external_hooks {
             hooks.push(Arc::clone(ext) as Arc<dyn orangeagent_core::AgentHook>);
         }
+        hooks.push(Arc::new(orangeagent_harness::TodoNagHook::new(
+            session.todo_tracker.clone(),
+            ctx.steer.clone(),
+        )));
         hooks.push(Arc::new(ApprovalGuardHook::new(
             session.session_id.clone(),
             self.runtime.workspace.root(),
@@ -321,6 +357,7 @@ impl TurnExecutor for DaemonTurnExecutor {
         let mut config = LoopConfig::new(&self.runtime.model);
         config.system = Some(self.runtime.system_prompt.clone());
         config.max_iterations = self.runtime.max_iterations;
+        config.fallback_model = self.runtime.fallback_model.clone();
 
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
         let hub_for_events = Arc::clone(&session.hub);
@@ -390,6 +427,18 @@ impl TurnExecutor for DaemonTurnExecutor {
             store.active_leaf_id().map(ToOwned::to_owned)
         };
 
+        let mem_store =
+            orangeagent_spine::MemoryDirStore::for_workspace(self.runtime.workspace.root());
+        let mem_extractor = orangeagent_spine::PostTurnMemoryExtractor::new(mem_store.clone());
+        let now_secs = orangeagent_spine::unix_now_secs();
+        let _ = mem_extractor.try_spawn(messages, now_secs);
+        let dream = orangeagent_spine::AutoDreamConsolidator::new(
+            mem_store,
+            orangeagent_spine::AutoDreamConfig::default(),
+        );
+        let _ = dream.record_session_completed(now_secs);
+        let _ = dream.try_consolidate(now_secs);
+
         session.hub.publish(DaemonEvent::TurnCompleted {
             turn_id: ctx.turn_id,
             outcome: outcome.clone(),
@@ -412,6 +461,8 @@ struct BackendInitParams<'a> {
     workspace: &'a std::path::Path,
     model: &'a str,
     explore_model: Option<&'a str>,
+    fallback_model: Option<&'a str>,
+    cron_config: Option<&'a std::path::Path>,
     provider: ProviderArg,
     base_url: Option<&'a str>,
     api_key: Option<&'a str>,
@@ -441,6 +492,8 @@ impl CliDaemonBackend {
             workspace: &args.workspace,
             model: &args.model,
             explore_model: args.explore_model.as_deref(),
+            fallback_model: args.fallback_model.as_deref(),
+            cron_config: args.cron_config.as_deref(),
             provider: args.provider,
             base_url: args.base_url.as_deref(),
             api_key: args.api_key.as_deref(),
@@ -461,6 +514,8 @@ impl CliDaemonBackend {
             workspace: &args.workspace,
             model: &args.model,
             explore_model: args.explore_model.as_deref(),
+            fallback_model: args.fallback_model.as_deref(),
+            cron_config: None,
             provider: args.provider,
             base_url: args.base_url.as_deref(),
             api_key: args.api_key.as_deref(),
@@ -507,12 +562,18 @@ impl CliDaemonBackend {
             ToOwned::to_owned,
         );
         let worktree_manager = Arc::new(WorktreeManager::with_defaults(workspace.root()));
+        let cron_path = params
+            .cron_config
+            .map_or_else(|| data_dir.join("cron.json"), std::path::Path::to_path_buf);
+        let cron_scheduler =
+            crate::cron::CronScheduler::load_or_empty(&cron_path, data_dir.join("locks"))?;
 
         let runtime = Arc::new(DaemonRuntimeConfig {
             workspace,
             data_dir: data_dir.clone(),
             model: params.model.to_owned(),
             explore_model: params.explore_model.map(ToOwned::to_owned),
+            fallback_model: params.fallback_model.map(ToOwned::to_owned),
             provider_family: params.provider.family(),
             provider,
             system_prompt,
@@ -523,6 +584,7 @@ impl CliDaemonBackend {
             mcp_manager,
             lsp_manager,
             worktree_manager,
+            cron_scheduler,
             sessions: Arc::new(Mutex::new(HashMap::new())),
         });
 
@@ -544,7 +606,21 @@ impl CliDaemonBackend {
         }))
     }
 
+    pub fn cron_scheduler(&self) -> &crate::cron::CronScheduler {
+        &self.runtime.cron_scheduler
+    }
+
     pub async fn shutdown(&self) {
+        {
+            let guard = self
+                .runtime
+                .sessions
+                .lock()
+                .expect("daemon sessions mutex poisoned");
+            for session in guard.values() {
+                session.bg_bash_cancel.cancel();
+            }
+        }
         self.scheduler.shutdown(Some(Duration::from_secs(5))).await;
     }
 
@@ -586,7 +662,7 @@ impl CliDaemonBackend {
 
         let path = self.session_path(session_id);
         let session = Arc::new(
-            ManagedSession::open(session_id.to_owned(), &path, self.runtime.workspace.root())
+            ManagedSession::open(session_id.to_owned(), &path, &self.runtime)
                 .map_err(DaemonHttpError::internal)?,
         );
         let mut guard = self
@@ -826,26 +902,13 @@ pub async fn run_serve(args: &ServeArgs, cancel: CancellationToken) -> Result<()
         eprintln!("orangeagent daemon also listening on http://{addr}");
     }
 
-    let cron_path = args
-        .cron_config
-        .clone()
-        .unwrap_or_else(|| data_dir.join("cron.json"));
-    let cron_handle =
-        match crate::cron::CronScheduler::load_optional(&cron_path, data_dir.join("locks")) {
-            Ok(Some(sched)) => {
-                eprintln!(
-                    "orangeagent cron scheduler active ({})",
-                    cron_path.display()
-                );
-                Some(sched.spawn(backend.clone(), cancel.clone()))
-            }
-            Ok(None) => None,
-            Err(err) => {
-                backend.shutdown().await;
-                handle.shutdown().await;
-                return Err(err);
-            }
-        };
+    eprintln!("orangeagent cron scheduler active (runtime + file)");
+    let cron_handle = Some(
+        backend
+            .cron_scheduler()
+            .clone()
+            .spawn(backend.clone(), cancel.clone()),
+    );
 
     cancel.cancelled().await;
     eprintln!("orangeagent daemon shutting down...");
@@ -913,6 +976,7 @@ mod tests {
             workspace: ws.path().to_path_buf(),
             model: "gpt-4o-mini".to_owned(),
             explore_model: None,
+            fallback_model: None,
             provider: ProviderArg::OpenaiChat,
             base_url: None,
             api_key: None,
@@ -1036,6 +1100,7 @@ mod tests {
             workspace: ws.path().to_path_buf(),
             model: "gpt-4o-mini".to_owned(),
             explore_model: None,
+            fallback_model: None,
             provider: ProviderArg::OpenaiChat,
             base_url: None,
             api_key: None,

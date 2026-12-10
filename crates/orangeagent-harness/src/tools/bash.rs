@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::process::{Child, Command};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::WorkspaceContext;
@@ -224,6 +224,8 @@ pub struct BashTool {
     watchdog_timeout: Duration,
     sandbox: Option<Arc<OsSandbox>>,
     steer: Option<SteerQueue>,
+    notification_tx: Option<mpsc::UnboundedSender<String>>,
+    background_cancel: Option<CancellationToken>,
     tracker: BackgroundBashTracker,
 }
 
@@ -236,6 +238,8 @@ impl BashTool {
             watchdog_timeout: Duration::from_secs(DEFAULT_WATCHDOG_TIMEOUT_SECS),
             sandbox: None,
             steer: None,
+            notification_tx: None,
+            background_cancel: None,
             tracker: BackgroundBashTracker::new(),
         }
     }
@@ -252,6 +256,29 @@ impl BashTool {
     #[must_use]
     pub fn with_steer(mut self, steer: SteerQueue) -> Self {
         self.steer = Some(steer);
+        self
+    }
+
+    /// Share a session-scoped [`BackgroundBashTracker`] across turns so `bash_task` can
+    /// inspect and stop background commands launched in earlier turns.
+    #[must_use]
+    pub fn with_tracker(mut self, tracker: BackgroundBashTracker) -> Self {
+        self.tracker = tracker;
+        self
+    }
+
+    /// Bind background task lifetimes to a session-scoped [`CancellationToken`] instead of
+    /// the per-turn token so tasks survive normal turn completion and terminate on session exit.
+    #[must_use]
+    pub fn with_background_cancel(mut self, cancel: CancellationToken) -> Self {
+        self.background_cancel = Some(cancel);
+        self
+    }
+
+    /// Optional channel receiving `<task_notification>` payloads to wake idle TUI/Daemon loops.
+    #[must_use]
+    pub fn with_notification_tx(mut self, tx: mpsc::UnboundedSender<String>) -> Self {
+        self.notification_tx = Some(tx);
         self
     }
 
@@ -516,7 +543,11 @@ impl BashTool {
         ctx: &ToolContext,
     ) -> ToolOutput {
         let task_id = self.tracker.allocate_task_id();
-        let task_cancel = ctx.cancel.child_token();
+        let task_cancel = self
+            .background_cancel
+            .as_ref()
+            .unwrap_or(&ctx.cancel)
+            .child_token();
         let started_at = Instant::now();
 
         if let Some(sandbox) = &self.sandbox {
@@ -583,6 +614,7 @@ impl BashTool {
 
         let tracker = self.tracker.clone();
         let steer = self.steer.clone();
+        let notification_tx = self.notification_tx.clone();
         let cmd_str = command.to_owned();
         let watchdog_timeout = self.watchdog_timeout;
         let tid = task_id.clone();
@@ -599,6 +631,7 @@ impl BashTool {
             output_notify,
             tracker,
             steer,
+            notification_tx,
             tid,
             cmd_str,
             started_at,
@@ -637,6 +670,7 @@ impl BashTool {
         let wd = workdir.to_path_buf();
         let tracker = self.tracker.clone();
         let steer = self.steer.clone();
+        let notification_tx = self.notification_tx.clone();
         let watchdog_timeout = self.watchdog_timeout;
         let max_output_bytes = self.max_output_bytes;
         let tid = task_id.to_owned();
@@ -653,6 +687,7 @@ impl BashTool {
             task_cancel,
             tracker,
             steer,
+            notification_tx,
         ));
 
         ToolOutput::ok(
@@ -663,6 +698,19 @@ impl BashTool {
             })
             .to_string(),
         )
+    }
+}
+
+fn deliver_bg_notification(
+    steer: Option<&SteerQueue>,
+    notification_tx: Option<&mpsc::UnboundedSender<String>>,
+    payload: String,
+) {
+    if let Some(q) = steer {
+        q.push(payload.clone());
+    }
+    if let Some(tx) = notification_tx {
+        let _ = tx.send(payload);
     }
 }
 
@@ -679,6 +727,7 @@ async fn run_unsandboxed_background_task(
     output_notify: Arc<Notify>,
     tracker: BackgroundBashTracker,
     steer: Option<SteerQueue>,
+    notification_tx: Option<mpsc::UnboundedSender<String>>,
     tid: String,
     cmd_str: String,
     started_at: Instant,
@@ -692,6 +741,7 @@ async fn run_unsandboxed_background_task(
         &output_notify,
         &tracker,
         steer.as_ref(),
+        notification_tx.as_ref(),
         &tid,
         &cmd_str,
         started_at,
@@ -708,6 +758,7 @@ async fn run_unsandboxed_background_task(
         started_at.elapsed(),
         &tracker,
         steer.as_ref(),
+        notification_tx.as_ref(),
         &tid,
         &cmd_str,
     )
@@ -728,129 +779,101 @@ async fn run_sandboxed_background_task(
     task_cancel: CancellationToken,
     tracker: BackgroundBashTracker,
     steer: Option<SteerQueue>,
+    notification_tx: Option<mpsc::UnboundedSender<String>>,
 ) {
     let sb_cmd = SandboxCommand::shell(&cmd_str, &wd)
         .with_timeout(timeout)
         .with_max_output_bytes(max_output_bytes);
-    let exec_fut = sb.execute(sb_cmd, task_cancel);
-    tokio::pin!(exec_fut);
-    let mut watchdog_fired = false;
-    let watchdog_sleep = tokio::time::sleep(watchdog_timeout);
-    tokio::pin!(watchdog_sleep);
-
-    let res = loop {
-        tokio::select! {
-            out = &mut exec_fut => break out,
-            () = &mut watchdog_sleep, if !watchdog_fired => {
-                watchdog_fired = true;
-                let idle_secs = watchdog_timeout.as_secs().max(1);
-                tracker.update_status(
-                    &tid,
-                    BackgroundBashStatus::Stalled {
-                        idle_secs,
-                        interactive_prompt: false,
-                    },
-                    None,
-                );
-                if let Some(q) = &steer {
-                    q.push(format_stalled_notification(
-                        &tid,
-                        &cmd_str,
-                        idle_secs,
-                        false,
-                        "",
-                        started_at.elapsed(),
-                    ));
-                }
-            }
-        }
-    };
-
-    finalize_sandboxed_background(
-        res,
-        timeout,
-        started_at.elapsed(),
-        &tracker,
-        steer.as_ref(),
-        &tid,
-        &cmd_str,
-    );
-}
-
-fn finalize_sandboxed_background(
-    res: Result<orangeagent_sandbox::SandboxOutput, orangeagent_sandbox::SandboxError>,
-    timeout: Duration,
-    elapsed: Duration,
-    tracker: &BackgroundBashTracker,
-    steer: Option<&SteerQueue>,
-    tid: &str,
-    cmd_str: &str,
-) {
-    match res {
-        Ok(out) => {
-            let stdout = CapturedStream {
-                text: out.stdout,
-                total_bytes: 0,
-                truncated: out.stdout_truncated,
-            };
-            let stderr = CapturedStream {
-                text: out.stderr,
-                total_bytes: 0,
-                truncated: out.stderr_truncated,
-            };
-            let (status, status_str, reason) = match out.termination {
-                TerminationReason::Exited => (
-                    BackgroundBashStatus::Completed {
-                        exit_code: out.exit_code,
-                    },
-                    if out.exit_code == 0 {
-                        "completed"
-                    } else {
-                        "failed"
-                    },
-                    None,
-                ),
-                TerminationReason::TimedOut => (
-                    BackgroundBashStatus::TimedOut,
-                    "timed_out",
-                    Some(format!(
-                        "command timed out after {}s (sandbox process group terminated)",
-                        timeout.as_secs()
-                    )),
-                ),
-                TerminationReason::Cancelled => (
-                    BackgroundBashStatus::Killed,
-                    "killed",
-                    Some("command cancelled (sandbox process group terminated)".to_owned()),
-                ),
-            };
-            let preview = format_output(out.exit_code, reason.as_deref(), &stdout, &stderr);
-            tracker.update_status(tid, status, Some(preview));
-            if let Some(q) = steer {
-                q.push(format_task_notification(
-                    tid,
-                    cmd_str,
-                    status_str,
-                    out.exit_code,
-                    elapsed,
-                    reason.as_deref(),
-                    &stdout,
-                    &stderr,
-                ));
-            }
-        }
+    let mut prepared = match sb.prepare_command(&sb_cmd).await {
+        Ok(p) => p,
         Err(err) => {
-            let msg = format!("sandbox execution failed: {err}");
+            let msg = format!("sandbox preparation failed: {err}");
             tracker.update_status(
-                tid,
+                &tid,
                 BackgroundBashStatus::Failed { error: msg.clone() },
                 Some(msg.clone()),
             );
-            if let Some(q) = steer {
-                q.push(format_error_notification(tid, cmd_str, elapsed, &msg));
-            }
+            deliver_bg_notification(
+                steer.as_ref(),
+                notification_tx.as_ref(),
+                format_error_notification(&tid, &cmd_str, started_at.elapsed(), &msg),
+            );
+            return;
         }
-    }
+    };
+
+    prepared
+        .command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    prepared.command.process_group(0);
+
+    let mut child = match prepared.command.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            let msg = format!("failed to spawn sandboxed bash: {err}");
+            tracker.update_status(
+                &tid,
+                BackgroundBashStatus::Failed { error: msg.clone() },
+                Some(msg.clone()),
+            );
+            deliver_bg_notification(
+                steer.as_ref(),
+                notification_tx.as_ref(),
+                format_error_notification(&tid, &cmd_str, started_at.elapsed(), &msg),
+            );
+            return;
+        }
+    };
+
+    let child_pid = child.id();
+    tracker.set_pid(&tid, child_pid);
+    let per_stream_cap = (max_output_bytes / 2).max(64);
+    let activity = Arc::new(StdMutex::new(LiveActivity::new()));
+    let output_notify = Arc::new(Notify::new());
+    let stdout_task = child.stdout.take().map(|r| {
+        tokio::spawn(drain_live_stream(
+            r,
+            per_stream_cap,
+            Arc::clone(&activity),
+            Arc::clone(&output_notify),
+            tracker.clone(),
+            tid.clone(),
+        ))
+    });
+    let stderr_task = child.stderr.take().map(|r| {
+        tokio::spawn(drain_live_stream(
+            r,
+            per_stream_cap,
+            Arc::clone(&activity),
+            Arc::clone(&output_notify),
+            tracker.clone(),
+            tid.clone(),
+        ))
+    });
+
+    run_unsandboxed_background_task(
+        child,
+        child_pid,
+        stdout_task,
+        stderr_task,
+        timeout,
+        watchdog_timeout,
+        task_cancel,
+        activity,
+        output_notify,
+        tracker,
+        steer,
+        notification_tx,
+        tid,
+        cmd_str,
+        started_at,
+    )
+    .await;
+    drop(prepared);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -863,6 +886,7 @@ async fn wait_with_watchdog(
     output_notify: &Arc<Notify>,
     tracker: &BackgroundBashTracker,
     steer: Option<&SteerQueue>,
+    notification_tx: Option<&mpsc::UnboundedSender<String>>,
     tid: &str,
     cmd_str: &str,
     started_at: Instant,
@@ -901,16 +925,18 @@ async fn wait_with_watchdog(
                         },
                         Some(tail_text.clone()),
                     );
-                    if let Some(q) = steer {
-                        q.push(format_stalled_notification(
+                    deliver_bg_notification(
+                        steer,
+                        notification_tx,
+                        format_stalled_notification(
                             tid,
                             cmd_str,
                             idle_secs,
                             interactive,
                             &tail_text,
                             started_at.elapsed(),
-                        ));
-                    }
+                        ),
+                    );
                 }
             }
             () = output_notify.notified() => {
@@ -934,6 +960,7 @@ async fn finalize_unsandboxed_background(
     elapsed: Duration,
     tracker: &BackgroundBashTracker,
     steer: Option<&SteerQueue>,
+    notification_tx: Option<&mpsc::UnboundedSender<String>>,
     tid: &str,
     cmd_str: &str,
 ) {
@@ -954,11 +981,13 @@ async fn finalize_unsandboxed_background(
                 BackgroundBashStatus::Completed { exit_code: code },
                 Some(preview),
             );
-            if let Some(q) = steer {
-                q.push(format_task_notification(
+            deliver_bg_notification(
+                steer,
+                notification_tx,
+                format_task_notification(
                     tid, cmd_str, status_str, code, elapsed, None, &stdout, &stderr,
-                ));
-            }
+                ),
+            );
         }
         WaitOutcome::Exited(Err(err)) => {
             kill_process_group(child_pid, child).await;
@@ -968,9 +997,11 @@ async fn finalize_unsandboxed_background(
                 BackgroundBashStatus::Failed { error: msg.clone() },
                 Some(msg.clone()),
             );
-            if let Some(q) = steer {
-                q.push(format_error_notification(tid, cmd_str, elapsed, &msg));
-            }
+            deliver_bg_notification(
+                steer,
+                notification_tx,
+                format_error_notification(tid, cmd_str, elapsed, &msg),
+            );
         }
         WaitOutcome::TimedOut => {
             kill_process_group(child_pid, child).await;
@@ -983,8 +1014,10 @@ async fn finalize_unsandboxed_background(
             );
             let preview = format_output(-1, Some(&reason), &stdout, &stderr);
             tracker.update_status(tid, BackgroundBashStatus::TimedOut, Some(preview));
-            if let Some(q) = steer {
-                q.push(format_task_notification(
+            deliver_bg_notification(
+                steer,
+                notification_tx,
+                format_task_notification(
                     tid,
                     cmd_str,
                     "timed_out",
@@ -993,8 +1026,8 @@ async fn finalize_unsandboxed_background(
                     Some(&reason),
                     &stdout,
                     &stderr,
-                ));
-            }
+                ),
+            );
         }
         WaitOutcome::Cancelled => {
             kill_process_group(child_pid, child).await;
@@ -1004,8 +1037,10 @@ async fn finalize_unsandboxed_background(
             let reason = "command killed (process group terminated)";
             let preview = format_output(-1, Some(reason), &stdout, &stderr);
             tracker.update_status(tid, BackgroundBashStatus::Killed, Some(preview));
-            if let Some(q) = steer {
-                q.push(format_task_notification(
+            deliver_bg_notification(
+                steer,
+                notification_tx,
+                format_task_notification(
                     tid,
                     cmd_str,
                     "killed",
@@ -1014,8 +1049,8 @@ async fn finalize_unsandboxed_background(
                     Some(reason),
                     &stdout,
                     &stderr,
-                ));
-            }
+                ),
+            );
         }
     }
 }

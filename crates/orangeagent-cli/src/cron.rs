@@ -347,6 +347,24 @@ impl CronScheduler {
         outcome
     }
 
+    /// Create an empty scheduler backed by `lock_dir` (and optional persistence path).
+    pub fn empty(lock_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            jobs: Arc::new(StdMutex::new(Vec::new())),
+            lock_dir: lock_dir.into(),
+        }
+    }
+
+    /// Load `config_path` if it exists, or return an empty scheduler so runtime
+    /// `schedule_cron` calls can register jobs dynamically.
+    pub fn load_or_empty(config_path: &Path, lock_dir: impl Into<PathBuf>) -> Result<Self, String> {
+        let lock_dir = lock_dir.into();
+        match Self::load_optional(config_path, &lock_dir)? {
+            Some(sched) => Ok(sched),
+            None => Ok(Self::empty(lock_dir)),
+        }
+    }
+
     /// Spawn the background ticker loop until `cancel` is triggered.
     pub fn spawn(
         self,
@@ -356,6 +374,7 @@ impl CronScheduler {
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(1));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let started_at = Instant::now();
             let mut last_every: HashMap<String, Instant> = HashMap::new();
             let mut last_minute: HashMap<String, u64> = HashMap::new();
 
@@ -386,12 +405,15 @@ impl CronScheduler {
                             let jitter =
                                 deterministic_jitter_secs(&job.spec.id, CRON_MAX_JITTER_SECS);
                             let should_fire = match &job.schedule {
-                                CronSchedule::Every(dur) => last_every
-                                    .get(&job.spec.id)
-                                    .is_none_or(|prev| {
-                                        now_instant.duration_since(*prev)
-                                            >= *dur + Duration::from_secs(jitter % 5)
-                                    }),
+                                CronSchedule::Every(dur) => match last_every.get(&job.spec.id) {
+                                    // Apply deterministic initial phase jitter once, then fire at exact `*dur`.
+                                    None => {
+                                        let initial_phase =
+                                            Duration::from_secs(jitter % (*dur).as_secs().max(1));
+                                        now_instant.duration_since(started_at) >= initial_phase
+                                    }
+                                    Some(prev) => now_instant.duration_since(*prev) >= *dur,
+                                },
                                 CronSchedule::FiveField { .. } => {
                                     (unix_secs % 60) >= jitter
                                         && last_minute.get(&job.spec.id).copied()
@@ -447,6 +469,181 @@ fn sanitize_id(raw: &str) -> String {
             }
         })
         .collect()
+}
+
+/// Register runtime cron management tools (`schedule_cron`, `list_crons`, `cancel_cron`).
+pub fn register_cron_tools(
+    registry: &mut orangeagent_core::ToolRegistry,
+    scheduler: CronScheduler,
+    default_session_id: impl Into<String>,
+) {
+    let default_session_id = default_session_id.into();
+    registry.register(Arc::new(ScheduleCronTool {
+        scheduler: scheduler.clone(),
+        default_session_id,
+    }));
+    registry.register(Arc::new(ListCronsTool {
+        scheduler: scheduler.clone(),
+    }));
+    registry.register(Arc::new(CancelCronTool { scheduler }));
+}
+
+struct ScheduleCronTool {
+    scheduler: CronScheduler,
+    default_session_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ScheduleCronArgs {
+    id: String,
+    schedule: String,
+    prompt: String,
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+#[async_trait::async_trait]
+impl orangeagent_core::Tool for ScheduleCronTool {
+    fn name(&self) -> &str {
+        "schedule_cron"
+    }
+
+    fn description(&self) -> &str {
+        "Schedule or replace a recurring cron job (5-field cron or `@every <N>s|m|h`) with automatic 7-day expiry."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "Unique identifier for this cron job." },
+                "schedule": { "type": "string", "description": "Cron expression (e.g. `*/5 * * * *` or `@every 60s`)." },
+                "prompt": { "type": "string", "description": "Prompt delivered when the cron triggers." },
+                "session_id": { "type": "string", "description": "Optional target session ID (defaults to current session)." }
+            },
+            "required": ["id", "schedule", "prompt"]
+        })
+    }
+
+    fn concurrency_mode(&self) -> orangeagent_core::ConcurrencyMode {
+        orangeagent_core::ConcurrencyMode::ExclusiveSequential
+    }
+
+    async fn execute(
+        &self,
+        args: serde_json::Value,
+        _ctx: &orangeagent_core::ToolContext,
+    ) -> orangeagent_core::ToolOutput {
+        let parsed: ScheduleCronArgs = match serde_json::from_value(args) {
+            Ok(v) => v,
+            Err(err) => return orangeagent_core::ToolOutput::error(format!("invalid args: {err}")),
+        };
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let session_id = parsed
+            .session_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.default_session_id.clone());
+        match self.scheduler.schedule_cron(
+            parsed.id,
+            session_id,
+            parsed.schedule,
+            parsed.prompt,
+            now_secs,
+        ) {
+            Ok(spec) => orangeagent_core::ToolOutput::ok(
+                serde_json::to_string(&spec).unwrap_or_else(|_| "scheduled".to_owned()),
+            ),
+            Err(err) => orangeagent_core::ToolOutput::error(err),
+        }
+    }
+}
+
+struct ListCronsTool {
+    scheduler: CronScheduler,
+}
+
+#[async_trait::async_trait]
+impl orangeagent_core::Tool for ListCronsTool {
+    fn name(&self) -> &str {
+        "list_crons"
+    }
+
+    fn description(&self) -> &str {
+        "List active (non-expired) scheduled cron jobs."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object", "properties": {} })
+    }
+
+    fn concurrency_mode(&self) -> orangeagent_core::ConcurrencyMode {
+        orangeagent_core::ConcurrencyMode::ReadOnlyParallel
+    }
+
+    async fn execute(
+        &self,
+        _args: serde_json::Value,
+        _ctx: &orangeagent_core::ToolContext,
+    ) -> orangeagent_core::ToolOutput {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let jobs = self.scheduler.list_crons(now_secs);
+        orangeagent_core::ToolOutput::ok(
+            serde_json::to_string(&jobs).unwrap_or_else(|_| "[]".to_owned()),
+        )
+    }
+}
+
+struct CancelCronTool {
+    scheduler: CronScheduler,
+}
+
+#[derive(Debug, Deserialize)]
+struct CancelCronArgs {
+    id: String,
+}
+
+#[async_trait::async_trait]
+impl orangeagent_core::Tool for CancelCronTool {
+    fn name(&self) -> &str {
+        "cancel_cron"
+    }
+
+    fn description(&self) -> &str {
+        "Cancel an active scheduled cron job by its `id`."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "Cron job ID to cancel." }
+            },
+            "required": ["id"]
+        })
+    }
+
+    fn concurrency_mode(&self) -> orangeagent_core::ConcurrencyMode {
+        orangeagent_core::ConcurrencyMode::ExclusiveSequential
+    }
+
+    async fn execute(
+        &self,
+        args: serde_json::Value,
+        _ctx: &orangeagent_core::ToolContext,
+    ) -> orangeagent_core::ToolOutput {
+        let parsed: CancelCronArgs = match serde_json::from_value(args) {
+            Ok(v) => v,
+            Err(err) => return orangeagent_core::ToolOutput::error(format!("invalid args: {err}")),
+        };
+        let removed = self.scheduler.cancel_cron(&parsed.id);
+        orangeagent_core::ToolOutput::ok(
+            serde_json::json!({ "id": parsed.id, "cancelled": removed }).to_string(),
+        )
+    }
 }
 
 #[cfg(test)]

@@ -82,6 +82,10 @@ pub struct TuiArgs {
     #[arg(long, env = "ORANGEAGENT_EXPLORE_MODEL")]
     pub explore_model: Option<String>,
 
+    /// Optional fallback model switched to automatically after consecutive 529 overloaded errors.
+    #[arg(long, env = "ORANGEAGENT_FALLBACK_MODEL")]
+    pub fallback_model: Option<String>,
+
     /// LLM wire protocol family (`openai-chat`, `openai-responses`, `anthropic`, `gemini`).
     #[arg(long, value_enum, env = "ORANGEAGENT_PROVIDER", default_value_t = ProviderArg::OpenaiChat)]
     pub provider: ProviderArg,
@@ -149,6 +153,10 @@ pub struct RunArgs {
     #[arg(long, env = "ORANGEAGENT_EXPLORE_MODEL")]
     pub explore_model: Option<String>,
 
+    /// Optional fallback model switched to automatically after consecutive 529 overloaded errors.
+    #[arg(long, env = "ORANGEAGENT_FALLBACK_MODEL")]
+    pub fallback_model: Option<String>,
+
     /// LLM wire protocol family (`openai-chat`, `openai-responses`, `anthropic`, `gemini`).
     #[arg(long, value_enum, env = "ORANGEAGENT_PROVIDER", default_value_t = ProviderArg::OpenaiChat)]
     pub provider: ProviderArg,
@@ -212,6 +220,10 @@ pub struct ServeArgs {
     /// Optional lighter/faster model used for read-only exploration subagents.
     #[arg(long, env = "ORANGEAGENT_EXPLORE_MODEL")]
     pub explore_model: Option<String>,
+
+    /// Optional fallback model switched to automatically after consecutive 529 overloaded errors.
+    #[arg(long, env = "ORANGEAGENT_FALLBACK_MODEL")]
+    pub fallback_model: Option<String>,
 
     /// LLM wire protocol family (`openai-chat`, `openai-responses`, `anthropic`, `gemini`).
     #[arg(long, value_enum, env = "ORANGEAGENT_PROVIDER", default_value_t = ProviderArg::OpenaiChat)]
@@ -315,6 +327,10 @@ pub struct AcpArgs {
     /// Optional lighter/faster model used for read-only exploration subagents.
     #[arg(long, env = "ORANGEAGENT_EXPLORE_MODEL")]
     pub explore_model: Option<String>,
+
+    /// Optional fallback model switched to automatically after consecutive 529 overloaded errors.
+    #[arg(long, env = "ORANGEAGENT_FALLBACK_MODEL")]
+    pub fallback_model: Option<String>,
 
     /// LLM wire protocol family (`openai-chat`, `openai-responses`, `anthropic`, `gemini`).
     #[arg(long, value_enum, env = "ORANGEAGENT_PROVIDER", default_value_t = ProviderArg::OpenaiChat)]

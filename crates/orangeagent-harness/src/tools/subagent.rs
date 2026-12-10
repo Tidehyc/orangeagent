@@ -17,8 +17,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    WorkspaceContext, WorktreeLease, WorktreeManager, WorktreeSummary, register_core_tools,
-    register_readonly_tools,
+    WorkspaceContext, WorktreeLease, WorktreeManager, WorktreeSummary, register_readonly_tools,
 };
 
 const DEFAULT_SUBAGENT_MAX_ITERATIONS: usize = 10;
@@ -150,6 +149,33 @@ impl BackgroundSubagentReport {
     }
 }
 
+fn resolve_child_sandbox(
+    config: &SubagentRuntimeConfig,
+    isolation: SubagentIsolation,
+    child_root: &Path,
+) -> Option<Arc<orangeagent_sandbox::OsSandbox>> {
+    let parent_sb = config.os_sandbox.as_ref()?;
+    if isolation == SubagentIsolation::None {
+        return Some(Arc::clone(parent_sb));
+    }
+    let mut policy = match parent_sb.plan().profile {
+        orangeagent_sandbox::SandboxProfile::WorkspaceOffline => {
+            orangeagent_sandbox::SandboxPolicy::workspace_offline(child_root)
+        }
+        orangeagent_sandbox::SandboxProfile::DependencyInstall => {
+            orangeagent_sandbox::SandboxPolicy::dependency_install(child_root)
+        }
+        orangeagent_sandbox::SandboxProfile::ReadOnly => {
+            orangeagent_sandbox::SandboxPolicy::read_only(child_root)
+        }
+    };
+    policy.mode = parent_sb.plan().mode;
+    match orangeagent_sandbox::OsSandbox::new(&policy) {
+        Ok(sb) => Some(Arc::new(sb)),
+        Err(_) => Some(Arc::clone(parent_sb)),
+    }
+}
+
 fn escape_attr(raw: &str) -> String {
     raw.replace(['"', '<', '>'], "_")
 }
@@ -274,6 +300,7 @@ pub struct SubagentRuntimeConfig {
     pub background_cancel: CancellationToken,
     pub write_hooks_factory: Option<SubagentHooksFactory>,
     pub fork_snapshot: Option<ForkSnapshotHandle>,
+    pub os_sandbox: Option<Arc<orangeagent_sandbox::OsSandbox>>,
     pub default_max_iterations: usize,
     pub default_timeout: Duration,
     pub max_sync_concurrency: usize,
@@ -296,6 +323,7 @@ impl SubagentRuntimeConfig {
             background_cancel: CancellationToken::new(),
             write_hooks_factory: None,
             fork_snapshot: None,
+            os_sandbox: None,
             default_max_iterations: DEFAULT_SUBAGENT_MAX_ITERATIONS,
             default_timeout: Duration::from_secs(DEFAULT_SUBAGENT_TIMEOUT_SECS),
             max_sync_concurrency: DEFAULT_MAX_SYNC_CONCURRENCY,
@@ -335,6 +363,12 @@ impl SubagentRuntimeConfig {
     #[must_use]
     pub fn with_fork_snapshot(mut self, handle: ForkSnapshotHandle) -> Self {
         self.fork_snapshot = Some(handle);
+        self
+    }
+
+    #[must_use]
+    pub fn with_sandbox(mut self, sandbox: Arc<orangeagent_sandbox::OsSandbox>) -> Self {
+        self.os_sandbox = Some(sandbox);
         self
     }
 
@@ -468,6 +502,21 @@ impl Tool for SubagentTool {
 
     fn concurrency_mode(&self) -> ConcurrencyMode {
         ConcurrencyMode::ReadOnlyParallel
+    }
+
+    fn is_concurrency_safe(&self, args: &Value) -> bool {
+        let mode = args
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("read_only");
+        let isolation = args.get("isolation").and_then(Value::as_str);
+        match mode {
+            // Fork defaults to `isolation: "none"` (shared parent workspace) and can write.
+            "fork" => matches!(isolation, Some("worktree")),
+            // Write defaults to `isolation: "worktree"`; only unsafe when explicitly `none`.
+            "write" => !matches!(isolation, Some("none")),
+            _ => true,
+        }
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
@@ -734,6 +783,9 @@ async fn prepare_child_workspace(
                     lease.path.display()
                 )
             })?;
+            if !config.workspace.extra_read_roots().is_empty() {
+                ws = ws.with_extra_read_roots(config.workspace.extra_read_roots().iter().cloned());
+            }
             if mode == SubagentMode::Fork {
                 let cloned = config
                     .workspace
@@ -755,6 +807,9 @@ async fn prepare_child_workspace(
                     config.workspace.root().display()
                 )
             })?;
+            if !config.workspace.extra_read_roots().is_empty() {
+                ws = ws.with_extra_read_roots(config.workspace.extra_read_roots().iter().cloned());
+            }
             if mode == SubagentMode::Fork {
                 ws = ws.with_read_tracker(config.workspace.read_tracker().snapshot_clone());
             }
@@ -834,7 +889,8 @@ fn build_child_runtime(
             CompositeHook::new()
         }
         SubagentMode::Write | SubagentMode::Fork => {
-            register_core_tools(&mut registry, child_ws);
+            let child_sandbox = resolve_child_sandbox(config, job.isolation, &root);
+            crate::register_core_tools_with_sandbox(&mut registry, child_ws, child_sandbox);
             config
                 .write_hooks_factory
                 .as_ref()
@@ -1630,7 +1686,7 @@ mod tests {
         );
 
         let mut parent_registry = ToolRegistry::new();
-        register_core_tools(&mut parent_registry, ws);
+        crate::register_core_tools(&mut parent_registry, ws);
         parent_registry.register(Arc::new(subagent));
 
         let parent_provider = Arc::new(RecordingSubagentProvider::new(Some((
@@ -1806,5 +1862,32 @@ mod tests {
             };
             Ok(orangeagent_ai::stream_from_events(events, cancel))
         }
+    }
+
+    #[test]
+    fn fork_and_unisolated_write_are_not_concurrency_safe() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = WorkspaceContext::new(dir.path()).expect("ws");
+        let provider: Arc<dyn LlmProvider> = Arc::new(ScriptedToolProvider {
+            calls: StdMutex::new(Vec::new()),
+        });
+        let profile = RoleModelProfile::single(orangeagent_ai::ModelTarget::new(
+            orangeagent_ai::ProviderFamily::Anthropic,
+            "claude-sonnet-4-6",
+        ));
+        let tool = SubagentTool::new(SubagentRuntimeConfig::new(ws, provider, profile));
+
+        assert!(tool.is_concurrency_safe(&json!({ "task": "explore" })));
+        assert!(tool.is_concurrency_safe(&json!({ "task": "explore", "mode": "read_only" })));
+        assert!(tool.is_concurrency_safe(&json!({ "task": "edit", "mode": "write" })));
+        assert!(
+            !tool.is_concurrency_safe(
+                &json!({ "task": "edit", "mode": "write", "isolation": "none" })
+            )
+        );
+        assert!(!tool.is_concurrency_safe(&json!({ "task": "fork task", "mode": "fork" })));
+        assert!(tool.is_concurrency_safe(
+            &json!({ "task": "fork wt", "mode": "fork", "isolation": "worktree" })
+        ));
     }
 }

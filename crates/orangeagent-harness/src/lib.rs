@@ -57,6 +57,7 @@ pub use tools::subagent::{
     SubagentTracker,
 };
 pub use tools::todo::{TodoItem, TodoNagHook, TodoStatus, TodoTracker, TodoWriteTool};
+pub use tools::worktree::{EnterWorktreeTool, ExitWorktreeTool};
 pub use tools::write::WriteTool;
 pub use workspace::{ReadFileTracker, WorkspaceContext};
 pub use worktree::{
@@ -85,6 +86,53 @@ pub fn register_core_tools_with_sandbox(
     register_core_tools_with_runtime(registry, workspace, sandbox, None);
 }
 
+/// Optional session-scoped runtime handles shared across turns for core tools.
+#[derive(Clone, Default)]
+pub struct CoreToolsSessionRuntime {
+    pub sandbox: Option<Arc<orangeagent_sandbox::OsSandbox>>,
+    pub steer: Option<orangeagent_core::SteerQueue>,
+    pub bash_tracker: Option<BackgroundBashTracker>,
+    pub bash_background_cancel: Option<tokio_util::sync::CancellationToken>,
+    pub bash_notification_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    pub todo_tracker: Option<TodoTracker>,
+}
+
+/// Register all core coding tools (`read`, `grep`, `glob`, `write`, `edit`, `bash`, `bash_task`,
+/// `todo_write`) bound to session-scoped runtime handles.
+pub fn register_core_tools_with_session_runtime(
+    registry: &mut ToolRegistry,
+    workspace: WorkspaceContext,
+    runtime: CoreToolsSessionRuntime,
+) {
+    register_readonly_tools(registry, workspace.clone());
+    registry.register(Arc::new(WriteTool::new(workspace.clone())));
+    registry.register(Arc::new(EditTool::new(workspace.clone())));
+    let mut bash = BashTool::new(workspace);
+    if let Some(sb) = runtime.sandbox {
+        bash = bash.with_sandbox(sb);
+    }
+    if let Some(q) = runtime.steer {
+        bash = bash.with_steer(q);
+    }
+    if let Some(tracker) = runtime.bash_tracker {
+        bash = bash.with_tracker(tracker);
+    }
+    if let Some(cancel) = runtime.bash_background_cancel {
+        bash = bash.with_background_cancel(cancel);
+    }
+    if let Some(tx) = runtime.bash_notification_tx {
+        bash = bash.with_notification_tx(tx);
+    }
+    let bash_task = BashTaskTool::new(bash.tracker().clone());
+    registry.register(Arc::new(bash));
+    registry.register(Arc::new(bash_task));
+    let todo_tool = match runtime.todo_tracker {
+        Some(tracker) => TodoWriteTool::with_tracker(tracker),
+        None => TodoWriteTool::new(),
+    };
+    registry.register(Arc::new(todo_tool));
+}
+
 /// Register all core coding tools (including `bash_task`), optionally binding `bash` to an
 /// [`orangeagent_sandbox::OsSandbox`] and a [`orangeagent_core::SteerQueue`] for background
 /// `<task_notification>` delivery.
@@ -94,20 +142,21 @@ pub fn register_core_tools_with_runtime(
     sandbox: Option<Arc<orangeagent_sandbox::OsSandbox>>,
     steer: Option<orangeagent_core::SteerQueue>,
 ) {
-    register_readonly_tools(registry, workspace.clone());
-    registry.register(Arc::new(WriteTool::new(workspace.clone())));
-    registry.register(Arc::new(EditTool::new(workspace.clone())));
-    let mut bash = BashTool::new(workspace);
-    if let Some(sb) = sandbox {
-        bash = bash.with_sandbox(sb);
-    }
-    if let Some(q) = steer {
-        bash = bash.with_steer(q);
-    }
-    let bash_task = BashTaskTool::new(bash.tracker().clone());
-    registry.register(Arc::new(bash));
-    registry.register(Arc::new(bash_task));
-    registry.register(Arc::new(TodoWriteTool::new()));
+    register_core_tools_with_session_runtime(
+        registry,
+        workspace,
+        CoreToolsSessionRuntime {
+            sandbox,
+            steer,
+            ..CoreToolsSessionRuntime::default()
+        },
+    );
+}
+
+/// Register session-level `enter_worktree` and `exit_worktree` tools into `registry`.
+pub fn register_worktree_tools(registry: &mut ToolRegistry, manager: Arc<WorktreeManager>) {
+    registry.register(Arc::new(EnterWorktreeTool::new(Arc::clone(&manager))));
+    registry.register(Arc::new(ExitWorktreeTool::new(manager)));
 }
 
 /// Register the Step 20 delegation & clarification tools (`subagent` + `ask_user`) into `registry`.

@@ -323,16 +323,24 @@ impl McpClientSession for ReconnectableSession {
     }
 
     async fn call_tool(&self, tool_name: &str, arguments: Value) -> Result<McpCallOutcome, String> {
-        match self.inner.call_tool(tool_name, arguments).await {
+        match self.inner.call_tool(tool_name, arguments.clone()).await {
             Ok(outcome) => {
                 self.consecutive_errors.store(0, Ordering::SeqCst);
                 Ok(outcome)
             }
             Err(err) => {
-                let count = self.consecutive_errors.fetch_add(1, Ordering::SeqCst) + 1;
-                if count >= MCP_RECONNECT_ERROR_THRESHOLD {
-                    self.consecutive_errors.store(0, Ordering::SeqCst);
-                    let _ = self.inner.reconnect().await;
+                // Only count transport/session errors toward reconnect; ignore local validation errors.
+                let is_validation_err = err.contains("must be a JSON object");
+                if !is_validation_err {
+                    let count = self.consecutive_errors.fetch_add(1, Ordering::SeqCst) + 1;
+                    if count >= MCP_RECONNECT_ERROR_THRESHOLD {
+                        self.consecutive_errors.store(0, Ordering::SeqCst);
+                        if self.inner.reconnect().await.is_ok()
+                            && let Ok(outcome) = self.inner.call_tool(tool_name, arguments).await
+                        {
+                            return Ok(outcome);
+                        }
+                    }
                 }
                 Err(err)
             }
@@ -381,17 +389,28 @@ pub async fn graceful_terminate_pid(_pid: u32, _sigint_grace: Duration, _sigterm
 
 #[cfg(unix)]
 fn is_pid_alive(pid: u32) -> bool {
-    let stat_path = format!("/proc/{pid}/stat");
-    if let Ok(stat) = std::fs::read_to_string(&stat_path)
-        && let Some(rparen) = stat.rfind(')')
-    {
-        let after = stat[rparen + 1..].trim_start();
-        if after.starts_with('Z') {
-            return false;
-        }
-        return true;
+    use nix::sys::signal::kill;
+    use nix::unistd::Pid;
+
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return false;
+    };
+    if kill(Pid::from_raw(raw_pid), None).is_err() {
+        return false;
     }
-    false
+    #[cfg(target_os = "linux")]
+    {
+        let stat_path = format!("/proc/{pid}/stat");
+        if let Ok(stat) = std::fs::read_to_string(&stat_path)
+            && let Some(rparen) = stat.rfind(')')
+        {
+            let after = stat[rparen + 1..].trim_start();
+            if after.starts_with('Z') {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[cfg(unix)]
@@ -686,15 +705,12 @@ done
         assert_eq!(raw.reconnects.load(Ordering::SeqCst), 0);
         assert!(wrapped.call_tool("ping", json!({})).await.is_err());
         assert_eq!(raw.reconnects.load(Ordering::SeqCst), 0);
-        // 3rd consecutive error triggers reconnect
-        assert!(wrapped.call_tool("ping", json!({})).await.is_err());
-        assert_eq!(raw.reconnects.load(Ordering::SeqCst), 1);
-
-        // 4th call succeeds and keeps consecutive_errors at 0
+        // 3rd consecutive error triggers reconnect and retries immediately
         let ok = wrapped
             .call_tool("ping", json!({}))
             .await
-            .expect("recovered");
+            .expect("reconnected and recovered on 3rd call");
+        assert_eq!(raw.reconnects.load(Ordering::SeqCst), 1);
         assert_eq!(ok.content, "recovered");
         assert_eq!(wrapped.consecutive_errors(), 0);
     }

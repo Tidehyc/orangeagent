@@ -64,6 +64,10 @@ impl ContextAssembler {
         self
     }
 
+    pub fn compaction_config(&self) -> CompactionConfig {
+        self.compaction
+    }
+
     pub fn consecutive_compaction_failures(&self) -> usize {
         self.consecutive_compaction_failures
     }
