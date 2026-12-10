@@ -68,6 +68,12 @@ pub enum AiError {
 }
 
 impl AiError {
+    /// Whether this error represents an HTTP 529 overloaded response (Anthropic / gateway
+    /// capacity overload), used to trigger fallback model switching after consecutive 529s.
+    pub fn is_overloaded(&self) -> bool {
+        matches!(self, Self::Http { status: 529, .. })
+    }
+
     /// Translate this error into an actionable [`ErrorVerdict`] for retry/compaction loops.
     pub fn verdict(&self) -> ErrorVerdict {
         match self {
@@ -194,5 +200,15 @@ mod tests {
         };
         assert!(server.verdict().retryable);
         assert_eq!(server.verdict().category, ErrorCategory::ServerError);
+        assert!(!server.is_overloaded());
+
+        let overloaded = AiError::Http {
+            status: 529,
+            message: "overloaded_error".into(),
+            retry_after_ms: None,
+        };
+        assert!(overloaded.verdict().retryable);
+        assert_eq!(overloaded.verdict().category, ErrorCategory::ServerError);
+        assert!(overloaded.is_overloaded());
     }
 }

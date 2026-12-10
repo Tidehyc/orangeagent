@@ -2,11 +2,14 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use std::time::Duration;
+
 use futures::StreamExt;
 use futures::future::join_all;
 use orangeagent_ai::{
-    AiError, ContentBlock, FinishReason, LlmProvider, Message, ProviderRequest, StreamEvent,
-    TokenUsage, ToolDefinition, sanitize_for_provider,
+    AiError, ContentBlock, FinishReason, LlmProvider, Message, ModelTarget, ProviderFamily,
+    ProviderRequest, RoleModelProfile, StreamEvent, TokenUsage, ToolDefinition,
+    sanitize_for_provider,
 };
 use orangeagent_context::{
     CompactionConfig, CompactionRecord, CompactionSummarizer, ContextAssembler, SpillConfig,
@@ -17,8 +20,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     AgentEvent, CompositeHook, ConcurrencyMode, EventSink, HookDecision, HookEvent, HookPhase,
-    RecoveryConfig, RecoveryState, Tool, ToolContext, ToolOutput, ToolRegistry, TurnOutcome,
-    parse_tool_arguments,
+    RecoveryConfig, RecoveryState, Tool, ToolContext, ToolOutput, ToolRegistry, TransientDecision,
+    TurnOutcome, parse_tool_arguments,
 };
 
 /// Thread-safe FIFO mailbox for injecting mid-turn user steering messages.
@@ -67,6 +70,11 @@ impl SteerQueue {
 #[derive(Debug, Clone)]
 pub struct LoopConfig {
     pub model: String,
+    /// Optional fallback model identifier switched to automatically after consecutive
+    /// HTTP 529 overloaded failures (used when `model_profile` has no custom fallbacks).
+    pub fallback_model: Option<String>,
+    /// Optional role-based model routing profile providing ordered multi-model fallbacks.
+    pub model_profile: Option<RoleModelProfile>,
     pub system: Option<String>,
     pub max_iterations: usize,
     pub max_tokens: Option<u32>,
@@ -83,6 +91,8 @@ impl LoopConfig {
     pub fn new(model: impl Into<String>) -> Self {
         Self {
             model: model.into(),
+            fallback_model: None,
+            model_profile: None,
             system: None,
             max_iterations: 25,
             max_tokens: None,
@@ -91,6 +101,24 @@ impl LoopConfig {
             recovery: RecoveryConfig::default(),
             force_compaction_at_iter: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_fallback_model(mut self, fallback_model: impl Into<String>) -> Self {
+        self.fallback_model = Some(fallback_model.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_model_profile(mut self, model_profile: RoleModelProfile) -> Self {
+        self.model_profile = Some(model_profile);
+        self
+    }
+
+    #[must_use]
+    pub fn with_recovery(mut self, recovery: RecoveryConfig) -> Self {
+        self.recovery = recovery;
+        self
     }
 }
 
@@ -194,6 +222,7 @@ impl ContextGovernance {
 /// - Optionally enforce [`ContextGovernance`] (30KB spill-to-disk + 75% watermark compaction).
 pub struct AgentLoop {
     provider: Arc<dyn LlmProvider>,
+    fallback_providers: HashMap<ProviderFamily, Arc<dyn LlmProvider>>,
     registry: ToolRegistry,
     hooks: CompositeHook,
     config: LoopConfig,
@@ -209,11 +238,20 @@ impl AgentLoop {
     ) -> Self {
         Self {
             provider,
+            fallback_providers: HashMap::new(),
             registry,
             hooks,
             config,
             context_governance: None,
         }
+    }
+
+    /// Register an additional protocol-family provider used when switching to a
+    /// cross-provider fallback target from [`LoopConfig::model_profile`].
+    #[must_use]
+    pub fn with_fallback_provider(mut self, provider: Arc<dyn LlmProvider>) -> Self {
+        self.fallback_providers.insert(provider.family(), provider);
+        self
     }
 
     /// Attach cache-first [`ContextGovernance`] (spill-to-disk + atomic closure compaction).
@@ -237,6 +275,7 @@ impl AgentLoop {
         let mut total_usage = TokenUsage::default();
         let mut iterations = 0usize;
         let mut recovery = RecoveryState::new(self.config.recovery);
+        let mut active_route = ActiveModelRoute::new(self.provider.family(), &self.config);
         let mut consecutive_tool_failures: HashMap<String, usize> = HashMap::new();
 
         emit(
@@ -291,6 +330,7 @@ impl AgentLoop {
                     iterations,
                     messages,
                     steer,
+                    &mut active_route,
                     &mut recovery,
                     &mut consecutive_tool_failures,
                     &mut total_usage,
@@ -340,6 +380,7 @@ impl AgentLoop {
         iterations: usize,
         messages: &mut Vec<Message>,
         steer: &SteerQueue,
+        active_route: &mut ActiveModelRoute,
         recovery: &mut RecoveryState,
         consecutive_tool_failures: &mut HashMap<String, usize>,
         total_usage: &mut TokenUsage,
@@ -347,16 +388,30 @@ impl AgentLoop {
         cancel: &CancellationToken,
     ) -> Option<TurnOutcome> {
         let model_turn = match self
-            .invoke_model(turn_id, iterations, messages, total_usage, events, cancel)
+            .invoke_model(
+                turn_id,
+                iterations,
+                messages,
+                active_route,
+                recovery,
+                total_usage,
+                events,
+                cancel,
+            )
             .await
         {
             Ok(turn) => turn,
             Err(outcome) => return Some(outcome),
         };
 
+        let active_family = self
+            .provider_for(active_route.family)
+            .map_or_else(|| self.provider.family(), |provider| provider.family());
+
         if model_turn.tool_calls.is_empty() {
             return self.handle_no_tool_turn(
                 model_turn,
+                active_family,
                 messages,
                 recovery,
                 events,
@@ -379,7 +434,7 @@ impl AgentLoop {
         messages.push(build_tool_call_assistant_message(
             model_turn.thinking,
             model_turn.thinking_signature,
-            self.provider.family(),
+            active_family,
             model_turn.text,
             &prepared,
         ));
@@ -407,85 +462,205 @@ impl AgentLoop {
         None
     }
 
+    fn provider_for(&self, family: ProviderFamily) -> Option<&Arc<dyn LlmProvider>> {
+        if family == self.provider.family() {
+            Some(&self.provider)
+        } else {
+            self.fallback_providers.get(&family)
+        }
+    }
+
     fn build_provider_request(
         &self,
+        route: &ActiveModelRoute,
+        provider_family: ProviderFamily,
         messages: &[Message],
         tools: Vec<orangeagent_ai::ToolDefinition>,
     ) -> ProviderRequest {
         ProviderRequest {
-            model: self.config.model.clone(),
+            model: route.model.clone(),
             system: self.config.system.clone(),
-            messages: sanitize_for_provider(messages, self.provider.family()),
+            messages: sanitize_for_provider(messages, provider_family),
             tools,
-            max_tokens: self.config.max_tokens,
+            max_tokens: route.max_tokens,
             temperature: self.config.temperature,
         }
     }
 
-    async fn run_model_with_overflow_recovery(
+    #[allow(clippy::too_many_arguments)]
+    async fn run_model_with_recovery(
         &self,
         iterations: usize,
         messages: &mut Vec<Message>,
         tools: Vec<orangeagent_ai::ToolDefinition>,
+        active_route: &mut ActiveModelRoute,
+        recovery: &mut RecoveryState,
         total_usage: &mut TokenUsage,
         events: Option<&EventSink>,
         cancel: &CancellationToken,
     ) -> Result<ModelTurn, TurnOutcome> {
-        let req = self.build_provider_request(messages, tools.clone());
-        let err = match self
-            .collect_model_stream(req, total_usage, events, cancel.clone())
-            .await
-        {
-            Ok(turn) => return Ok(turn),
-            Err(AiError::Cancelled) => {
+        recovery.begin_model_call();
+        let mut overflow_compactions = 0usize;
+
+        loop {
+            if cancel.is_cancelled() {
                 return Err(TurnOutcome::Interrupted {
-                    reason: "cancelled during model stream".into(),
+                    reason: "cancelled before model call".into(),
                     iterations,
                     total_usage: *total_usage,
                 });
             }
-            Err(err) => err,
-        };
 
-        if err.verdict().should_compress
-            && let Some(gov) = &self.context_governance
-            && let Some(record) = gov
-                .maybe_compact(
-                    self.config.system.as_deref(),
-                    &tools,
-                    messages,
-                    None,
-                    true,
-                    cancel.clone(),
-                )
-                .await
-        {
-            emit(
-                events,
-                AgentEvent::RecoveryTriggered {
-                    attempt: 1,
-                    reason: format!(
-                        "overflow forced compaction ({} -> {} est. tokens)",
-                        record.tokens_before, record.tokens_after
+            let Some(provider) = self.provider_for(active_route.family) else {
+                return Err(TurnOutcome::Failed {
+                    error: format!(
+                        "no provider registered for model family {:?}",
+                        active_route.family
                     ),
-                },
+                    iterations,
+                    total_usage: *total_usage,
+                });
+            };
+            let req = self.build_provider_request(
+                active_route,
+                provider.family(),
+                messages,
+                tools.clone(),
             );
-            let retry_req = self.build_provider_request(messages, tools);
-            return self
-                .collect_model_stream(retry_req, total_usage, events, cancel.clone())
+
+            match self
+                .collect_model_stream(provider.as_ref(), req, total_usage, events, cancel.clone())
                 .await
-                .map_err(|retry_err| match retry_err {
-                    AiError::Cancelled => TurnOutcome::Interrupted {
+            {
+                Ok(model_turn) => {
+                    recovery.on_model_success();
+                    return Ok(model_turn);
+                }
+                Err(AiError::Cancelled) => {
+                    return Err(TurnOutcome::Interrupted {
                         reason: "cancelled during model stream".into(),
                         iterations,
                         total_usage: *total_usage,
-                    },
-                    other => TurnOutcome::Failed {
-                        error: other.to_string(),
+                    });
+                }
+                Err(err) => {
+                    self.recover_from_stream_error(
+                        err,
                         iterations,
-                        total_usage: *total_usage,
+                        messages,
+                        &tools,
+                        &mut overflow_compactions,
+                        active_route,
+                        recovery,
+                        total_usage,
+                        events,
+                        cancel,
+                    )
+                    .await?;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn recover_from_stream_error(
+        &self,
+        err: AiError,
+        iterations: usize,
+        messages: &mut Vec<Message>,
+        tools: &[orangeagent_ai::ToolDefinition],
+        overflow_compactions: &mut usize,
+        active_route: &mut ActiveModelRoute,
+        recovery: &mut RecoveryState,
+        total_usage: &TokenUsage,
+        events: Option<&EventSink>,
+        cancel: &CancellationToken,
+    ) -> Result<(), TurnOutcome> {
+        let verdict = err.verdict();
+
+        if verdict.should_compress {
+            if *overflow_compactions == 0
+                && let Some(gov) = &self.context_governance
+                && let Some(record) = gov
+                    .maybe_compact(
+                        self.config.system.as_deref(),
+                        tools,
+                        messages,
+                        None,
+                        true,
+                        cancel.clone(),
+                    )
+                    .await
+            {
+                *overflow_compactions += 1;
+                emit(
+                    events,
+                    AgentEvent::RecoveryTriggered {
+                        attempt: *overflow_compactions,
+                        reason: format!(
+                            "overflow forced compaction ({} -> {} est. tokens)",
+                            record.tokens_before, record.tokens_after
+                        ),
                     },
-                });
+                );
+                return Ok(());
+            }
+            return Err(TurnOutcome::Failed {
+                error: err.to_string(),
+                iterations,
+                total_usage: *total_usage,
+            });
+        }
+
+        if verdict.retryable {
+            let next_fallback = active_route.next_fallback(&self.config, verdict, |family| {
+                self.provider_for(family).is_some()
+            });
+            match recovery.on_transient_error(
+                err.is_overloaded(),
+                verdict.retry_after_ms,
+                next_fallback.is_some(),
+            ) {
+                TransientDecision::SwitchToFallback => {
+                    if let Some(target) = next_fallback {
+                        let prev_model = active_route.model.clone();
+                        active_route.switch_to(target);
+                        emit(
+                            events,
+                            AgentEvent::RecoveryTriggered {
+                                attempt: active_route.attempted_models.len(),
+                                reason: format!(
+                                    "switched model from `{prev_model}` to `{}` after {} consecutive 529 overloaded errors",
+                                    active_route.model,
+                                    self.config.recovery.overloaded_fallback_threshold
+                                ),
+                            },
+                        );
+                        return Ok(());
+                    }
+                }
+                TransientDecision::RetryAfterDelay { attempt, delay_ms } => {
+                    emit(
+                        events,
+                        AgentEvent::RecoveryTriggered {
+                            attempt,
+                            reason: format!("transient retry backoff {delay_ms}ms: {err}"),
+                        },
+                    );
+                    tokio::select! {
+                        () = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                        () = cancel.cancelled() => {
+                            return Err(TurnOutcome::Interrupted {
+                                reason: "cancelled during retry backoff".into(),
+                                iterations,
+                                total_usage: *total_usage,
+                            });
+                        }
+                    }
+                    return Ok(());
+                }
+                TransientDecision::Exhausted => {}
+            }
         }
 
         Err(TurnOutcome::Failed {
@@ -495,11 +670,14 @@ impl AgentLoop {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn invoke_model(
         &self,
         turn_id: &str,
         iterations: usize,
         messages: &mut Vec<Message>,
+        active_route: &mut ActiveModelRoute,
+        recovery: &mut RecoveryState,
         total_usage: &mut TokenUsage,
         events: Option<&EventSink>,
         cancel: &CancellationToken,
@@ -510,7 +688,7 @@ impl AgentLoop {
                 phase: HookPhase::BeforeModelCall,
                 turn_id: turn_id.to_string(),
                 tool_name: None,
-                payload: json!({ "iteration": iterations, "model": self.config.model }),
+                payload: json!({ "iteration": iterations, "model": active_route.model }),
             })
             .await;
 
@@ -547,10 +725,12 @@ impl AgentLoop {
         }
 
         let model_turn = self
-            .run_model_with_overflow_recovery(
+            .run_model_with_recovery(
                 iterations,
                 messages,
                 tools,
+                active_route,
+                recovery,
                 total_usage,
                 events,
                 cancel,
@@ -579,9 +759,11 @@ impl AgentLoop {
         Ok(model_turn)
     }
 
+    #[allow(clippy::too_many_arguments, clippy::unused_self)]
     fn handle_no_tool_turn(
         &self,
         model_turn: ModelTurn,
+        family: ProviderFamily,
         messages: &mut Vec<Message>,
         recovery: &mut RecoveryState,
         events: Option<&EventSink>,
@@ -608,7 +790,7 @@ impl AgentLoop {
         }
 
         recovery.reset();
-        messages.push(model_turn.into_text_assistant_message(self.provider.family()));
+        messages.push(model_turn.into_text_assistant_message(family));
         let final_text = messages.last().map_or_default(Message::text_content);
         Some(TurnOutcome::Completed {
             final_text,
@@ -619,12 +801,13 @@ impl AgentLoop {
 
     async fn collect_model_stream(
         &self,
+        provider: &dyn LlmProvider,
         req: ProviderRequest,
         total_usage: &mut TokenUsage,
         events: Option<&EventSink>,
         cancel: CancellationToken,
     ) -> Result<ModelTurn, AiError> {
-        let mut stream = self.provider.stream(req, cancel).await?;
+        let mut stream = provider.stream(req, cancel).await?;
         let mut thinking = String::new();
         let mut thinking_signature: Option<String> = None;
         let mut text = String::new();
@@ -957,6 +1140,64 @@ impl AgentLoop {
     }
 }
 
+struct ActiveModelRoute {
+    family: ProviderFamily,
+    model: String,
+    max_tokens: Option<u32>,
+    attempted_models: Vec<String>,
+}
+
+impl ActiveModelRoute {
+    fn new(default_family: ProviderFamily, config: &LoopConfig) -> Self {
+        Self {
+            family: config
+                .model_profile
+                .as_ref()
+                .map_or(default_family, |profile| profile.main.family),
+            model: config.model.clone(),
+            max_tokens: config.max_tokens,
+            attempted_models: Vec::new(),
+        }
+    }
+
+    fn next_fallback(
+        &self,
+        config: &LoopConfig,
+        verdict: orangeagent_ai::ErrorVerdict,
+        has_provider: impl Fn(ProviderFamily) -> bool,
+    ) -> Option<ModelTarget> {
+        if !RoleModelProfile::supports_fallback(verdict) {
+            return None;
+        }
+        let mut seen = self.attempted_models.clone();
+        seen.push(self.model.clone());
+        if let Some(profile) = &config.model_profile {
+            while let Some(target) = profile.next_fallback_excluding(&seen, verdict) {
+                if has_provider(target.family) {
+                    return Some(target.clone());
+                }
+                seen.push(target.model.clone());
+            }
+        }
+        if let Some(fallback) = &config.fallback_model
+            && !seen.iter().any(|model| model == fallback)
+            && has_provider(self.family)
+        {
+            return Some(ModelTarget::new(self.family, fallback.clone()));
+        }
+        None
+    }
+
+    fn switch_to(&mut self, target: ModelTarget) {
+        self.attempted_models.push(self.model.clone());
+        self.family = target.family;
+        self.model = target.model;
+        if let Some(target_max) = target.max_tokens {
+            self.max_tokens = Some(target_max);
+        }
+    }
+}
+
 struct RawToolCall {
     id: String,
     name: String,
@@ -972,7 +1213,7 @@ struct ModelTurn {
 }
 
 impl ModelTurn {
-    fn into_text_assistant_message(self, family: orangeagent_ai::ProviderFamily) -> Message {
+    fn into_text_assistant_message(self, family: ProviderFamily) -> Message {
         let mut content = Vec::new();
         if !self.thinking.is_empty() || self.thinking_signature.is_some() {
             content.push(ContentBlock::Thinking {
@@ -2244,5 +2485,495 @@ mod tests {
             outcome,
             TurnOutcome::Interrupted { ref reason, .. } if reason == "post-tool hook requested stop"
         ));
+    }
+
+    type ScriptedStream = Result<Vec<Result<StreamEvent, AiError>>, AiError>;
+
+    struct RecordingScriptedProvider {
+        family: ProviderFamily,
+        requests: Mutex<Vec<ProviderRequest>>,
+        responses: Mutex<VecDeque<ScriptedStream>>,
+    }
+
+    impl RecordingScriptedProvider {
+        fn new(family: ProviderFamily, responses: Vec<ScriptedStream>) -> Self {
+            Self {
+                family,
+                requests: Mutex::new(Vec::new()),
+                responses: Mutex::new(responses.into()),
+            }
+        }
+
+        fn recorded_requests(&self) -> Vec<ProviderRequest> {
+            self.requests.lock().expect("requests lock").clone()
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for RecordingScriptedProvider {
+        fn family(&self) -> ProviderFamily {
+            self.family
+        }
+
+        async fn stream(
+            &self,
+            req: ProviderRequest,
+            cancel: CancellationToken,
+        ) -> Result<orangeagent_ai::EventStream, AiError> {
+            self.requests.lock().expect("requests lock").push(req);
+            let next = self
+                .responses
+                .lock()
+                .expect("responses lock")
+                .pop_front()
+                .expect("scripted provider exhausted");
+            match next {
+                Ok(items) => Ok(orangeagent_ai::stream_from_events(items, cancel)),
+                Err(err) => Err(err),
+            }
+        }
+    }
+
+    fn fast_recovery_config() -> RecoveryConfig {
+        RecoveryConfig {
+            initial_backoff_ms: 5,
+            max_backoff_ms: 20,
+            jitter_ratio_pct: 0,
+            ..RecoveryConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn step30_retries_429_and_network_with_backoff() {
+        use orangeagent_ai::VcrErrorKind;
+
+        let interactions = vec![
+            VcrInteraction {
+                request_hash: "any".into(),
+                model: "claude-sonnet-4-6".into(),
+                initial_error: Some(VcrErrorKind::RateLimited {
+                    retry_after_ms: Some(15),
+                    message: "429 slow down".into(),
+                }),
+                items: Vec::new(),
+            },
+            VcrInteraction {
+                request_hash: "any".into(),
+                model: "claude-sonnet-4-6".into(),
+                initial_error: Some(VcrErrorKind::Network {
+                    message: "connection reset".into(),
+                }),
+                items: Vec::new(),
+            },
+            VcrInteraction {
+                request_hash: "any".into(),
+                model: "claude-sonnet-4-6".into(),
+                initial_error: None,
+                items: vec![
+                    VcrItem::Event {
+                        event: StreamEvent::TextDelta {
+                            text: "Recovered after transient faults.".into(),
+                        },
+                    },
+                    VcrItem::Event {
+                        event: StreamEvent::Done {
+                            reason: FinishReason::Stop,
+                        },
+                    },
+                ],
+            },
+        ];
+
+        let provider: Arc<dyn LlmProvider> = Arc::new(VcrProvider::from_interactions(
+            ProviderFamily::Anthropic,
+            interactions,
+            false,
+        ));
+        let cfg = LoopConfig::new("claude-sonnet-4-6").with_recovery(fast_recovery_config());
+        let agent = AgentLoop::new(provider, ToolRegistry::new(), CompositeHook::new(), cfg);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut messages = vec![Message::user("hi")];
+        let outcome = agent
+            .run_turn(
+                "turn_retry_ok",
+                &mut messages,
+                &SteerQueue::new(),
+                Some(&tx),
+                CancellationToken::new(),
+            )
+            .await;
+        drop(tx);
+
+        assert!(matches!(
+            outcome,
+            TurnOutcome::Completed { ref final_text, .. } if final_text == "Recovered after transient faults."
+        ));
+
+        let mut recoveries = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            if let AgentEvent::RecoveryTriggered { attempt, reason } = ev {
+                recoveries.push((attempt, reason));
+            }
+        }
+        assert_eq!(recoveries.len(), 2);
+        assert_eq!(recoveries[0].0, 1);
+        assert!(recoveries[0].1.contains("15ms"));
+        assert_eq!(recoveries[1].0, 2);
+    }
+
+    #[tokio::test]
+    async fn step30_aborts_retry_backoff_immediately_on_cancellation() {
+        use orangeagent_ai::VcrErrorKind;
+
+        let slow_cancel_provider: Arc<dyn LlmProvider> = Arc::new(VcrProvider::from_interactions(
+            ProviderFamily::Anthropic,
+            vec![VcrInteraction {
+                request_hash: "any".into(),
+                model: "claude-sonnet-4-6".into(),
+                initial_error: Some(VcrErrorKind::RateLimited {
+                    retry_after_ms: Some(10_000),
+                    message: "long rate limit".into(),
+                }),
+                items: Vec::new(),
+            }],
+            false,
+        ));
+        let cancel_agent = AgentLoop::new(
+            slow_cancel_provider,
+            ToolRegistry::new(),
+            CompositeHook::new(),
+            LoopConfig::new("claude-sonnet-4-6"),
+        );
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            cancel_trigger.cancel();
+        });
+
+        let start = std::time::Instant::now();
+        let mut msgs_cancel = vec![Message::user("cancel during sleep")];
+        let interrupted = cancel_agent
+            .run_turn(
+                "turn_retry_cancel",
+                &mut msgs_cancel,
+                &SteerQueue::new(),
+                None,
+                cancel,
+            )
+            .await;
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(matches!(interrupted, TurnOutcome::Interrupted { .. }));
+    }
+
+    fn overloaded_529_error() -> ScriptedStream {
+        Err(AiError::Http {
+            status: 529,
+            message: "overloaded_error".into(),
+            retry_after_ms: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn step30_switches_to_fallback_after_three_529s() {
+        let provider = Arc::new(RecordingScriptedProvider::new(
+            ProviderFamily::Anthropic,
+            vec![
+                overloaded_529_error(),
+                overloaded_529_error(),
+                overloaded_529_error(),
+                Ok(vec![
+                    Ok(StreamEvent::TextDelta {
+                        text: "Handled by fallback.".into(),
+                    }),
+                    Ok(StreamEvent::Done {
+                        reason: FinishReason::Stop,
+                    }),
+                ]),
+            ],
+        ));
+
+        let cfg = LoopConfig::new("claude-sonnet-4-6")
+            .with_fallback_model("deepseek-chat")
+            .with_recovery(fast_recovery_config());
+        let agent = AgentLoop::new(
+            Arc::clone(&provider) as Arc<dyn LlmProvider>,
+            ToolRegistry::new(),
+            CompositeHook::new(),
+            cfg,
+        );
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut messages = vec![Message::user("hello")];
+        let outcome = agent
+            .run_turn(
+                "turn_529_fallback",
+                &mut messages,
+                &SteerQueue::new(),
+                Some(&tx),
+                CancellationToken::new(),
+            )
+            .await;
+        drop(tx);
+
+        assert!(matches!(
+            outcome,
+            TurnOutcome::Completed { ref final_text, .. } if final_text == "Handled by fallback."
+        ));
+
+        let models: Vec<String> = provider
+            .recorded_requests()
+            .into_iter()
+            .map(|r| r.model)
+            .collect();
+        assert_eq!(
+            models,
+            vec![
+                "claude-sonnet-4-6",
+                "claude-sonnet-4-6",
+                "claude-sonnet-4-6",
+                "deepseek-chat",
+            ]
+        );
+
+        let mut switched_notice = false;
+        while let Some(ev) = rx.recv().await {
+            if let AgentEvent::RecoveryTriggered { reason, .. } = ev
+                && reason.contains("switched model from `claude-sonnet-4-6` to `deepseek-chat`")
+            {
+                switched_notice = true;
+            }
+        }
+        assert!(
+            switched_notice,
+            "expected user notification on 529 fallback switch"
+        );
+    }
+
+    #[tokio::test]
+    async fn step30_caps_fallback_529_without_infinite_loop() {
+        let profile = orangeagent_ai::RoleModelProfile {
+            main: orangeagent_ai::ModelTarget::new(ProviderFamily::Anthropic, "claude-sonnet-4-6"),
+            explore_subagent: None,
+            compactor: None,
+            fallbacks: vec![orangeagent_ai::ModelTarget::new(
+                ProviderFamily::OpenAiChat,
+                "deepseek-chat",
+            )],
+        };
+        let failing_primary = Arc::new(RecordingScriptedProvider::new(
+            ProviderFamily::Anthropic,
+            vec![
+                overloaded_529_error(),
+                overloaded_529_error(),
+                overloaded_529_error(),
+            ],
+        ));
+        let failing_fallback = Arc::new(RecordingScriptedProvider::new(
+            ProviderFamily::OpenAiChat,
+            vec![
+                overloaded_529_error(),
+                overloaded_529_error(),
+                overloaded_529_error(),
+                overloaded_529_error(),
+            ],
+        ));
+        let mut bounded_recovery = fast_recovery_config();
+        bounded_recovery.max_transient_retries = 3;
+        let bounded_agent = AgentLoop::new(
+            Arc::clone(&failing_primary) as Arc<dyn LlmProvider>,
+            ToolRegistry::new(),
+            CompositeHook::new(),
+            LoopConfig::new("claude-sonnet-4-6")
+                .with_model_profile(profile)
+                .with_recovery(bounded_recovery),
+        )
+        .with_fallback_provider(Arc::clone(&failing_fallback) as Arc<dyn LlmProvider>);
+
+        let mut msgs_fail = vec![Message::user("both 529")];
+        let failed = bounded_agent
+            .run_turn(
+                "turn_529_exhausted",
+                &mut msgs_fail,
+                &SteerQueue::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(failed, TurnOutcome::Failed { .. }));
+        assert_eq!(failing_primary.recorded_requests().len(), 3);
+        assert_eq!(failing_fallback.recorded_requests().len(), 4);
+    }
+
+    fn cross_fallback_primary_responses() -> Vec<ScriptedStream> {
+        let to_stream = |events: Vec<StreamEvent>| -> ScriptedStream {
+            Ok(events.into_iter().map(Ok).collect())
+        };
+        vec![
+            to_stream(vec![
+                StreamEvent::ThinkingDelta {
+                    text: "anthropic thought".into(),
+                },
+                StreamEvent::ThinkingSignature {
+                    signature: "anthropic_sig_xyz".into(),
+                },
+                StreamEvent::ToolCallStart {
+                    index: 0,
+                    id: "call_1".into(),
+                    name: "read".into(),
+                },
+                StreamEvent::ToolCallArgsDelta {
+                    index: 0,
+                    json_fragment: r#"{"path":"a.rs"}"#.into(),
+                },
+                StreamEvent::Done {
+                    reason: FinishReason::ToolCalls,
+                },
+            ]),
+            overloaded_529_error(),
+            overloaded_529_error(),
+            overloaded_529_error(),
+        ]
+    }
+
+    #[tokio::test]
+    async fn step30_cross_provider_fallback_sanitizes_thinking_and_clamps_max_tokens() {
+        let profile = orangeagent_ai::RoleModelProfile {
+            main: orangeagent_ai::ModelTarget::new(ProviderFamily::Anthropic, "claude-sonnet-4-6"),
+            explore_subagent: None,
+            compactor: None,
+            fallbacks: vec![
+                orangeagent_ai::ModelTarget::new(ProviderFamily::OpenAiChat, "deepseek-chat")
+                    .with_max_tokens(16_384),
+            ],
+        };
+
+        let primary = Arc::new(RecordingScriptedProvider::new(
+            ProviderFamily::Anthropic,
+            cross_fallback_primary_responses(),
+        ));
+        let fallback = Arc::new(RecordingScriptedProvider::new(
+            ProviderFamily::OpenAiChat,
+            vec![Ok(vec![
+                Ok(StreamEvent::TextDelta {
+                    text: "Cross-provider ok.".into(),
+                }),
+                Ok(StreamEvent::Done {
+                    reason: FinishReason::Stop,
+                }),
+            ])],
+        ));
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(EchoReadTool {
+            delay: Duration::ZERO,
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            max_concurrency: Arc::new(AtomicUsize::new(0)),
+        }));
+        let mut cfg = LoopConfig::new("claude-sonnet-4-6")
+            .with_model_profile(profile)
+            .with_recovery(fast_recovery_config());
+        cfg.max_tokens = Some(8_192);
+        let agent = AgentLoop::new(
+            Arc::clone(&primary) as Arc<dyn LlmProvider>,
+            registry,
+            CompositeHook::new(),
+            cfg,
+        )
+        .with_fallback_provider(Arc::clone(&fallback) as Arc<dyn LlmProvider>);
+
+        let mut messages = vec![Message::user("inspect a.rs")];
+        let outcome = agent
+            .run_turn(
+                "turn_cross_fallback",
+                &mut messages,
+                &SteerQueue::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert!(matches!(
+            outcome,
+            TurnOutcome::Completed { ref final_text, .. } if final_text == "Cross-provider ok."
+        ));
+
+        let fb_reqs = fallback.recorded_requests();
+        assert_eq!(fb_reqs.len(), 1);
+        assert_eq!(fb_reqs[0].model, "deepseek-chat");
+        assert_eq!(fb_reqs[0].max_tokens, Some(16_384));
+        let has_foreign_sig = fb_reqs[0].messages.iter().any(|msg| {
+            msg.content.iter().any(|block| {
+                matches!(
+                    block,
+                    ContentBlock::Thinking {
+                        signature: Some(_),
+                        ..
+                    }
+                )
+            })
+        });
+        assert!(
+            !has_foreign_sig,
+            "cross-provider fallback must strip Anthropic thinking signature"
+        );
+    }
+
+    #[tokio::test]
+    async fn step30_interleaved_429_resets_consecutive_529_counter() {
+        let provider = Arc::new(RecordingScriptedProvider::new(
+            ProviderFamily::Anthropic,
+            vec![
+                overloaded_529_error(),
+                overloaded_529_error(),
+                Err(AiError::RateLimited {
+                    retry_after_ms: Some(1),
+                    message: "429".into(),
+                }),
+                overloaded_529_error(),
+                Ok(vec![
+                    Ok(StreamEvent::TextDelta {
+                        text: "Stayed on primary.".into(),
+                    }),
+                    Ok(StreamEvent::Done {
+                        reason: FinishReason::Stop,
+                    }),
+                ]),
+            ],
+        ));
+
+        let cfg = LoopConfig::new("claude-sonnet-4-6")
+            .with_fallback_model("deepseek-chat")
+            .with_recovery(fast_recovery_config());
+        let agent = AgentLoop::new(
+            Arc::clone(&provider) as Arc<dyn LlmProvider>,
+            ToolRegistry::new(),
+            CompositeHook::new(),
+            cfg,
+        );
+
+        let mut messages = vec![Message::user("test counter reset")];
+        let outcome = agent
+            .run_turn(
+                "turn_interleaved_529",
+                &mut messages,
+                &SteerQueue::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert!(matches!(
+            outcome,
+            TurnOutcome::Completed { ref final_text, .. } if final_text == "Stayed on primary."
+        ));
+        assert!(
+            provider
+                .recorded_requests()
+                .iter()
+                .all(|req| req.model == "claude-sonnet-4-6"),
+            "non-consecutive 529s must not trigger fallback switch"
+        );
     }
 }

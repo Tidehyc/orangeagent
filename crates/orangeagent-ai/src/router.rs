@@ -84,6 +84,20 @@ impl RoleModelProfile {
         }
     }
 
+    /// Whether `verdict` is eligible for switching to a fallback model.
+    ///
+    /// Context overflows, user cancellations, invalid requests, and protocol errors
+    /// do not fall back to another model because switching models won't cure them.
+    pub fn supports_fallback(verdict: ErrorVerdict) -> bool {
+        matches!(
+            verdict.category,
+            ErrorCategory::RateLimit
+                | ErrorCategory::ServerError
+                | ErrorCategory::TransientNetwork
+                | ErrorCategory::Auth
+        )
+    }
+
     /// Return ordered fallback candidates excluding `failed_model`.
     pub fn fallback_candidates(&self, failed_model: &str) -> Vec<&ModelTarget> {
         self.fallbacks
@@ -93,21 +107,27 @@ impl RoleModelProfile {
     }
 
     /// Pick the first eligible fallback target given a failed model name and [`ErrorVerdict`].
-    ///
-    /// Context overflows, user cancellations, invalid requests, and protocol errors
-    /// do not fall back to another model because switching models won't cure them.
     pub fn next_fallback(&self, failed_model: &str, verdict: ErrorVerdict) -> Option<&ModelTarget> {
-        let eligible = matches!(
-            verdict.category,
-            ErrorCategory::RateLimit
-                | ErrorCategory::ServerError
-                | ErrorCategory::TransientNetwork
-                | ErrorCategory::Auth
-        );
-        if !eligible {
+        if !Self::supports_fallback(verdict) {
             return None;
         }
         self.fallback_candidates(failed_model).into_iter().next()
+    }
+
+    /// Pick the first eligible fallback target excluding all models in `attempted_models`.
+    ///
+    /// Prevents fallback ping-pong loops when primary and fallback models fail in turn.
+    pub fn next_fallback_excluding(
+        &self,
+        attempted_models: &[String],
+        verdict: ErrorVerdict,
+    ) -> Option<&ModelTarget> {
+        if !Self::supports_fallback(verdict) {
+            return None;
+        }
+        self.fallbacks
+            .iter()
+            .find(|candidate| !attempted_models.iter().any(|seen| seen == &candidate.model))
     }
 
     /// Whether falling back from `from` to `to` crosses protocol families
@@ -223,5 +243,31 @@ mod tests {
         let json = serde_json::to_string(&profile).expect("serialize profile");
         let decoded: RoleModelProfile = serde_json::from_str(&json).expect("deserialize profile");
         assert_eq!(decoded, profile);
+
+        let overloaded = ErrorVerdict {
+            category: ErrorCategory::ServerError,
+            retryable: true,
+            should_compress: false,
+            retry_after_ms: None,
+        };
+        let attempted = vec![
+            "claude-sonnet-4-6".to_string(),
+            "deepseek-v4-pro".to_string(),
+        ];
+        let second_fb = profile
+            .next_fallback_excluding(&attempted, overloaded)
+            .expect("should pick gpt-4.1 skipping earlier failed models");
+        assert_eq!(second_fb.model, "gpt-4.1");
+
+        let all_attempted = vec![
+            "claude-sonnet-4-6".to_string(),
+            "deepseek-v4-pro".to_string(),
+            "gpt-4.1".to_string(),
+        ];
+        assert!(
+            profile
+                .next_fallback_excluding(&all_attempted, overloaded)
+                .is_none()
+        );
     }
 }
