@@ -14,7 +14,7 @@ use orangeagent_harness::{
     DEFAULT_MCP_LAZY_THRESHOLD, ExternalHooksRunner, LspDiagnosticsHook, LspManager,
     McpClientManager, PendingQuestion, SubagentHooksFactory, SubagentRuntimeConfig, SubagentTool,
     WorkspaceContext, WorkspaceExtensions, WorktreeManager, register_agent_tools,
-    register_core_tools_with_sandbox, register_mcp_tools,
+    register_core_tools_with_runtime, register_mcp_tools,
 };
 use orangeagent_sandbox::{ApprovalBroker, ApprovalDecision, OsSandbox, PendingApproval};
 use orangeagent_spine::transport::{
@@ -249,10 +249,11 @@ impl TurnExecutor for DaemonTurnExecutor {
             &self.runtime.data_dir,
         );
         let mut registry = ToolRegistry::new();
-        register_core_tools_with_sandbox(
+        register_core_tools_with_runtime(
             &mut registry,
             self.runtime.workspace.clone(),
             self.runtime.os_sandbox.clone(),
+            Some(ctx.steer.clone()),
         );
         registry.register(Arc::new(CompactTool::new(
             context_governance.compaction_trigger(),

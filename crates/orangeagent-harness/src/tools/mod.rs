@@ -7,3 +7,7 @@ pub mod grep;
 pub mod read;
 pub mod subagent;
 pub mod write;
+
+pub use bash::{
+    BackgroundBashInfo, BackgroundBashStatus, BackgroundBashTracker, BashTaskTool, BashTool,
+};

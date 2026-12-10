@@ -1,35 +1,230 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::process::Stdio;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use orangeagent_core::{ConcurrencyMode, Tool, ToolContext, ToolOutput};
+use orangeagent_core::{ConcurrencyMode, SteerQueue, Tool, ToolContext, ToolOutput};
 use orangeagent_sandbox::{OsSandbox, SandboxCommand, TerminationReason};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::process::{Child, Command};
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 use crate::WorkspaceContext;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const MAX_TIMEOUT_SECS: u64 = 600;
 const DEFAULT_MAX_OUTPUT_BYTES: usize = 30 * 1024;
+const DEFAULT_WATCHDOG_TIMEOUT_SECS: u64 = 45;
+const RECENT_TAIL_CAP: usize = 512;
 const KILL_GRACE_MS: u64 = 150;
 const DRAIN_AFTER_KILL_MS: u64 = 250;
 
-/// Shell execution tool (`ConcurrencyMode::ExclusiveSequential`).
+/// Lifecycle state tracked for background `bash` tasks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum BackgroundBashStatus {
+    Running,
+    Stalled {
+        idle_secs: u64,
+        interactive_prompt: bool,
+    },
+    Completed {
+        exit_code: i32,
+    },
+    TimedOut,
+    Killed,
+    Failed {
+        error: String,
+    },
+}
+
+impl BackgroundBashStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Stalled { .. } => "stalled",
+            Self::Completed { .. } => "completed",
+            Self::TimedOut => "timed_out",
+            Self::Killed => "killed",
+            Self::Failed { .. } => "failed",
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        !matches!(self, Self::Running | Self::Stalled { .. })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BackgroundBashEntry {
+    task_id: String,
+    command: String,
+    status: BackgroundBashStatus,
+    pid: Option<u32>,
+    started_at: Instant,
+    output_preview: String,
+    cancel: CancellationToken,
+}
+
+/// Snapshot of a tracked background bash task returned by [`BackgroundBashTracker`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundBashInfo {
+    pub task_id: String,
+    pub command: String,
+    #[serde(flatten)]
+    pub status: BackgroundBashStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    pub elapsed_ms: u64,
+    pub output_preview: String,
+}
+
+/// Thread-safe registry tracking background `bash` tasks and their cancellation tokens.
+#[derive(Debug, Default, Clone)]
+pub struct BackgroundBashTracker {
+    next_id: Arc<AtomicU64>,
+    tasks: Arc<StdMutex<BTreeMap<String, BackgroundBashEntry>>>,
+}
+
+impl BackgroundBashTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn allocate_task_id(&self) -> String {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        format!("bash-{id}")
+    }
+
+    fn insert(
+        &self,
+        task_id: String,
+        command: String,
+        pid: Option<u32>,
+        cancel: CancellationToken,
+    ) {
+        let mut guard = self
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(
+            task_id.clone(),
+            BackgroundBashEntry {
+                task_id,
+                command,
+                status: BackgroundBashStatus::Running,
+                pid,
+                started_at: Instant::now(),
+                output_preview: String::new(),
+                cancel,
+            },
+        );
+    }
+
+    fn set_pid(&self, task_id: &str, pid: Option<u32>) {
+        let mut guard = self
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.get_mut(task_id) {
+            entry.pid = pid;
+        }
+    }
+
+    fn update_status(&self, task_id: &str, status: BackgroundBashStatus, preview: Option<String>) {
+        let mut guard = self
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.get_mut(task_id) {
+            entry.status = status;
+            if let Some(text) = preview {
+                entry.output_preview = text;
+            }
+        }
+    }
+
+    fn update_preview(&self, task_id: &str, preview: String) {
+        let mut guard = self
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.get_mut(task_id) {
+            entry.output_preview = preview;
+        }
+    }
+
+    pub fn status(&self, task_id: &str) -> Option<BackgroundBashStatus> {
+        self.tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(task_id)
+            .map(|e| e.status.clone())
+    }
+
+    pub fn info(&self, task_id: &str) -> Option<BackgroundBashInfo> {
+        self.tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(task_id)
+            .map(entry_to_info)
+    }
+
+    pub fn list(&self) -> Vec<BackgroundBashInfo> {
+        self.tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .map(entry_to_info)
+            .collect()
+    }
+
+    /// Request cancellation (PGID termination) for a running background bash task.
+    pub fn stop(&self, task_id: &str) -> Result<BackgroundBashInfo, String> {
+        let guard = self
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = guard.get(task_id) else {
+            return Err(format!("unknown background bash task `{task_id}`"));
+        };
+        entry.cancel.cancel();
+        Ok(entry_to_info(entry))
+    }
+}
+
+fn entry_to_info(entry: &BackgroundBashEntry) -> BackgroundBashInfo {
+    BackgroundBashInfo {
+        task_id: entry.task_id.clone(),
+        command: entry.command.clone(),
+        status: entry.status.clone(),
+        pid: entry.pid,
+        elapsed_ms: u64::try_from(entry.started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+        output_preview: entry.output_preview.clone(),
+    }
+}
+
+/// Shell execution tool (`ConcurrencyMode::ExclusiveSequential` by default; read-only commands
+/// opt into parallel execution, and `run_in_background: true` dispatches asynchronously).
 ///
 /// Runs commands inside the workspace with configurable timeout, dedicated Unix process-group
 /// (`PGID`) isolation so timeout/cancellation terminates all descendant processes without
-/// leaving orphans, and bounded head+tail output truncation.
+/// leaving orphans, bounded head+tail output truncation, and a 45-second no-output watchdog
+/// for background tasks.
 pub struct BashTool {
     workspace: WorkspaceContext,
     default_timeout: Duration,
     max_output_bytes: usize,
+    watchdog_timeout: Duration,
     sandbox: Option<Arc<OsSandbox>>,
+    steer: Option<SteerQueue>,
+    tracker: BackgroundBashTracker,
 }
 
 impl BashTool {
@@ -38,7 +233,10 @@ impl BashTool {
             workspace,
             default_timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            watchdog_timeout: Duration::from_secs(DEFAULT_WATCHDOG_TIMEOUT_SECS),
             sandbox: None,
+            steer: None,
+            tracker: BackgroundBashTracker::new(),
         }
     }
 
@@ -46,6 +244,14 @@ impl BashTool {
     #[must_use]
     pub fn with_sandbox(mut self, sandbox: Arc<OsSandbox>) -> Self {
         self.sandbox = Some(sandbox);
+        self
+    }
+
+    /// Attach a [`SteerQueue`] so completed, stalled, or killed background tasks inject
+    /// `<task_notification>` messages into the active agent loop.
+    #[must_use]
+    pub fn with_steer(mut self, steer: SteerQueue) -> Self {
+        self.steer = Some(steer);
         self
     }
 
@@ -60,6 +266,16 @@ impl BashTool {
         self.max_output_bytes = max_output_bytes.max(128);
         self
     }
+
+    #[must_use]
+    pub fn with_watchdog_timeout(mut self, timeout: Duration) -> Self {
+        self.watchdog_timeout = timeout.max(Duration::from_millis(10));
+        self
+    }
+
+    pub fn tracker(&self) -> &BackgroundBashTracker {
+        &self.tracker
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -69,6 +285,8 @@ struct BashArgs {
     workdir: Option<String>,
     #[serde(default)]
     timeout_secs: Option<u64>,
+    #[serde(default)]
+    run_in_background: bool,
 }
 
 struct CapturedStream {
@@ -104,6 +322,10 @@ impl Tool for BashTool {
                     "minimum": 1,
                     "maximum": MAX_TIMEOUT_SECS,
                     "description": "Execution timeout in seconds (default: 120, max: 600)."
+                },
+                "run_in_background": {
+                    "type": "boolean",
+                    "description": "When true, run the command asynchronously in the background, immediately returning `task_id` and injecting `<task_notification>` on completion or 45s stall."
                 }
             },
             "required": ["command"]
@@ -142,6 +364,10 @@ impl Tool for BashTool {
         let timeout = parsed.timeout_secs.map_or(self.default_timeout, |secs| {
             Duration::from_secs(secs.clamp(1, MAX_TIMEOUT_SECS))
         });
+
+        if parsed.run_in_background {
+            return self.spawn_background_command(&parsed.command, &workdir, timeout, ctx);
+        }
 
         self.run_command(&parsed.command, &workdir, timeout, ctx)
             .await
@@ -281,6 +507,794 @@ impl BashTool {
             }
         }
     }
+
+    fn spawn_background_command(
+        &self,
+        command: &str,
+        workdir: &std::path::Path,
+        timeout: Duration,
+        ctx: &ToolContext,
+    ) -> ToolOutput {
+        let task_id = self.tracker.allocate_task_id();
+        let task_cancel = ctx.cancel.child_token();
+        let started_at = Instant::now();
+
+        if let Some(sandbox) = &self.sandbox {
+            return self.spawn_sandboxed_background(
+                sandbox,
+                &task_id,
+                command,
+                workdir,
+                timeout,
+                started_at,
+                task_cancel,
+            );
+        }
+
+        let mut cmd = Command::new("bash");
+        cmd.arg("-c")
+            .arg(command)
+            .current_dir(workdir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => return ToolOutput::error(format!("failed to spawn bash: {err}")),
+        };
+
+        let child_pid = child.id();
+        self.tracker.insert(
+            task_id.clone(),
+            command.to_owned(),
+            child_pid,
+            task_cancel.clone(),
+        );
+
+        let per_stream_cap = (self.max_output_bytes / 2).max(64);
+        let activity = Arc::new(StdMutex::new(LiveActivity::new()));
+        let output_notify = Arc::new(Notify::new());
+
+        let stdout_task = child.stdout.take().map(|r| {
+            tokio::spawn(drain_live_stream(
+                r,
+                per_stream_cap,
+                Arc::clone(&activity),
+                Arc::clone(&output_notify),
+                self.tracker.clone(),
+                task_id.clone(),
+            ))
+        });
+        let stderr_task = child.stderr.take().map(|r| {
+            tokio::spawn(drain_live_stream(
+                r,
+                per_stream_cap,
+                Arc::clone(&activity),
+                Arc::clone(&output_notify),
+                self.tracker.clone(),
+                task_id.clone(),
+            ))
+        });
+
+        let tracker = self.tracker.clone();
+        let steer = self.steer.clone();
+        let cmd_str = command.to_owned();
+        let watchdog_timeout = self.watchdog_timeout;
+        let tid = task_id.clone();
+
+        tokio::spawn(run_unsandboxed_background_task(
+            child,
+            child_pid,
+            stdout_task,
+            stderr_task,
+            timeout,
+            watchdog_timeout,
+            task_cancel,
+            activity,
+            output_notify,
+            tracker,
+            steer,
+            tid,
+            cmd_str,
+            started_at,
+        ));
+
+        ToolOutput::ok(
+            json!({
+                "task_id": task_id,
+                "status": "running",
+                "pid": child_pid,
+                "message": "Background bash task started. Completion or stall notifications will be injected via <task_notification>."
+            })
+            .to_string(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_sandboxed_background(
+        &self,
+        sandbox: &Arc<OsSandbox>,
+        task_id: &str,
+        command: &str,
+        workdir: &std::path::Path,
+        timeout: Duration,
+        started_at: Instant,
+        task_cancel: CancellationToken,
+    ) -> ToolOutput {
+        self.tracker.insert(
+            task_id.to_owned(),
+            command.to_owned(),
+            None,
+            task_cancel.clone(),
+        );
+        let sb = Arc::clone(sandbox);
+        let cmd_str = command.to_owned();
+        let wd = workdir.to_path_buf();
+        let tracker = self.tracker.clone();
+        let steer = self.steer.clone();
+        let watchdog_timeout = self.watchdog_timeout;
+        let max_output_bytes = self.max_output_bytes;
+        let tid = task_id.to_owned();
+
+        tokio::spawn(run_sandboxed_background_task(
+            sb,
+            tid,
+            cmd_str,
+            wd,
+            timeout,
+            watchdog_timeout,
+            max_output_bytes,
+            started_at,
+            task_cancel,
+            tracker,
+            steer,
+        ));
+
+        ToolOutput::ok(
+            json!({
+                "task_id": task_id,
+                "status": "running",
+                "message": "Background bash task started. Completion or stall notifications will be injected via <task_notification>."
+            })
+            .to_string(),
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_unsandboxed_background_task(
+    mut child: Child,
+    child_pid: Option<u32>,
+    stdout_task: Option<tokio::task::JoinHandle<CapturedStream>>,
+    stderr_task: Option<tokio::task::JoinHandle<CapturedStream>>,
+    timeout: Duration,
+    watchdog_timeout: Duration,
+    task_cancel: CancellationToken,
+    activity: Arc<StdMutex<LiveActivity>>,
+    output_notify: Arc<Notify>,
+    tracker: BackgroundBashTracker,
+    steer: Option<SteerQueue>,
+    tid: String,
+    cmd_str: String,
+    started_at: Instant,
+) {
+    let outcome = wait_with_watchdog(
+        &mut child,
+        timeout,
+        watchdog_timeout,
+        &task_cancel,
+        &activity,
+        &output_notify,
+        &tracker,
+        steer.as_ref(),
+        &tid,
+        &cmd_str,
+        started_at,
+    )
+    .await;
+
+    finalize_unsandboxed_background(
+        outcome,
+        child_pid,
+        &mut child,
+        stdout_task,
+        stderr_task,
+        timeout,
+        started_at.elapsed(),
+        &tracker,
+        steer.as_ref(),
+        &tid,
+        &cmd_str,
+    )
+    .await;
+    tracker.set_pid(&tid, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_sandboxed_background_task(
+    sb: Arc<OsSandbox>,
+    tid: String,
+    cmd_str: String,
+    wd: std::path::PathBuf,
+    timeout: Duration,
+    watchdog_timeout: Duration,
+    max_output_bytes: usize,
+    started_at: Instant,
+    task_cancel: CancellationToken,
+    tracker: BackgroundBashTracker,
+    steer: Option<SteerQueue>,
+) {
+    let sb_cmd = SandboxCommand::shell(&cmd_str, &wd)
+        .with_timeout(timeout)
+        .with_max_output_bytes(max_output_bytes);
+    let exec_fut = sb.execute(sb_cmd, task_cancel);
+    tokio::pin!(exec_fut);
+    let mut watchdog_fired = false;
+    let watchdog_sleep = tokio::time::sleep(watchdog_timeout);
+    tokio::pin!(watchdog_sleep);
+
+    let res = loop {
+        tokio::select! {
+            out = &mut exec_fut => break out,
+            () = &mut watchdog_sleep, if !watchdog_fired => {
+                watchdog_fired = true;
+                let idle_secs = watchdog_timeout.as_secs().max(1);
+                tracker.update_status(
+                    &tid,
+                    BackgroundBashStatus::Stalled {
+                        idle_secs,
+                        interactive_prompt: false,
+                    },
+                    None,
+                );
+                if let Some(q) = &steer {
+                    q.push(format_stalled_notification(
+                        &tid,
+                        &cmd_str,
+                        idle_secs,
+                        false,
+                        "",
+                        started_at.elapsed(),
+                    ));
+                }
+            }
+        }
+    };
+
+    finalize_sandboxed_background(
+        res,
+        timeout,
+        started_at.elapsed(),
+        &tracker,
+        steer.as_ref(),
+        &tid,
+        &cmd_str,
+    );
+}
+
+fn finalize_sandboxed_background(
+    res: Result<orangeagent_sandbox::SandboxOutput, orangeagent_sandbox::SandboxError>,
+    timeout: Duration,
+    elapsed: Duration,
+    tracker: &BackgroundBashTracker,
+    steer: Option<&SteerQueue>,
+    tid: &str,
+    cmd_str: &str,
+) {
+    match res {
+        Ok(out) => {
+            let stdout = CapturedStream {
+                text: out.stdout,
+                total_bytes: 0,
+                truncated: out.stdout_truncated,
+            };
+            let stderr = CapturedStream {
+                text: out.stderr,
+                total_bytes: 0,
+                truncated: out.stderr_truncated,
+            };
+            let (status, status_str, reason) = match out.termination {
+                TerminationReason::Exited => (
+                    BackgroundBashStatus::Completed {
+                        exit_code: out.exit_code,
+                    },
+                    if out.exit_code == 0 {
+                        "completed"
+                    } else {
+                        "failed"
+                    },
+                    None,
+                ),
+                TerminationReason::TimedOut => (
+                    BackgroundBashStatus::TimedOut,
+                    "timed_out",
+                    Some(format!(
+                        "command timed out after {}s (sandbox process group terminated)",
+                        timeout.as_secs()
+                    )),
+                ),
+                TerminationReason::Cancelled => (
+                    BackgroundBashStatus::Killed,
+                    "killed",
+                    Some("command cancelled (sandbox process group terminated)".to_owned()),
+                ),
+            };
+            let preview = format_output(out.exit_code, reason.as_deref(), &stdout, &stderr);
+            tracker.update_status(tid, status, Some(preview));
+            if let Some(q) = steer {
+                q.push(format_task_notification(
+                    tid,
+                    cmd_str,
+                    status_str,
+                    out.exit_code,
+                    elapsed,
+                    reason.as_deref(),
+                    &stdout,
+                    &stderr,
+                ));
+            }
+        }
+        Err(err) => {
+            let msg = format!("sandbox execution failed: {err}");
+            tracker.update_status(
+                tid,
+                BackgroundBashStatus::Failed { error: msg.clone() },
+                Some(msg.clone()),
+            );
+            if let Some(q) = steer {
+                q.push(format_error_notification(tid, cmd_str, elapsed, &msg));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn wait_with_watchdog(
+    child: &mut Child,
+    timeout: Duration,
+    watchdog_timeout: Duration,
+    task_cancel: &CancellationToken,
+    activity: &Arc<StdMutex<LiveActivity>>,
+    output_notify: &Arc<Notify>,
+    tracker: &BackgroundBashTracker,
+    steer: Option<&SteerQueue>,
+    tid: &str,
+    cmd_str: &str,
+    started_at: Instant,
+) -> WaitOutcome {
+    let overall_deadline = tokio::time::Instant::now() + timeout;
+    let mut watchdog_alerted = false;
+
+    loop {
+        let next_watchdog = {
+            let guard = activity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tokio::time::Instant::from_std(guard.last_output_at) + watchdog_timeout
+        };
+
+        tokio::select! {
+            res = child.wait() => return WaitOutcome::Exited(res),
+            () = tokio::time::sleep_until(overall_deadline) => return WaitOutcome::TimedOut,
+            () = task_cancel.cancelled() => return WaitOutcome::Cancelled,
+            () = tokio::time::sleep_until(next_watchdog), if !watchdog_alerted => {
+                let (idle, tail_text) = {
+                    let guard = activity
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    (guard.last_output_at.elapsed(), guard.recent_tail_text())
+                };
+                if idle >= watchdog_timeout {
+                    watchdog_alerted = true;
+                    let interactive = detect_interactive_prompt(&tail_text);
+                    let idle_secs = idle.as_secs().max(1);
+                    tracker.update_status(
+                        tid,
+                        BackgroundBashStatus::Stalled {
+                            idle_secs,
+                            interactive_prompt: interactive,
+                        },
+                        Some(tail_text.clone()),
+                    );
+                    if let Some(q) = steer {
+                        q.push(format_stalled_notification(
+                            tid,
+                            cmd_str,
+                            idle_secs,
+                            interactive,
+                            &tail_text,
+                            started_at.elapsed(),
+                        ));
+                    }
+                }
+            }
+            () = output_notify.notified() => {
+                if watchdog_alerted {
+                    watchdog_alerted = false;
+                    tracker.update_status(tid, BackgroundBashStatus::Running, None);
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_unsandboxed_background(
+    outcome: WaitOutcome,
+    child_pid: Option<u32>,
+    child: &mut Child,
+    stdout_task: Option<tokio::task::JoinHandle<CapturedStream>>,
+    stderr_task: Option<tokio::task::JoinHandle<CapturedStream>>,
+    timeout: Duration,
+    elapsed: Duration,
+    tracker: &BackgroundBashTracker,
+    steer: Option<&SteerQueue>,
+    tid: &str,
+    cmd_str: &str,
+) {
+    match outcome {
+        WaitOutcome::Exited(Ok(status)) => {
+            let grace = Some(Duration::from_millis(DRAIN_AFTER_KILL_MS));
+            let stdout = collect_stream(stdout_task, grace).await;
+            let stderr = collect_stream(stderr_task, grace).await;
+            let code = status.code().unwrap_or(-1);
+            let status_str = if status.success() {
+                "completed"
+            } else {
+                "failed"
+            };
+            let preview = format_output(code, None, &stdout, &stderr);
+            tracker.update_status(
+                tid,
+                BackgroundBashStatus::Completed { exit_code: code },
+                Some(preview),
+            );
+            if let Some(q) = steer {
+                q.push(format_task_notification(
+                    tid, cmd_str, status_str, code, elapsed, None, &stdout, &stderr,
+                ));
+            }
+        }
+        WaitOutcome::Exited(Err(err)) => {
+            kill_process_group(child_pid, child).await;
+            let msg = format!("failed waiting for bash process: {err}");
+            tracker.update_status(
+                tid,
+                BackgroundBashStatus::Failed { error: msg.clone() },
+                Some(msg.clone()),
+            );
+            if let Some(q) = steer {
+                q.push(format_error_notification(tid, cmd_str, elapsed, &msg));
+            }
+        }
+        WaitOutcome::TimedOut => {
+            kill_process_group(child_pid, child).await;
+            let grace = Some(Duration::from_millis(DRAIN_AFTER_KILL_MS));
+            let stdout = collect_stream(stdout_task, grace).await;
+            let stderr = collect_stream(stderr_task, grace).await;
+            let reason = format!(
+                "command timed out after {}s (process group terminated)",
+                timeout.as_secs()
+            );
+            let preview = format_output(-1, Some(&reason), &stdout, &stderr);
+            tracker.update_status(tid, BackgroundBashStatus::TimedOut, Some(preview));
+            if let Some(q) = steer {
+                q.push(format_task_notification(
+                    tid,
+                    cmd_str,
+                    "timed_out",
+                    -1,
+                    elapsed,
+                    Some(&reason),
+                    &stdout,
+                    &stderr,
+                ));
+            }
+        }
+        WaitOutcome::Cancelled => {
+            kill_process_group(child_pid, child).await;
+            let grace = Some(Duration::from_millis(DRAIN_AFTER_KILL_MS));
+            let stdout = collect_stream(stdout_task, grace).await;
+            let stderr = collect_stream(stderr_task, grace).await;
+            let reason = "command killed (process group terminated)";
+            let preview = format_output(-1, Some(reason), &stdout, &stderr);
+            tracker.update_status(tid, BackgroundBashStatus::Killed, Some(preview));
+            if let Some(q) = steer {
+                q.push(format_task_notification(
+                    tid,
+                    cmd_str,
+                    "killed",
+                    -1,
+                    elapsed,
+                    Some(reason),
+                    &stdout,
+                    &stderr,
+                ));
+            }
+        }
+    }
+}
+
+/// Companion tool for inspecting and stopping background `bash` tasks.
+pub struct BashTaskTool {
+    tracker: BackgroundBashTracker,
+}
+
+impl BashTaskTool {
+    pub fn new(tracker: BackgroundBashTracker) -> Self {
+        Self { tracker }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct BashTaskArgs {
+    action: String,
+    #[serde(default)]
+    task_id: Option<String>,
+}
+
+#[async_trait]
+impl Tool for BashTaskTool {
+    fn name(&self) -> &str {
+        "bash_task"
+    }
+
+    fn description(&self) -> &str {
+        "Inspect status, list, or stop (PGID-kill) background `bash` tasks started with `run_in_background: true`."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "status", "stop"],
+                    "description": "Operation to perform on background bash tasks."
+                },
+                "task_id": {
+                    "type": "string",
+                    "description": "Target background task ID (required for `status` and `stop`)."
+                }
+            },
+            "required": ["action"]
+        })
+    }
+
+    fn concurrency_mode(&self) -> ConcurrencyMode {
+        ConcurrencyMode::ExclusiveSequential
+    }
+
+    fn is_concurrency_safe(&self, args: &Value) -> bool {
+        matches!(
+            args.get("action").and_then(Value::as_str),
+            Some("list" | "status")
+        )
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        if ctx.cancel.is_cancelled() {
+            return ToolOutput::error("bash_task cancelled");
+        }
+        let parsed: BashTaskArgs = match serde_json::from_value(args) {
+            Ok(v) => v,
+            Err(err) => {
+                return ToolOutput::error(format!("invalid arguments for `bash_task`: {err}"));
+            }
+        };
+
+        match parsed.action.as_str() {
+            "list" => {
+                let tasks = self.tracker.list();
+                ToolOutput::ok(json!({ "tasks": tasks }).to_string())
+            }
+            "status" => {
+                let Some(id) = parsed.task_id.as_deref() else {
+                    return ToolOutput::error("`task_id` is required for `status`");
+                };
+                match self.tracker.info(id) {
+                    Some(info) => ToolOutput::ok(json!(info).to_string()),
+                    None => ToolOutput::error(format!("unknown background bash task `{id}`")),
+                }
+            }
+            "stop" => {
+                let Some(id) = parsed.task_id.as_deref() else {
+                    return ToolOutput::error("`task_id` is required for `stop`");
+                };
+                if let Err(err) = self.tracker.stop(id) {
+                    return ToolOutput::error(err);
+                }
+                // Briefly yield so the background task can complete PGID termination.
+                for _ in 0..20 {
+                    if let Some(status) = self.tracker.status(id)
+                        && status.is_terminal()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                match self.tracker.info(id) {
+                    Some(info) => {
+                        ToolOutput::ok(json!({ "stopped": true, "task": info }).to_string())
+                    }
+                    None => ToolOutput::error(format!("unknown background bash task `{id}`")),
+                }
+            }
+            other => ToolOutput::error(format!(
+                "unsupported `bash_task` action `{other}` (expected `list`, `status`, or `stop`)"
+            )),
+        }
+    }
+}
+
+struct LiveActivity {
+    last_output_at: Instant,
+    recent_tail: VecDeque<u8>,
+}
+
+impl LiveActivity {
+    fn new() -> Self {
+        Self {
+            last_output_at: Instant::now(),
+            recent_tail: VecDeque::new(),
+        }
+    }
+
+    fn record(&mut self, bytes: &[u8]) {
+        self.last_output_at = Instant::now();
+        push_tail(&mut self.recent_tail, bytes, RECENT_TAIL_CAP);
+    }
+
+    fn recent_tail_text(&self) -> String {
+        let bytes: Vec<u8> = self.recent_tail.iter().copied().collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+fn detect_interactive_prompt(tail: &str) -> bool {
+    const PATTERNS: &[&str] = &[
+        "(y/n)",
+        "[y/n]",
+        "(yes/no)",
+        "[yes/no]",
+        "password:",
+        "passphrase",
+        "continue?",
+        "proceed?",
+        "are you sure",
+        "press enter",
+        "press any key",
+    ];
+    let lower = tail.to_ascii_lowercase();
+    let trimmed = lower.trim_end();
+    if trimmed.is_empty() {
+        return false;
+    }
+    PATTERNS.iter().any(|p| trimmed.contains(p))
+}
+
+fn escape_xml_attr(raw: &str) -> String {
+    raw.replace(['"', '<', '>'], "_")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_task_notification(
+    task_id: &str,
+    command: &str,
+    status: &str,
+    exit_code: i32,
+    elapsed: Duration,
+    reason: Option<&str>,
+    stdout: &CapturedStream,
+    stderr: &CapturedStream,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "<task_notification task_id=\"{}\" type=\"bash\" status=\"{}\" exit_code=\"{}\" elapsed_ms=\"{}\">",
+        escape_xml_attr(task_id),
+        escape_xml_attr(status),
+        exit_code,
+        elapsed.as_millis()
+    );
+    let _ = writeln!(out, "command: {command}");
+    let body = format_output(exit_code, reason, stdout, stderr);
+    if !body.is_empty() {
+        out.push_str(&body);
+        if !body.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out.push_str("</task_notification>");
+    out
+}
+
+fn format_stalled_notification(
+    task_id: &str,
+    command: &str,
+    idle_secs: u64,
+    interactive_prompt: bool,
+    recent_tail: &str,
+    elapsed: Duration,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "<task_notification task_id=\"{}\" type=\"bash\" status=\"stalled\" interactive_prompt=\"{}\" idle_secs=\"{}\" elapsed_ms=\"{}\">",
+        escape_xml_attr(task_id),
+        interactive_prompt,
+        idle_secs,
+        elapsed.as_millis()
+    );
+    let _ = writeln!(out, "command: {command}");
+    let _ = writeln!(
+        out,
+        "reason: no output for {idle_secs}s (interactive_prompt={interactive_prompt}); process may be blocked waiting for stdin. Use `bash_task` with `action: \"stop\"` and `task_id: \"{task_id}\"` to terminate it."
+    );
+    if !recent_tail.trim().is_empty() {
+        let _ = writeln!(out, "--- recent output ---");
+        out.push_str(recent_tail.trim_end());
+        out.push('\n');
+    }
+    out.push_str("</task_notification>");
+    out
+}
+
+fn format_error_notification(
+    task_id: &str,
+    command: &str,
+    elapsed: Duration,
+    error: &str,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "<task_notification task_id=\"{}\" type=\"bash\" status=\"failed\" exit_code=\"-1\" elapsed_ms=\"{}\">",
+        escape_xml_attr(task_id),
+        elapsed.as_millis()
+    );
+    let _ = writeln!(out, "command: {command}");
+    let _ = writeln!(out, "error: {error}");
+    out.push_str("</task_notification>");
+    out
+}
+
+async fn drain_live_stream<R: AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+    activity: Arc<StdMutex<LiveActivity>>,
+    notify: Arc<Notify>,
+    tracker: BackgroundBashTracker,
+    task_id: String,
+) -> CapturedStream {
+    let mut buf_acc = CappedStreamAccumulator::new(max_bytes);
+    let mut buf = [0u8; 8192];
+
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let slice = &buf[..n];
+                buf_acc.push(slice);
+                let preview = {
+                    let mut guard = activity
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.record(slice);
+                    guard.recent_tail_text()
+                };
+                tracker.update_preview(&task_id, preview);
+                notify.notify_waiters();
+            }
+        }
+    }
+
+    buf_acc.finish()
 }
 
 enum WaitOutcome {
@@ -353,60 +1367,85 @@ async fn collect_stream(
     })
 }
 
+struct CappedStreamAccumulator {
+    max_bytes: usize,
+    head_budget: usize,
+    tail_budget: usize,
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    total_bytes: usize,
+}
+
+impl CappedStreamAccumulator {
+    fn new(max_bytes: usize) -> Self {
+        let head_budget = max_bytes / 2;
+        let tail_budget = max_bytes.saturating_sub(head_budget);
+        Self {
+            max_bytes,
+            head_budget,
+            tail_budget,
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn push(&mut self, slice: &[u8]) {
+        let n = slice.len();
+        self.total_bytes += n;
+        if self.head.len() < self.head_budget {
+            let take = (self.head_budget - self.head.len()).min(n);
+            self.head.extend_from_slice(&slice[..take]);
+            if take < n {
+                push_tail(&mut self.tail, &slice[take..], self.tail_budget);
+            }
+        } else {
+            push_tail(&mut self.tail, slice, self.tail_budget);
+        }
+    }
+
+    fn finish(mut self) -> CapturedStream {
+        if self.total_bytes <= self.max_bytes {
+            self.head.extend(self.tail);
+            return CapturedStream {
+                text: String::from_utf8_lossy(&self.head).into_owned(),
+                total_bytes: self.total_bytes,
+                truncated: false,
+            };
+        }
+
+        let tail_bytes: Vec<u8> = self.tail.into_iter().collect();
+        let kept = self.head.len() + tail_bytes.len();
+        let omitted = self.total_bytes.saturating_sub(kept);
+        let head_str = String::from_utf8_lossy(&self.head);
+        let tail_str = String::from_utf8_lossy(&tail_bytes);
+        let text = format!(
+            "{head_str}\n... [truncated {omitted} bytes of {} total bytes] ...\n{tail_str}",
+            self.total_bytes
+        );
+        CapturedStream {
+            text,
+            total_bytes: self.total_bytes,
+            truncated: true,
+        }
+    }
+}
+
 async fn drain_capped_stream<R: AsyncRead + Unpin>(
     mut reader: R,
     max_bytes: usize,
 ) -> CapturedStream {
-    let head_budget = max_bytes / 2;
-    let tail_budget = max_bytes.saturating_sub(head_budget);
-
-    let mut head: Vec<u8> = Vec::new();
-    let mut tail: VecDeque<u8> = VecDeque::new();
-    let mut total_bytes = 0usize;
+    let mut acc = CappedStreamAccumulator::new(max_bytes);
     let mut buf = [0u8; 8192];
 
     loop {
         match reader.read(&mut buf).await {
             Ok(0) | Err(_) => break,
-            Ok(n) => {
-                let slice = &buf[..n];
-                total_bytes += n;
-
-                if head.len() < head_budget {
-                    let take = (head_budget - head.len()).min(n);
-                    head.extend_from_slice(&slice[..take]);
-                    if take < n {
-                        push_tail(&mut tail, &slice[take..], tail_budget);
-                    }
-                } else {
-                    push_tail(&mut tail, slice, tail_budget);
-                }
-            }
+            Ok(n) => acc.push(&buf[..n]),
         }
     }
 
-    if total_bytes <= max_bytes {
-        head.extend(tail);
-        return CapturedStream {
-            text: String::from_utf8_lossy(&head).into_owned(),
-            total_bytes,
-            truncated: false,
-        };
-    }
-
-    let tail_bytes: Vec<u8> = tail.into_iter().collect();
-    let kept = head.len() + tail_bytes.len();
-    let omitted = total_bytes.saturating_sub(kept);
-    let head_str = String::from_utf8_lossy(&head);
-    let tail_str = String::from_utf8_lossy(&tail_bytes);
-    let text = format!(
-        "{head_str}\n... [truncated {omitted} bytes of {total_bytes} total bytes] ...\n{tail_str}"
-    );
-    CapturedStream {
-        text,
-        total_bytes,
-        truncated: true,
-    }
+    acc.finish()
 }
 
 fn push_tail(tail: &mut VecDeque<u8>, bytes: &[u8], cap: usize) {
@@ -1167,5 +2206,183 @@ mod tests {
                 .trim(),
             "hi"
         );
+    }
+
+    #[tokio::test]
+    async fn step36_bash_run_in_background_returns_immediately_and_injects_task_notification() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = WorkspaceContext::new(dir.path()).expect("ws");
+        let steer = SteerQueue::new();
+        let tool = BashTool::new(ws).with_steer(steer.clone());
+
+        let start = Instant::now();
+        let out = tool
+            .execute(
+                json!({
+                    "command": "sleep 0.15 && echo bg-done",
+                    "run_in_background": true
+                }),
+                &dummy_ctx(),
+            )
+            .await;
+        let elapsed = start.elapsed();
+
+        assert!(!out.is_error, "unexpected error: {}", out.content);
+        assert!(
+            elapsed < Duration::from_millis(120),
+            "background bash should return immediately, took {elapsed:?}"
+        );
+        let parsed: Value = serde_json::from_str(&out.content).expect("json response");
+        let task_id = parsed["task_id"].as_str().expect("task_id").to_owned();
+        assert_eq!(parsed["status"], "running");
+
+        let mut drained = Vec::new();
+        for _ in 0..40 {
+            drained.extend(steer.drain_all());
+            if drained
+                .iter()
+                .any(|m| m.contains("<task_notification") && m.contains("status=\"completed\""))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let notif = drained
+            .iter()
+            .find(|m| m.contains(&task_id) && m.contains("status=\"completed\""))
+            .unwrap_or_else(|| panic!("missing completion <task_notification>, got: {drained:?}"));
+        assert!(notif.contains("exit_code=\"0\""), "notif: {notif}");
+        assert!(notif.contains("bg-done"), "notif: {notif}");
+        assert!(matches!(
+            tool.tracker().status(&task_id),
+            Some(BackgroundBashStatus::Completed { exit_code: 0 })
+        ));
+    }
+
+    #[tokio::test]
+    async fn step36_bash_background_watchdog_detects_interactive_prompt_and_allows_pgid_stop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = WorkspaceContext::new(dir.path()).expect("ws");
+        let steer = SteerQueue::new();
+        let tool = BashTool::new(ws)
+            .with_steer(steer.clone())
+            .with_watchdog_timeout(Duration::from_millis(120));
+        let task_tool = BashTaskTool::new(tool.tracker().clone());
+
+        let out = tool
+            .execute(
+                json!({
+                    "command": "printf 'Proceed? (y/n) '; (trap '' TERM; sleep 30) & echo $! > grandchild.pid; wait",
+                    "run_in_background": true
+                }),
+                &dummy_ctx(),
+            )
+            .await;
+        assert!(!out.is_error, "unexpected error: {}", out.content);
+        let parsed: Value = serde_json::from_str(&out.content).expect("json response");
+        let task_id = parsed["task_id"].as_str().expect("task_id").to_owned();
+
+        let mut drained = Vec::new();
+        for _ in 0..40 {
+            drained.extend(steer.drain_all());
+            if drained.iter().any(|m| m.contains("status=\"stalled\"")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let stalled = drained
+            .iter()
+            .find(|m| m.contains(&task_id) && m.contains("status=\"stalled\""))
+            .unwrap_or_else(|| panic!("missing watchdog <task_notification>, got: {drained:?}"));
+        assert!(
+            stalled.contains("interactive_prompt=\"true\""),
+            "expected interactive prompt detection: {stalled}"
+        );
+
+        let stop_out = task_tool
+            .execute(
+                json!({ "action": "stop", "task_id": task_id }),
+                &dummy_ctx(),
+            )
+            .await;
+        assert!(!stop_out.is_error, "stop failed: {}", stop_out.content);
+
+        // Give process group cleanup a brief moment and verify grandchild is dead (0 orphans).
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let pid_str = std::fs::read_to_string(dir.path().join("grandchild.pid"))
+            .expect("grandchild.pid should exist");
+        let pid: i32 = pid_str.trim().parse().expect("valid pid");
+        #[cfg(unix)]
+        {
+            assert!(
+                !is_process_running(pid),
+                "grandchild process {pid} survived PGID kill!"
+            );
+        }
+
+        let mut after_stop = Vec::new();
+        for _ in 0..20 {
+            after_stop.extend(steer.drain_all());
+            if after_stop.iter().any(|m| m.contains("status=\"killed\"")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(
+            after_stop
+                .iter()
+                .any(|m| m.contains(&task_id) && m.contains("status=\"killed\"")),
+            "expected killed notification, got: {after_stop:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn step36_bash_task_tool_lists_and_queries_status() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = WorkspaceContext::new(dir.path()).expect("ws");
+        let tool = BashTool::new(ws);
+        let task_tool = BashTaskTool::new(tool.tracker().clone());
+
+        let out = tool
+            .execute(
+                json!({
+                    "command": "echo working; sleep 5",
+                    "run_in_background": true
+                }),
+                &dummy_ctx(),
+            )
+            .await;
+        assert!(!out.is_error);
+        let task_id = serde_json::from_str::<Value>(&out.content).expect("json")["task_id"]
+            .as_str()
+            .expect("task_id")
+            .to_owned();
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let list_out = task_tool
+            .execute(json!({ "action": "list" }), &dummy_ctx())
+            .await;
+        assert!(!list_out.is_error);
+        assert!(list_out.content.contains(&task_id));
+
+        let status_out = task_tool
+            .execute(
+                json!({ "action": "status", "task_id": task_id }),
+                &dummy_ctx(),
+            )
+            .await;
+        assert!(!status_out.is_error);
+        assert!(status_out.content.contains("working"));
+
+        let stop_out = task_tool
+            .execute(
+                json!({ "action": "stop", "task_id": task_id }),
+                &dummy_ctx(),
+            )
+            .await;
+        assert!(!stop_out.is_error);
     }
 }

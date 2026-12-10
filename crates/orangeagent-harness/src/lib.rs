@@ -43,7 +43,9 @@ pub use tools::ask_user::{
     AskUserAnswer, AskUserBroker, AskUserId, AskUserOutcome, AskUserRequest, AskUserTool,
     PendingQuestion, QuestionOption,
 };
-pub use tools::bash::BashTool;
+pub use tools::bash::{
+    BackgroundBashInfo, BackgroundBashStatus, BackgroundBashTracker, BashTaskTool, BashTool,
+};
 pub use tools::compact::CompactTool;
 pub use tools::edit::EditTool;
 pub use tools::glob::GlobTool;
@@ -79,6 +81,18 @@ pub fn register_core_tools_with_sandbox(
     workspace: WorkspaceContext,
     sandbox: Option<Arc<orangeagent_sandbox::OsSandbox>>,
 ) {
+    register_core_tools_with_runtime(registry, workspace, sandbox, None);
+}
+
+/// Register all core coding tools (including `bash_task`), optionally binding `bash` to an
+/// [`orangeagent_sandbox::OsSandbox`] and a [`orangeagent_core::SteerQueue`] for background
+/// `<task_notification>` delivery.
+pub fn register_core_tools_with_runtime(
+    registry: &mut ToolRegistry,
+    workspace: WorkspaceContext,
+    sandbox: Option<Arc<orangeagent_sandbox::OsSandbox>>,
+    steer: Option<orangeagent_core::SteerQueue>,
+) {
     register_readonly_tools(registry, workspace.clone());
     registry.register(Arc::new(WriteTool::new(workspace.clone())));
     registry.register(Arc::new(EditTool::new(workspace.clone())));
@@ -86,7 +100,12 @@ pub fn register_core_tools_with_sandbox(
     if let Some(sb) = sandbox {
         bash = bash.with_sandbox(sb);
     }
+    if let Some(q) = steer {
+        bash = bash.with_steer(q);
+    }
+    let bash_task = BashTaskTool::new(bash.tracker().clone());
     registry.register(Arc::new(bash));
+    registry.register(Arc::new(bash_task));
 }
 
 /// Register the Step 20 delegation & clarification tools (`subagent` + `ask_user`) into `registry`.

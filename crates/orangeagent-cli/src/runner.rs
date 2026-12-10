@@ -21,7 +21,7 @@ use orangeagent_harness::{
     LspConfig, LspDiagnosticsHook, LspManager, McpClientManager, McpConfig, ShadowCheckpoint,
     ShadowGit, ShadowGitConfig, SnapshotOutcome, SubagentHooksFactory, SubagentRuntimeConfig,
     SubagentTool, WorkspaceContext, WorkspaceExtensions, WorktreeManager, register_agent_tools,
-    register_core_tools_with_sandbox, register_mcp_tools,
+    register_core_tools_with_runtime, register_mcp_tools,
 };
 use orangeagent_sandbox::{OsSandbox, SandboxPolicy};
 use orangeagent_spine::{EntryKind, JsonlSessionStore, MemorySearchTool, SqliteSessionIndex};
@@ -171,10 +171,16 @@ where
         args.vcr_strict_hash,
     )?;
 
+    let steer = SteerQueue::new();
     let os_sandbox = init_optional_os_sandbox(workspace.root(), &data_dir);
     let context_gov = build_context_governance(Arc::clone(&provider), &args.model, &data_dir);
     let mut registry = ToolRegistry::new();
-    register_core_tools_with_sandbox(&mut registry, workspace.clone(), os_sandbox);
+    register_core_tools_with_runtime(
+        &mut registry,
+        workspace.clone(),
+        os_sandbox,
+        Some(steer.clone()),
+    );
     registry.register(Arc::new(CompactTool::new(context_gov.compaction_trigger())));
 
     let memory_index = open_optional_memory_index(&data_dir);
@@ -188,7 +194,6 @@ where
 
     let mcp_manager = setup_run_mcp(workspace.root(), &data_dir, &mut registry, &mut stderr).await;
 
-    let steer = SteerQueue::new();
     let bg_cancel = cancel.child_token();
     let subagent = build_run_subagent(
         args.provider.family(),

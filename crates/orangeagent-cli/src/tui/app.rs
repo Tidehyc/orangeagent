@@ -18,7 +18,7 @@ use orangeagent_harness::{
     BackgroundSubagentSink, CompactTool, DEFAULT_MCP_LAZY_THRESHOLD, ExternalHooksRunner,
     LspDiagnosticsHook, LspManager, McpClientManager, PendingQuestion, QuestionOption,
     SubagentHooksFactory, SubagentRuntimeConfig, SubagentTool, WorkspaceContext,
-    WorkspaceExtensions, WorktreeManager, register_agent_tools, register_core_tools_with_sandbox,
+    WorkspaceExtensions, WorktreeManager, register_agent_tools, register_core_tools_with_runtime,
     register_mcp_tools,
 };
 use orangeagent_sandbox::{
@@ -664,7 +664,12 @@ fn spawn_turn_task(
 
         let context_governance = build_context_governance(Arc::clone(&provider), &model, &data_dir);
         let mut registry = ToolRegistry::new();
-        register_core_tools_with_sandbox(&mut registry, workspace.clone(), os_sandbox);
+        register_core_tools_with_runtime(
+            &mut registry,
+            workspace.clone(),
+            os_sandbox,
+            Some((*steer).clone()),
+        );
         registry.register(Arc::new(CompactTool::new(
             context_governance.compaction_trigger(),
         )));
