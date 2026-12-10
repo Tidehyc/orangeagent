@@ -8,6 +8,7 @@ pub mod hook;
 pub mod loop_runner;
 pub mod outcome;
 pub mod recovery;
+pub mod streaming_executor;
 pub mod tool;
 
 pub use events::{AgentEvent, EventSink};
@@ -18,4 +19,5 @@ pub use loop_runner::{
 };
 pub use outcome::TurnOutcome;
 pub use recovery::{RecoveryConfig, RecoveryState, TransientDecision, parse_tool_arguments};
+pub use streaming_executor::StreamingToolExecutor;
 pub use tool::{ConcurrencyMode, Tool, ToolContext, ToolOutput, ToolRegistry};

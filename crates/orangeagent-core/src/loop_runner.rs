@@ -19,10 +19,13 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
+use crate::streaming_executor::{
+    PreparedToolCall, SingleToolOutcome, StreamedCallBuffer, StreamingToolExecutor, ToolExecEnv,
+    emit_loop_event as emit, execute_single_tool,
+};
 use crate::{
     AgentEvent, CompositeHook, EventSink, HookDecision, HookEvent, HookPhase, RecoveryConfig,
-    RecoveryState, Tool, ToolContext, ToolOutput, ToolRegistry, TransientDecision, TurnOutcome,
-    parse_tool_arguments,
+    RecoveryState, ToolRegistry, TransientDecision, TurnOutcome, parse_tool_arguments,
 };
 
 /// Thread-safe FIFO mailbox for injecting mid-turn user steering messages.
@@ -483,7 +486,7 @@ impl AgentLoop {
         events: Option<&EventSink>,
         cancel: &CancellationToken,
     ) -> Option<TurnOutcome> {
-        let model_turn = match self
+        let mut model_turn = match self
             .invoke_model(
                 turn_id,
                 iterations,
@@ -511,6 +514,7 @@ impl AgentLoop {
                     .iter()
                     .any(|call| parse_tool_arguments(&call.raw_args).is_err()))
         {
+            model_turn.abort_pre_executed().await;
             return self.handle_no_tool_turn(
                 model_turn,
                 active_family,
@@ -522,9 +526,14 @@ impl AgentLoop {
             );
         }
 
-        let prepared = match prepare_tool_calls(model_turn.tool_calls, recovery, events) {
+        let mut pre_executor = model_turn.streaming_executor.take();
+        let raw_calls = std::mem::take(&mut model_turn.tool_calls);
+        let prepared = match prepare_tool_calls(raw_calls, recovery, events) {
             Ok(calls) => calls,
             Err(error) => {
+                if let Some(exec) = pre_executor.as_mut() {
+                    exec.abort_all().await;
+                }
                 return Some(TurnOutcome::Failed {
                     error,
                     iterations,
@@ -545,6 +554,7 @@ impl AgentLoop {
             .execute_prepared_calls(
                 turn_id,
                 prepared,
+                pre_executor,
                 messages,
                 consecutive_tool_failures,
                 events,
@@ -589,9 +599,18 @@ impl AgentLoop {
         }
     }
 
+    fn tool_exec_env(&self) -> ToolExecEnv {
+        ToolExecEnv {
+            registry: self.registry.clone(),
+            hooks: self.hooks.clone(),
+            output_preview_chars: self.config.output_preview_chars,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_model_with_recovery(
         &self,
+        turn_id: &str,
         iterations: usize,
         messages: &mut Vec<Message>,
         tools: Vec<orangeagent_ai::ToolDefinition>,
@@ -632,15 +651,23 @@ impl AgentLoop {
             );
 
             match self
-                .collect_model_stream(provider.as_ref(), req, total_usage, events, cancel.clone())
+                .collect_model_stream(
+                    turn_id,
+                    provider.as_ref(),
+                    req,
+                    total_usage,
+                    events,
+                    cancel.clone(),
+                )
                 .await
             {
-                Ok(model_turn) => {
+                Ok(mut model_turn) => {
                     recovery.on_model_success();
                     if is_max_tokens_finish(model_turn.finish_reason.as_ref())
                         && let Some(escalated) =
                             recovery.try_escalate_max_tokens(active_route.max_tokens)
                     {
+                        model_turn.abort_pre_executed().await;
                         active_route.max_tokens = Some(escalated);
                         continue;
                     }
@@ -886,8 +913,9 @@ impl AgentLoop {
             }
         }
 
-        let model_turn = self
+        let mut model_turn = self
             .run_model_with_recovery(
+                turn_id,
                 iterations,
                 messages,
                 tools,
@@ -915,6 +943,7 @@ impl AgentLoop {
             .await;
 
         if let Some(early) = handle_turn_level_decision(after_model, iterations, *total_usage) {
+            model_turn.abort_pre_executed().await;
             return Err(early);
         }
 
@@ -979,23 +1008,45 @@ impl AgentLoop {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn collect_model_stream(
         &self,
+        turn_id: &str,
         provider: &dyn LlmProvider,
         req: ProviderRequest,
         total_usage: &mut TokenUsage,
         events: Option<&EventSink>,
         cancel: CancellationToken,
     ) -> Result<ModelTurn, AiError> {
-        let mut stream = provider.stream(req, cancel).await?;
+        let mut stream = provider.stream(req, cancel.clone()).await?;
         let mut thinking = String::new();
         let mut thinking_signature: Option<String> = None;
         let mut text = String::new();
-        let mut pending_calls: BTreeMap<usize, RawToolCall> = BTreeMap::new();
+        let mut pending_calls: BTreeMap<usize, StreamedCallBuffer> = BTreeMap::new();
+        let mut active_call_index: Option<usize> = None;
         let mut finish_reason: Option<FinishReason> = None;
+        let mut executor =
+            StreamingToolExecutor::new(self.tool_exec_env(), turn_id, events.cloned(), &cancel);
 
-        while let Some(item) = stream.next().await {
-            match item? {
+        loop {
+            let next_item = tokio::select! {
+                () = cancel.cancelled() => {
+                    executor.abort_all().await;
+                    return Err(AiError::Cancelled);
+                }
+                item = stream.next() => item,
+            };
+            let Some(item) = next_item else {
+                break;
+            };
+            let event = match item {
+                Ok(ev) => ev,
+                Err(err) => {
+                    executor.abort_all().await;
+                    return Err(err);
+                }
+            };
+            match event {
                 StreamEvent::ThinkingDelta { text: delta } => {
                     thinking.push_str(&delta);
                     emit(events, AgentEvent::ThinkingDelta { text: delta });
@@ -1008,14 +1059,20 @@ impl AgentLoop {
                     emit(events, AgentEvent::TextDelta { text: delta });
                 }
                 StreamEvent::ToolCallStart { index, id, name } => {
+                    if let Some(prev_idx) = active_call_index
+                        && prev_idx != index
+                    {
+                        executor.mark_completed_and_advance(prev_idx, &pending_calls);
+                    }
                     pending_calls.insert(
                         index,
-                        RawToolCall {
+                        StreamedCallBuffer {
                             id,
                             name,
                             raw_args: String::new(),
                         },
                     );
+                    active_call_index = Some(index);
                 }
                 StreamEvent::ToolCallArgsDelta {
                     index,
@@ -1023,6 +1080,9 @@ impl AgentLoop {
                 } => {
                     if let Some(call) = pending_calls.get_mut(&index) {
                         call.raw_args.push_str(&json_fragment);
+                        if StreamingToolExecutor::is_complete_json_object(&call.raw_args) {
+                            executor.mark_completed_and_advance(index, &pending_calls);
+                        }
                     }
                 }
                 StreamEvent::Usage(usage) => {
@@ -1031,16 +1091,37 @@ impl AgentLoop {
                 }
                 StreamEvent::Done { reason } => {
                     finish_reason = Some(reason);
+                    if !is_max_tokens_finish(finish_reason.as_ref())
+                        && let Some(idx) = active_call_index
+                    {
+                        executor.mark_completed_and_advance(idx, &pending_calls);
+                    }
                 }
             }
         }
+
+        if !is_max_tokens_finish(finish_reason.as_ref())
+            && let Some(idx) = active_call_index
+        {
+            executor.mark_completed_and_advance(idx, &pending_calls);
+        }
+
+        let tool_calls = pending_calls
+            .into_values()
+            .map(|buf| RawToolCall {
+                id: buf.id,
+                name: buf.name,
+                raw_args: buf.raw_args,
+            })
+            .collect();
 
         Ok(ModelTurn {
             thinking,
             thinking_signature,
             text,
-            tool_calls: pending_calls.into_values().collect(),
+            tool_calls,
             finish_reason,
+            streaming_executor: (!executor.is_empty()).then_some(executor),
         })
     }
 
@@ -1049,6 +1130,7 @@ impl AgentLoop {
         &self,
         turn_id: &str,
         calls: Vec<PreparedToolCall>,
+        mut pre_executor: Option<StreamingToolExecutor>,
         messages: &mut Vec<Message>,
         consecutive_tool_failures: &mut HashMap<String, usize>,
         events: Option<&EventSink>,
@@ -1056,77 +1138,58 @@ impl AgentLoop {
         iterations: usize,
         total_usage: TokenUsage,
     ) -> Option<TurnOutcome> {
+        let expected_ids: Vec<String> = calls.iter().map(|c| c.id.clone()).collect();
         let mut tool_outcomes: Vec<(String, bool)> = Vec::new();
         let mut pending_results: Vec<(String, String, String, bool)> = Vec::new();
-        for batch in partition_tool_batches(calls, &self.registry) {
-            if cancel.is_cancelled() {
-                return Some(TurnOutcome::Interrupted {
-                    reason: "cancelled before tool batch".into(),
-                    iterations,
-                    total_usage,
-                });
-            }
 
-            match batch {
-                ToolBatch::Parallel(group) => {
-                    let futures = group
-                        .into_iter()
-                        .map(|call| self.run_single_tool(turn_id, call, events, cancel));
-                    let results = join_all(futures).await;
-                    for result in results {
-                        match result {
-                            SingleToolOutcome::Completed {
-                                call_id,
-                                name,
-                                output,
-                            } => {
-                                tool_outcomes.push((name.clone(), output.is_error));
-                                let content = match &self.context_governance {
-                                    Some(gov) => {
-                                        gov.maybe_spill(turn_id, &call_id, &name, output.content)
-                                            .await
-                                    }
-                                    None => output.content,
-                                };
-                                pending_results.push((call_id, name, content, output.is_error));
-                            }
-                            SingleToolOutcome::ShortCircuit(final_text) => {
-                                return Some(TurnOutcome::Interrupted {
-                                    reason: final_text,
-                                    iterations,
-                                    total_usage,
-                                });
-                            }
-                        }
-                    }
-                }
-                ToolBatch::Sequential(call) => {
-                    match self.run_single_tool(turn_id, call, events, cancel).await {
-                        SingleToolOutcome::Completed {
-                            call_id,
-                            name,
-                            output,
-                        } => {
-                            tool_outcomes.push((name.clone(), output.is_error));
-                            let content = match &self.context_governance {
-                                Some(gov) => {
-                                    gov.maybe_spill(turn_id, &call_id, &name, output.content)
-                                        .await
-                                }
-                                None => output.content,
-                            };
-                            pending_results.push((call_id, name, content, output.is_error));
-                        }
-                        SingleToolOutcome::ShortCircuit(final_text) => {
-                            return Some(TurnOutcome::Interrupted {
-                                reason: final_text,
-                                iterations,
-                                total_usage,
-                            });
-                        }
-                    }
+        let remaining = if let Some(exec) = pre_executor.as_mut() {
+            match self
+                .drain_pre_spawned_calls(
+                    turn_id,
+                    calls,
+                    exec,
+                    &mut tool_outcomes,
+                    &mut pending_results,
+                    cancel,
+                )
+                .await
+            {
+                Ok(rest) => rest,
+                Err(reason) => {
+                    exec.abort_all().await;
+                    flush_interrupted_tool_closure(&expected_ids, pending_results, messages);
+                    return Some(TurnOutcome::Interrupted {
+                        reason,
+                        iterations,
+                        total_usage,
+                    });
                 }
             }
+        } else {
+            calls
+        };
+
+        if let Some(exec) = pre_executor.as_mut() {
+            exec.abort_all().await;
+        }
+
+        if let Some(reason) = self
+            .execute_remaining_batches(
+                turn_id,
+                remaining,
+                &mut tool_outcomes,
+                &mut pending_results,
+                events,
+                cancel,
+            )
+            .await
+        {
+            flush_interrupted_tool_closure(&expected_ids, pending_results, messages);
+            return Some(TurnOutcome::Interrupted {
+                reason,
+                iterations,
+                total_usage,
+            });
         }
 
         if let Some(gov) = &self.context_governance
@@ -1159,6 +1222,106 @@ impl AgentLoop {
         None
     }
 
+    async fn drain_pre_spawned_calls(
+        &self,
+        turn_id: &str,
+        calls: Vec<PreparedToolCall>,
+        exec: &mut StreamingToolExecutor,
+        tool_outcomes: &mut Vec<(String, bool)>,
+        pending_results: &mut Vec<(String, String, String, bool)>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<PreparedToolCall>, String> {
+        let mut remaining = Vec::new();
+        let mut iter = calls.into_iter();
+        while let Some(call) = iter.next() {
+            if !exec.has_pre_spawned(&call.id) {
+                remaining.push(call);
+                remaining.extend(iter);
+                break;
+            }
+            if cancel.is_cancelled() {
+                return Err("cancelled before streamed tool completion".into());
+            }
+            let Some(outcome) = exec.take_and_await(&call.id).await else {
+                remaining.push(call);
+                remaining.extend(iter);
+                break;
+            };
+            self.record_single_outcome(turn_id, outcome, tool_outcomes, pending_results)
+                .await?;
+        }
+        Ok(remaining)
+    }
+
+    async fn execute_remaining_batches(
+        &self,
+        turn_id: &str,
+        calls: Vec<PreparedToolCall>,
+        tool_outcomes: &mut Vec<(String, bool)>,
+        pending_results: &mut Vec<(String, String, String, bool)>,
+        events: Option<&EventSink>,
+        cancel: &CancellationToken,
+    ) -> Option<String> {
+        for batch in partition_tool_batches(calls, &self.registry) {
+            if cancel.is_cancelled() {
+                return Some("cancelled before tool batch".into());
+            }
+            match batch {
+                ToolBatch::Parallel(group) => {
+                    let futures = group
+                        .into_iter()
+                        .map(|call| self.run_single_tool(turn_id, call, events, cancel));
+                    for outcome in join_all(futures).await {
+                        if let Err(reason) = self
+                            .record_single_outcome(turn_id, outcome, tool_outcomes, pending_results)
+                            .await
+                        {
+                            return Some(reason);
+                        }
+                    }
+                }
+                ToolBatch::Sequential(call) => {
+                    let outcome = self.run_single_tool(turn_id, call, events, cancel).await;
+                    if let Err(reason) = self
+                        .record_single_outcome(turn_id, outcome, tool_outcomes, pending_results)
+                        .await
+                    {
+                        return Some(reason);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    async fn record_single_outcome(
+        &self,
+        turn_id: &str,
+        outcome: SingleToolOutcome,
+        tool_outcomes: &mut Vec<(String, bool)>,
+        pending_results: &mut Vec<(String, String, String, bool)>,
+    ) -> Result<(), String> {
+        match outcome {
+            SingleToolOutcome::Completed {
+                call_id,
+                name,
+                output,
+            } => {
+                tool_outcomes.push((name.clone(), output.is_error));
+                let content = match &self.context_governance {
+                    Some(gov) => {
+                        gov.maybe_spill(turn_id, &call_id, &name, output.content)
+                            .await
+                    }
+                    None => output.content,
+                };
+                pending_results.push((call_id, name, content, output.is_error));
+                Ok(())
+            }
+            SingleToolOutcome::ShortCircuit(reason) => Err(reason),
+        }
+    }
+
     async fn run_single_tool(
         &self,
         turn_id: &str,
@@ -1166,119 +1329,7 @@ impl AgentLoop {
         events: Option<&EventSink>,
         cancel: &CancellationToken,
     ) -> SingleToolOutcome {
-        if let Some(pre_error) = call.malformed_error {
-            let output = ToolOutput::error(pre_error);
-            return self.complete_tool_call(call.id, call.name, output, events);
-        }
-
-        let mut args = call.arguments;
-        let before = self
-            .hooks
-            .dispatch(&HookEvent {
-                phase: HookPhase::BeforeToolUse,
-                turn_id: turn_id.to_string(),
-                tool_name: Some(call.name.clone()),
-                payload: args.clone(),
-            })
-            .await;
-
-        match before {
-            HookDecision::PassThrough | HookDecision::Allow => {}
-            HookDecision::Modify(updated_args) => args = updated_args,
-            HookDecision::Deny(reason) => {
-                let output = ToolOutput::error(format!("Tool call denied: {reason}"));
-                return self.complete_tool_call(call.id, call.name, output, events);
-            }
-            HookDecision::ShortCircuit(text) => return SingleToolOutcome::ShortCircuit(text),
-        }
-
-        emit(
-            events,
-            AgentEvent::ToolCallStarted {
-                call_id: call.id.clone(),
-                name: call.name.clone(),
-                arguments: args.clone(),
-            },
-        );
-
-        let args_snapshot = args.clone();
-        let tool: Option<Arc<dyn Tool>> = self.registry.get(&call.name);
-        let mut output = match tool {
-            Some(tool) => {
-                let ctx = ToolContext {
-                    turn_id: turn_id.to_string(),
-                    call_id: call.id.clone(),
-                    cancel: cancel.clone(),
-                };
-                tool.execute(args, &ctx).await
-            }
-            None => ToolOutput::error(format!("Unknown tool `{}`", call.name)),
-        };
-
-        let after = self
-            .hooks
-            .dispatch(&HookEvent {
-                phase: HookPhase::AfterToolUse,
-                turn_id: turn_id.to_string(),
-                tool_name: Some(call.name.clone()),
-                payload: json!({
-                    "call_id": call.id,
-                    "arguments": args_snapshot,
-                    "content": output.content,
-                    "is_error": output.is_error,
-                }),
-            })
-            .await;
-
-        match after {
-            HookDecision::PassThrough | HookDecision::Allow => {}
-            HookDecision::Modify(updated) => {
-                if updated.get("preventContinuation").and_then(Value::as_bool) == Some(true) {
-                    let reason = updated
-                        .get("stopReason")
-                        .or_else(|| updated.get("reason"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("stopped by post-tool hook")
-                        .to_string();
-                    return SingleToolOutcome::ShortCircuit(reason);
-                }
-                if let Some(content) = updated.get("content").and_then(Value::as_str) {
-                    output.content = content.to_string();
-                }
-                if let Some(is_error) = updated.get("is_error").and_then(Value::as_bool) {
-                    output.is_error = is_error;
-                }
-            }
-            HookDecision::Deny(reason) => {
-                output = ToolOutput::error(format!("Tool output rejected by hook: {reason}"));
-            }
-            HookDecision::ShortCircuit(text) => return SingleToolOutcome::ShortCircuit(text),
-        }
-
-        self.complete_tool_call(call.id, call.name, output, events)
-    }
-
-    fn complete_tool_call(
-        &self,
-        call_id: String,
-        name: String,
-        output: ToolOutput,
-        events: Option<&EventSink>,
-    ) -> SingleToolOutcome {
-        emit(
-            events,
-            AgentEvent::ToolCallFinished {
-                call_id: call_id.clone(),
-                name: name.clone(),
-                is_error: output.is_error,
-                output_preview: truncate_preview(&output.content, self.config.output_preview_chars),
-            },
-        );
-        SingleToolOutcome::Completed {
-            call_id,
-            name,
-            output,
-        }
+        execute_single_tool(&self.tool_exec_env(), turn_id, call, events, cancel).await
     }
 
     /// Dispatch `AfterTurn` (`Stop`) hook on completion; returns `true` if the hook
@@ -1427,11 +1478,18 @@ struct ModelTurn {
     text: String,
     tool_calls: Vec<RawToolCall>,
     finish_reason: Option<FinishReason>,
+    streaming_executor: Option<StreamingToolExecutor>,
 }
 
 impl ModelTurn {
     fn is_empty(&self) -> bool {
         self.text.is_empty() && self.thinking.is_empty() && self.thinking_signature.is_none()
+    }
+
+    async fn abort_pre_executed(&mut self) {
+        if let Some(exec) = self.streaming_executor.as_mut() {
+            exec.abort_all().await;
+        }
     }
 
     fn into_text_assistant_message(self, family: ProviderFamily) -> Message {
@@ -1453,11 +1511,31 @@ impl ModelTurn {
     }
 }
 
-struct PreparedToolCall {
-    id: String,
-    name: String,
-    arguments: Value,
-    malformed_error: Option<String>,
+enum ToolBatch {
+    Parallel(Vec<PreparedToolCall>),
+    Sequential(PreparedToolCall),
+}
+
+fn flush_interrupted_tool_closure(
+    expected_ids: &[String],
+    pending_results: Vec<(String, String, String, bool)>,
+    messages: &mut Vec<Message>,
+) {
+    let mut by_id: HashMap<String, (String, bool)> = pending_results
+        .into_iter()
+        .map(|(id, _name, content, is_error)| (id, (content, is_error)))
+        .collect();
+    for id in expected_ids {
+        if let Some((content, is_error)) = by_id.remove(id) {
+            messages.push(Message::tool_result(id.clone(), content, is_error));
+        } else {
+            messages.push(Message::tool_result(
+                id.clone(),
+                "Tool execution interrupted before completion.",
+                true,
+            ));
+        }
+    }
 }
 
 fn record_tool_circuit_breaker(
@@ -1497,20 +1575,6 @@ fn record_tool_circuit_breaker(
             messages.push(Message::user(guidance));
         }
     }
-}
-
-enum ToolBatch {
-    Parallel(Vec<PreparedToolCall>),
-    Sequential(PreparedToolCall),
-}
-
-enum SingleToolOutcome {
-    Completed {
-        call_id: String,
-        name: String,
-        output: ToolOutput,
-    },
-    ShortCircuit(String),
 }
 
 fn prepare_tool_calls(
@@ -1644,22 +1708,6 @@ fn handle_turn_level_decision(
     }
 }
 
-fn emit(events: Option<&EventSink>, event: AgentEvent) {
-    if let Some(tx) = events {
-        let _ = tx.send(event);
-    }
-}
-
-fn truncate_preview(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let preview: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{preview}...")
-    } else {
-        preview
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1669,7 +1717,7 @@ mod tests {
     use orangeagent_ai::{ProviderFamily, VcrInteraction, VcrItem, VcrProvider};
     use tokio::sync::mpsc;
 
-    use crate::{AgentHook, ConcurrencyMode};
+    use crate::{AgentHook, ConcurrencyMode, Tool, ToolContext, ToolOutput};
 
     use super::*;
 
@@ -4101,6 +4149,700 @@ mod tests {
         assert_eq!(
             recorded[2], "cargo build",
             "sequential mutation must run only after parallel group completes"
+        );
+    }
+
+    type TimedStreamBatch = Vec<(Duration, Result<StreamEvent, AiError>)>;
+
+    struct TimedSlowStreamProvider {
+        responses: Mutex<VecDeque<TimedStreamBatch>>,
+        on_first_done: Option<Arc<std::sync::atomic::AtomicBool>>,
+    }
+
+    impl TimedSlowStreamProvider {
+        fn new(responses: Vec<TimedStreamBatch>) -> Self {
+            Self {
+                responses: Mutex::new(responses.into()),
+                on_first_done: None,
+            }
+        }
+
+        fn with_done_flag(mut self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
+            self.on_first_done = Some(flag);
+            self
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for TimedSlowStreamProvider {
+        fn family(&self) -> ProviderFamily {
+            ProviderFamily::Anthropic
+        }
+
+        async fn stream(
+            &self,
+            _req: ProviderRequest,
+            cancel: CancellationToken,
+        ) -> Result<orangeagent_ai::EventStream, AiError> {
+            let items = self
+                .responses
+                .lock()
+                .expect("responses lock")
+                .pop_front()
+                .expect("timed stream provider exhausted");
+            let done_flag = self.on_first_done.clone();
+            let stream = futures::stream::unfold(
+                (VecDeque::from(items), cancel, false, done_flag),
+                |(mut queue, cancel, ended, done_flag)| async move {
+                    if ended {
+                        return None;
+                    }
+                    if cancel.is_cancelled() {
+                        return Some((Err(AiError::Cancelled), (queue, cancel, true, done_flag)));
+                    }
+                    let (delay, item) = queue.pop_front()?;
+                    if !delay.is_zero() {
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => {
+                                return Some((Err(AiError::Cancelled), (queue, cancel, true, done_flag)));
+                            }
+                            () = tokio::time::sleep(delay) => {}
+                        }
+                    }
+                    if matches!(item, Ok(StreamEvent::Done { .. }))
+                        && let Some(flag) = &done_flag
+                    {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                    Some((item, (queue, cancel, false, done_flag)))
+                },
+            );
+            Ok(Box::pin(stream))
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn step35_streaming_executor_overlaps_slow_stream_with_slow_readonly_tools() {
+        struct SlowReadTool {
+            started_before_stream_done: Arc<AtomicUsize>,
+            stream_done: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        #[async_trait]
+        impl Tool for SlowReadTool {
+            fn name(&self) -> &str {
+                "slow_read"
+            }
+
+            fn description(&self) -> &str {
+                "slow read tool"
+            }
+
+            fn parameters_schema(&self) -> Value {
+                json!({ "type": "object" })
+            }
+
+            fn concurrency_mode(&self) -> ConcurrencyMode {
+                ConcurrencyMode::ReadOnlyParallel
+            }
+
+            async fn execute(&self, args: Value, _ctx: &ToolContext) -> ToolOutput {
+                if !self.stream_done.load(Ordering::SeqCst) {
+                    self.started_before_stream_done
+                        .fetch_add(1, Ordering::SeqCst);
+                }
+                let delay_ms = args.get("ms").and_then(Value::as_u64).unwrap_or(100);
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let id = args.get("id").and_then(Value::as_u64).unwrap_or(0);
+                ToolOutput::ok(format!("result-{id}"))
+            }
+        }
+
+        let stream_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started_before_done = Arc::new(AtomicUsize::new(0));
+
+        // Stream emits two slow read calls separated by 180ms SSE generation delays:
+        // - call 0 (`180ms` execution) starts as soon as its args finish at t=0ms
+        // - call 1 (`40ms` execution, finishes BEFORE call 0!) starts at t=180ms
+        // - `Done` arrives after another 180ms (t=360ms).
+        // Serial (stream 360ms + tool0 180ms + tool1 40ms) = 580ms;
+        // Post-stream join_all (360ms + 180ms) = 540ms;
+        // StreamingToolExecutor overlap completes in ~400ms (since call 0 finished at t=180ms
+        // and call 1 finished at t=220ms before Done at t=360ms!).
+        let provider: Arc<dyn LlmProvider> = Arc::new(
+            TimedSlowStreamProvider::new(vec![
+                vec![
+                    (
+                        Duration::ZERO,
+                        Ok(StreamEvent::ToolCallStart {
+                            index: 0,
+                            id: "c0".into(),
+                            name: "slow_read".into(),
+                        }),
+                    ),
+                    (
+                        Duration::ZERO,
+                        Ok(StreamEvent::ToolCallArgsDelta {
+                            index: 0,
+                            json_fragment: json!({ "id": 0, "ms": 180 }).to_string(),
+                        }),
+                    ),
+                    (
+                        Duration::from_millis(180),
+                        Ok(StreamEvent::ToolCallStart {
+                            index: 1,
+                            id: "c1".into(),
+                            name: "slow_read".into(),
+                        }),
+                    ),
+                    (
+                        Duration::ZERO,
+                        Ok(StreamEvent::ToolCallArgsDelta {
+                            index: 1,
+                            json_fragment: json!({ "id": 1, "ms": 40 }).to_string(),
+                        }),
+                    ),
+                    (
+                        Duration::from_millis(180),
+                        Ok(StreamEvent::Done {
+                            reason: FinishReason::ToolCalls,
+                        }),
+                    ),
+                ],
+                vec![
+                    (
+                        Duration::ZERO,
+                        Ok(StreamEvent::TextDelta {
+                            text: "all done".into(),
+                        }),
+                    ),
+                    (
+                        Duration::ZERO,
+                        Ok(StreamEvent::Done {
+                            reason: FinishReason::Stop,
+                        }),
+                    ),
+                ],
+            ])
+            .with_done_flag(Arc::clone(&stream_done)),
+        );
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(SlowReadTool {
+            started_before_stream_done: Arc::clone(&started_before_done),
+            stream_done: Arc::clone(&stream_done),
+        }));
+
+        let agent = AgentLoop::new(
+            provider,
+            registry,
+            CompositeHook::new(),
+            LoopConfig::new("claude-sonnet-4-6"),
+        );
+
+        let start = Instant::now();
+        let mut messages = vec![Message::user("run two slow reads")];
+        let outcome = agent
+            .run_turn(
+                "turn_step35_overlap",
+                &mut messages,
+                &SteerQueue::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+        let elapsed = start.elapsed();
+
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        assert_eq!(
+            started_before_done.load(Ordering::SeqCst),
+            2,
+            "both concurrency-safe tool calls must start mid-stream before Done"
+        );
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "expected streaming overlap (<450ms vs 540ms post-stream / 580ms serial), got {elapsed:?}"
+        );
+
+        // Results must stay in exact original [c0, c1] order despite c1 finishing faster than c0.
+        let tool_results: Vec<(String, String)> = messages
+            .iter()
+            .filter(|m| m.role == orangeagent_ai::Role::Tool)
+            .flat_map(|m| m.content.iter())
+            .filter_map(|b| match b {
+                ContentBlock::ToolResult {
+                    tool_call_id,
+                    content,
+                    ..
+                } => Some((tool_call_id.clone(), content.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tool_results,
+            vec![
+                ("c0".to_string(), "result-0".to_string()),
+                ("c1".to_string(), "result-1".to_string()),
+            ]
+        );
+        assert_eq!(
+            orangeagent_context::validate_tool_call_closure(&messages),
+            Ok(())
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn step35_streaming_executor_aborts_inflight_tasks_on_midstream_cancel_with_zero_orphans()
+    {
+        struct TrackedSlowTool {
+            started: Arc<AtomicUsize>,
+            in_flight: Arc<AtomicUsize>,
+            cleaned_up: Arc<AtomicUsize>,
+        }
+
+        struct Guard {
+            in_flight: Arc<AtomicUsize>,
+            cleaned_up: Arc<AtomicUsize>,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                self.cleaned_up.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        #[async_trait]
+        impl Tool for TrackedSlowTool {
+            fn name(&self) -> &str {
+                "tracked_slow"
+            }
+
+            fn description(&self) -> &str {
+                "tracked slow tool"
+            }
+
+            fn parameters_schema(&self) -> Value {
+                json!({ "type": "object" })
+            }
+
+            fn concurrency_mode(&self) -> ConcurrencyMode {
+                ConcurrencyMode::ReadOnlyParallel
+            }
+
+            async fn execute(&self, _args: Value, ctx: &ToolContext) -> ToolOutput {
+                self.started.fetch_add(1, Ordering::SeqCst);
+                self.in_flight.fetch_add(1, Ordering::SeqCst);
+                let _guard = Guard {
+                    in_flight: Arc::clone(&self.in_flight),
+                    cleaned_up: Arc::clone(&self.cleaned_up),
+                };
+                tokio::select! {
+                    () = ctx.cancel.cancelled() => ToolOutput::error("cancelled"),
+                    () = tokio::time::sleep(Duration::from_secs(5)) => ToolOutput::ok("finished"),
+                }
+            }
+        }
+
+        let started = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let cleaned_up = Arc::new(AtomicUsize::new(0));
+
+        let provider: Arc<dyn LlmProvider> = Arc::new(TimedSlowStreamProvider::new(vec![vec![
+            (
+                Duration::ZERO,
+                Ok(StreamEvent::ToolCallStart {
+                    index: 0,
+                    id: "c_cancel".into(),
+                    name: "tracked_slow".into(),
+                }),
+            ),
+            (
+                Duration::ZERO,
+                Ok(StreamEvent::ToolCallArgsDelta {
+                    index: 0,
+                    json_fragment: json!({ "k": 1 }).to_string(),
+                }),
+            ),
+            (
+                Duration::from_secs(5),
+                Ok(StreamEvent::Done {
+                    reason: FinishReason::Stop,
+                }),
+            ),
+        ]]));
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(TrackedSlowTool {
+            started: Arc::clone(&started),
+            in_flight: Arc::clone(&in_flight),
+            cleaned_up: Arc::clone(&cleaned_up),
+        }));
+
+        let agent = AgentLoop::new(
+            provider,
+            registry,
+            CompositeHook::new(),
+            LoopConfig::new("claude-sonnet-4-6"),
+        );
+
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        let started_probe = Arc::clone(&started);
+        tokio::spawn(async move {
+            for _ in 0..50 {
+                if started_probe.load(Ordering::SeqCst) > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            cancel_trigger.cancel();
+        });
+
+        let start = Instant::now();
+        let mut messages = vec![Message::user("cancel mid stream")];
+        let outcome = agent
+            .run_turn(
+                "turn_step35_cancel",
+                &mut messages,
+                &SteerQueue::new(),
+                None,
+                cancel,
+            )
+            .await;
+
+        assert!(matches!(outcome, TurnOutcome::Interrupted { .. }));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            1,
+            "tool must have started mid-stream"
+        );
+        assert_eq!(
+            in_flight.load(Ordering::SeqCst),
+            0,
+            "no leaked in-flight task"
+        );
+        assert_eq!(
+            cleaned_up.load(Ordering::SeqCst),
+            1,
+            "aborted task must clean up"
+        );
+        assert_eq!(
+            orangeagent_context::validate_tool_call_closure(&messages),
+            Ok(()),
+            "must leave zero orphaned or unanswered tool_call_id"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines, clippy::items_after_statements)]
+    async fn step35_streaming_executor_respects_sequential_barrier_and_error_retry_cleanup() {
+        // Part A: barrier `[read0, write1, read2]` — read2 must NOT start before write1 finishes.
+        let order = Arc::new(Mutex::new(Vec::new()));
+
+        struct BarrierRead {
+            order: Arc<Mutex<Vec<String>>>,
+        }
+        #[async_trait]
+        impl Tool for BarrierRead {
+            fn name(&self) -> &str {
+                "b_read"
+            }
+            fn description(&self) -> &str {
+                "read"
+            }
+            fn parameters_schema(&self) -> Value {
+                json!({ "type": "object" })
+            }
+            fn concurrency_mode(&self) -> ConcurrencyMode {
+                ConcurrencyMode::ReadOnlyParallel
+            }
+            async fn execute(&self, args: Value, _ctx: &ToolContext) -> ToolOutput {
+                let tag = args.get("tag").and_then(Value::as_str).unwrap_or("r");
+                self.order
+                    .lock()
+                    .expect("lock")
+                    .push(format!("start:{tag}"));
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                self.order.lock().expect("lock").push(format!("end:{tag}"));
+                ToolOutput::ok(tag)
+            }
+        }
+
+        struct BarrierWrite {
+            order: Arc<Mutex<Vec<String>>>,
+        }
+        #[async_trait]
+        impl Tool for BarrierWrite {
+            fn name(&self) -> &str {
+                "b_write"
+            }
+            fn description(&self) -> &str {
+                "write"
+            }
+            fn parameters_schema(&self) -> Value {
+                json!({ "type": "object" })
+            }
+            async fn execute(&self, _args: Value, _ctx: &ToolContext) -> ToolOutput {
+                self.order.lock().expect("lock").push("start:w".into());
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                self.order.lock().expect("lock").push("end:w".into());
+                ToolOutput::ok("wrote")
+            }
+        }
+
+        let provider: Arc<dyn LlmProvider> = Arc::new(TimedSlowStreamProvider::new(vec![
+            vec![
+                (
+                    Duration::ZERO,
+                    Ok(StreamEvent::ToolCallStart {
+                        index: 0,
+                        id: "b0".into(),
+                        name: "b_read".into(),
+                    }),
+                ),
+                (
+                    Duration::ZERO,
+                    Ok(StreamEvent::ToolCallArgsDelta {
+                        index: 0,
+                        json_fragment: json!({ "tag": "r0" }).to_string(),
+                    }),
+                ),
+                (
+                    Duration::from_millis(20),
+                    Ok(StreamEvent::ToolCallStart {
+                        index: 1,
+                        id: "b1".into(),
+                        name: "b_write".into(),
+                    }),
+                ),
+                (
+                    Duration::ZERO,
+                    Ok(StreamEvent::ToolCallArgsDelta {
+                        index: 1,
+                        json_fragment: json!({}).to_string(),
+                    }),
+                ),
+                (
+                    Duration::from_millis(40),
+                    Ok(StreamEvent::ToolCallStart {
+                        index: 2,
+                        id: "b2".into(),
+                        name: "b_read".into(),
+                    }),
+                ),
+                (
+                    Duration::ZERO,
+                    Ok(StreamEvent::ToolCallArgsDelta {
+                        index: 2,
+                        json_fragment: json!({ "tag": "r2" }).to_string(),
+                    }),
+                ),
+                (
+                    Duration::from_millis(20),
+                    Ok(StreamEvent::Done {
+                        reason: FinishReason::ToolCalls,
+                    }),
+                ),
+            ],
+            vec![
+                (
+                    Duration::ZERO,
+                    Ok(StreamEvent::TextDelta { text: "ok".into() }),
+                ),
+                (
+                    Duration::ZERO,
+                    Ok(StreamEvent::Done {
+                        reason: FinishReason::Stop,
+                    }),
+                ),
+            ],
+        ]));
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(BarrierRead {
+            order: Arc::clone(&order),
+        }));
+        registry.register(Arc::new(BarrierWrite {
+            order: Arc::clone(&order),
+        }));
+
+        let agent = AgentLoop::new(
+            provider,
+            registry,
+            CompositeHook::new(),
+            LoopConfig::new("claude-sonnet-4-6"),
+        );
+        let mut messages = vec![Message::user("barrier test")];
+        let outcome = agent
+            .run_turn(
+                "turn_step35_barrier",
+                &mut messages,
+                &SteerQueue::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        let events = order.lock().expect("lock").clone();
+        assert_eq!(
+            events,
+            vec![
+                "start:r0", "end:r0", "start:w", "end:w", "start:r2", "end:r2"
+            ]
+        );
+        assert_eq!(
+            orangeagent_context::validate_tool_call_closure(&messages),
+            Ok(())
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn step35_streaming_executor_cleans_up_prestarted_tasks_on_midstream_error_retry() {
+        struct CountingTool {
+            executions: Arc<AtomicUsize>,
+            in_flight: Arc<AtomicUsize>,
+        }
+        struct DropTracker(Arc<AtomicUsize>);
+        impl Drop for DropTracker {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        #[async_trait]
+        impl Tool for CountingTool {
+            fn name(&self) -> &str {
+                "count_read"
+            }
+            fn description(&self) -> &str {
+                "count read"
+            }
+            fn parameters_schema(&self) -> Value {
+                json!({ "type": "object" })
+            }
+            fn concurrency_mode(&self) -> ConcurrencyMode {
+                ConcurrencyMode::ReadOnlyParallel
+            }
+            async fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+                self.executions.fetch_add(1, Ordering::SeqCst);
+                self.in_flight.fetch_add(1, Ordering::SeqCst);
+                let _guard = DropTracker(Arc::clone(&self.in_flight));
+                let delay = args.get("ms").and_then(Value::as_u64).unwrap_or(5);
+                tokio::select! {
+                    () = ctx.cancel.cancelled() => ToolOutput::error("cancelled"),
+                    () = tokio::time::sleep(Duration::from_millis(delay)) => {
+                        ToolOutput::ok(format!("ok-{}", args.get("attempt").and_then(Value::as_u64).unwrap_or(0)))
+                    }
+                }
+            }
+        }
+
+        let executions = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let provider: Arc<dyn LlmProvider> = Arc::new(TimedSlowStreamProvider::new(vec![
+            vec![
+                (
+                    Duration::ZERO,
+                    Ok(StreamEvent::ToolCallStart {
+                        index: 0,
+                        id: "r_fail".into(),
+                        name: "count_read".into(),
+                    }),
+                ),
+                (
+                    Duration::ZERO,
+                    Ok(StreamEvent::ToolCallArgsDelta {
+                        index: 0,
+                        json_fragment: json!({ "attempt": 1, "ms": 2000 }).to_string(),
+                    }),
+                ),
+                (
+                    Duration::from_millis(30),
+                    Err(AiError::Http {
+                        status: 503,
+                        message: "transient stream cut".into(),
+                        retry_after_ms: None,
+                    }),
+                ),
+            ],
+            vec![
+                (
+                    Duration::ZERO,
+                    Ok(StreamEvent::ToolCallStart {
+                        index: 0,
+                        id: "r_ok".into(),
+                        name: "count_read".into(),
+                    }),
+                ),
+                (
+                    Duration::ZERO,
+                    Ok(StreamEvent::ToolCallArgsDelta {
+                        index: 0,
+                        json_fragment: json!({ "attempt": 2, "ms": 5 }).to_string(),
+                    }),
+                ),
+                (
+                    Duration::ZERO,
+                    Ok(StreamEvent::Done {
+                        reason: FinishReason::ToolCalls,
+                    }),
+                ),
+            ],
+            vec![
+                (
+                    Duration::ZERO,
+                    Ok(StreamEvent::TextDelta {
+                        text: "recovered cleanly".into(),
+                    }),
+                ),
+                (
+                    Duration::ZERO,
+                    Ok(StreamEvent::Done {
+                        reason: FinishReason::Stop,
+                    }),
+                ),
+            ],
+        ]));
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(CountingTool {
+            executions: Arc::clone(&executions),
+            in_flight: Arc::clone(&in_flight),
+        }));
+
+        let cfg = LoopConfig::new("claude-sonnet-4-6").with_recovery(fast_recovery_config());
+        let agent = AgentLoop::new(provider, registry, CompositeHook::new(), cfg);
+        let mut messages = vec![Message::user("recover from midstream cut")];
+        let outcome = agent
+            .run_turn(
+                "turn_step35_retry_cleanup",
+                &mut messages,
+                &SteerQueue::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        assert_eq!(executions.load(Ordering::SeqCst), 2);
+        assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+        let tool_ids: Vec<String> = messages
+            .iter()
+            .filter(|m| m.role == orangeagent_ai::Role::Tool)
+            .flat_map(|m| m.content.iter())
+            .filter_map(|b| match b {
+                ContentBlock::ToolResult { tool_call_id, .. } => Some(tool_call_id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tool_ids, vec!["r_ok".to_string()]);
+        assert_eq!(
+            orangeagent_context::validate_tool_call_closure(&messages),
+            Ok(())
         );
     }
 }
