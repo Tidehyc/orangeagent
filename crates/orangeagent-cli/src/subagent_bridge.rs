@@ -1,8 +1,40 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
-use orangeagent_harness::{BackgroundSubagentReport, BackgroundSubagentSink};
+use orangeagent_core::{AgentHook, CompositeHook};
+use orangeagent_harness::{
+    BackgroundSubagentReport, BackgroundSubagentSink, ExternalHooksRunner, SubagentHooksFactory,
+};
+use orangeagent_sandbox::ApprovalBroker;
 use orangeagent_spine::{BusyPolicy, Origin, OriginPools, SpineScheduler, TurnRequest};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+use crate::approval_hook::ApprovalGuardHook;
+
+/// Build a [`SubagentHooksFactory`] that bubbles child write/exec approval requests
+/// (`write`, `edit`, `bash`) to the parent session's [`ApprovalBroker`], alongside any
+/// configured [`ExternalHooksRunner`].
+pub fn build_approval_hooks_factory(
+    session_id: impl Into<String>,
+    approval_broker: ApprovalBroker,
+    external_hooks: Option<Arc<ExternalHooksRunner>>,
+) -> SubagentHooksFactory {
+    let session_id = session_id.into();
+    Arc::new(move |ws_root, child_cancel| {
+        let mut sub_hooks = CompositeHook::new();
+        if let Some(ext) = &external_hooks {
+            sub_hooks.push(Arc::clone(ext) as Arc<dyn AgentHook>);
+        }
+        sub_hooks.push(Arc::new(ApprovalGuardHook::new(
+            session_id.clone(),
+            ws_root.to_path_buf(),
+            approval_broker.clone(),
+            child_cancel,
+        )));
+        sub_hooks
+    })
+}
 
 /// Production [`BackgroundSubagentSink`] bridging `orangeagent-harness` background subagents
 /// into `orangeagent-spine`:
@@ -264,5 +296,105 @@ mod tests {
         }
 
         let _ = scheduler.shutdown(Some(Duration::from_secs(1))).await;
+    }
+
+    struct ForkBashMockProvider {
+        step: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ForkBashMockProvider {
+        fn new() -> Self {
+            Self {
+                step: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for ForkBashMockProvider {
+        fn family(&self) -> ProviderFamily {
+            ProviderFamily::OpenAiChat
+        }
+
+        async fn stream(
+            &self,
+            _req: ProviderRequest,
+            cancel: CancellationToken,
+        ) -> Result<EventStream, AiError> {
+            let idx = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let events = if idx == 0 {
+                vec![
+                    Ok(StreamEvent::ToolCallStart {
+                        index: 0,
+                        id: "call_bash_fork".to_owned(),
+                        name: "bash".to_owned(),
+                    }),
+                    Ok(StreamEvent::ToolCallArgsDelta {
+                        index: 0,
+                        json_fragment: json!({ "command": "git push --force origin main" })
+                            .to_string(),
+                    }),
+                    Ok(StreamEvent::Done {
+                        reason: FinishReason::ToolCalls,
+                    }),
+                ]
+            } else {
+                vec![
+                    Ok(StreamEvent::TextDelta {
+                        text: "fork done".to_owned(),
+                    }),
+                    Ok(StreamEvent::Done {
+                        reason: FinishReason::Stop,
+                    }),
+                ]
+            };
+            Ok(stream_from_events(events, cancel))
+        }
+    }
+
+    #[tokio::test]
+    async fn fork_mode_bubbles_write_approval_to_parent_terminal_broker() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = WorkspaceContext::new(dir.path()).expect("ws");
+        let (broker, mut pending_rx) = orangeagent_sandbox::ApprovalBroker::channel();
+        let hooks_factory = build_approval_hooks_factory("parent-sess", broker, None);
+
+        let provider = Arc::new(ForkBashMockProvider::new());
+        let profile =
+            RoleModelProfile::single(ModelTarget::new(ProviderFamily::OpenAiChat, "main-model"));
+        let subagent = SubagentTool::new(
+            SubagentRuntimeConfig::new(ws, provider, profile)
+                .with_write_hooks_factory(hooks_factory),
+        );
+
+        let responder = tokio::spawn(async move {
+            let pending = tokio::time::timeout(Duration::from_secs(2), pending_rx.recv())
+                .await
+                .expect("approval timeout")
+                .expect("approval request");
+            let summary = pending.request.summary.clone();
+            let _ = pending.respond(orangeagent_sandbox::ApprovalDecision::Deny {
+                reason: "denied by parent terminal".to_owned(),
+            });
+            summary
+        });
+
+        let out = subagent
+            .execute(
+                json!({ "mode": "fork", "task": "push branch" }),
+                &ToolContext {
+                    turn_id: "t-fork".into(),
+                    call_id: "c-fork".into(),
+                    cancel: CancellationToken::new(),
+                },
+            )
+            .await;
+
+        assert!(!out.is_error, "subagent turn completes after hook denial");
+        let bubbled_summary = responder.await.expect("responder join");
+        assert!(
+            bubbled_summary.contains("git push"),
+            "expected parent terminal broker to receive bash approval, got: {bubbled_summary}"
+        );
     }
 }

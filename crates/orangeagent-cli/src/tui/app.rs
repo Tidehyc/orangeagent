@@ -17,9 +17,8 @@ use orangeagent_harness::{
     AskUserBroker, AskUserId, AskUserRequest, AskUserTool, BackgroundSubagentReport,
     BackgroundSubagentSink, CompactTool, DEFAULT_MCP_LAZY_THRESHOLD, ExternalHooksRunner,
     LspDiagnosticsHook, LspManager, McpClientManager, PendingQuestion, QuestionOption,
-    SubagentHooksFactory, SubagentRuntimeConfig, SubagentTool, WorkspaceContext,
-    WorkspaceExtensions, WorktreeManager, register_agent_tools, register_core_tools_with_runtime,
-    register_mcp_tools,
+    SubagentRuntimeConfig, SubagentTool, WorkspaceContext, WorkspaceExtensions, WorktreeManager,
+    register_agent_tools, register_core_tools_with_runtime, register_mcp_tools,
 };
 use orangeagent_sandbox::{
     ApprovalBroker, ApprovalDecision, ApprovalId, ApprovalRequest, OsSandbox, PendingApproval,
@@ -687,20 +686,12 @@ fn spawn_turn_task(
 
         let hook_session = session_id.clone();
         let hook_broker = broker.clone();
-        let sub_ext_hooks = external_hooks.clone();
-        let hooks_factory: SubagentHooksFactory = Arc::new(move |ws_root, child_cancel| {
-            let mut sub_hooks = CompositeHook::new();
-            if let Some(ext) = &sub_ext_hooks {
-                sub_hooks.push(Arc::clone(ext) as Arc<dyn orangeagent_core::AgentHook>);
-            }
-            sub_hooks.push(Arc::new(ApprovalGuardHook::new(
-                hook_session.clone(),
-                ws_root.to_path_buf(),
-                hook_broker.clone(),
-                child_cancel,
-            )));
-            sub_hooks
-        });
+        let hooks_factory = crate::subagent_bridge::build_approval_hooks_factory(
+            hook_session,
+            hook_broker,
+            external_hooks.clone(),
+        );
+        let fork_snapshot = orangeagent_core::ForkSnapshotHandle::new();
 
         let profile = build_role_model_profile(provider_family, &model, explore_model.as_deref());
         let subagent = SubagentTool::new(
@@ -708,7 +699,8 @@ fn spawn_turn_task(
                 .with_worktree_manager(worktree_manager)
                 .with_background_sink(subagent_sink)
                 .with_background_cancel(bg_subagent_cancel)
-                .with_write_hooks_factory(hooks_factory),
+                .with_write_hooks_factory(hooks_factory)
+                .with_fork_snapshot(fork_snapshot.clone()),
         );
         let ask_user = AskUserTool::new(ask_broker);
         register_agent_tools(&mut registry, subagent, ask_user);
@@ -736,7 +728,8 @@ fn spawn_turn_task(
         config.max_iterations = max_iterations;
 
         let agent = AgentLoop::new(provider, registry, hooks, config)
-            .with_context_governance(context_governance.clone());
+            .with_context_governance(context_governance.clone())
+            .with_fork_snapshot(fork_snapshot);
         let turn_id = make_turn_id();
         let outcome = agent
             .run_turn(

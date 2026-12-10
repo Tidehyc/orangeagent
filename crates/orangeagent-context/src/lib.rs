@@ -22,9 +22,10 @@ pub use compaction::{
 };
 pub use error::ContextError;
 pub use prefix::{
-    PrefixCheck, PrefixFingerprint, PrefixGuard, SYSTEM_PROMPT_DYNAMIC_BOUNDARY, SkillSummary,
-    StaticPrefixSpec, SystemPromptParts, attach_dynamic_reminder,
-    compose_system_prompt_with_boundary, detect_volatile_system_prompt, split_system_prompt,
+    ForkPrefixFingerprint, PrefixCheck, PrefixFingerprint, PrefixGuard,
+    SYSTEM_PROMPT_DYNAMIC_BOUNDARY, SkillSummary, StaticPrefixSpec, SystemPromptParts,
+    attach_dynamic_reminder, compose_system_prompt_with_boundary, detect_volatile_system_prompt,
+    split_system_prompt,
 };
 pub use spill::{
     DEFAULT_HEAD_LINES, DEFAULT_MAX_INLINE_BYTES, DEFAULT_MAX_INLINE_LINES, DEFAULT_TAIL_LINES,

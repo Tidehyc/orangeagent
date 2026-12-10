@@ -200,6 +200,7 @@ where
     let mcp_manager = setup_run_mcp(workspace.root(), &data_dir, &mut registry, &mut stderr).await;
 
     let bg_cancel = cancel.child_token();
+    let fork_snapshot = orangeagent_core::ForkSnapshotHandle::new();
     let subagent = build_run_subagent(
         args.provider.family(),
         &args.model,
@@ -209,6 +210,7 @@ where
         &steer,
         bg_cancel.clone(),
         external_hooks.clone(),
+        fork_snapshot.clone(),
     );
     let ask_user = AskUserTool::new(AskUserBroker::non_interactive(
         "orangeagent run is non-interactive",
@@ -258,7 +260,8 @@ where
         hooks.push(Arc::new(LspDiagnosticsHook::new(lsp_mgr)));
     }
     let agent = AgentLoop::new(provider, registry, hooks, config)
-        .with_context_governance(context_gov.clone());
+        .with_context_governance(context_gov.clone())
+        .with_fork_snapshot(fork_snapshot);
 
     let mode = if args.json {
         OutputMode::JsonLines
@@ -378,6 +381,7 @@ fn build_run_subagent(
     steer: &SteerQueue,
     bg_cancel: CancellationToken,
     external_hooks: Option<Arc<orangeagent_harness::ExternalHooksRunner>>,
+    fork_snapshot: orangeagent_core::ForkSnapshotHandle,
 ) -> SubagentTool {
     let profile = build_role_model_profile(family, model, explore_model);
     let wt_manager = Arc::new(WorktreeManager::with_defaults(workspace.root()));
@@ -385,7 +389,8 @@ fn build_run_subagent(
     let mut sub_cfg = SubagentRuntimeConfig::new(workspace.clone(), Arc::clone(provider), profile)
         .with_worktree_manager(wt_manager)
         .with_background_sink(bg_sink)
-        .with_background_cancel(bg_cancel);
+        .with_background_cancel(bg_cancel)
+        .with_fork_snapshot(fork_snapshot);
     if let Some(ext) = external_hooks {
         let factory: SubagentHooksFactory = Arc::new(move |_ws_root, _cancel| {
             let mut ch = CompositeHook::new();

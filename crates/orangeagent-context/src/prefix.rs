@@ -88,6 +88,82 @@ pub struct PrefixFingerprint {
     pub combined_hash: String,
 }
 
+/// Deterministic FNV-1a 64-bit hashes covering all 5 Prompt Cache prefix dimensions
+/// (`system`, `tools`, `model`, `messages`, `thinking`) for Fork-mode subagent alignment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkPrefixFingerprint {
+    pub system_hash: String,
+    pub tools_hash: String,
+    pub model_hash: String,
+    pub messages_hash: String,
+    pub thinking_hash: String,
+    pub combined_hash: String,
+}
+
+impl ForkPrefixFingerprint {
+    /// Compute the 5-item FNV-1a fingerprint over a full [`orangeagent_ai::ProviderRequest`].
+    pub fn from_request(req: &orangeagent_ai::ProviderRequest) -> Self {
+        Self::compute(req.system.as_deref(), &req.tools, &req.model, &req.messages)
+    }
+
+    /// Compute the 5-item FNV-1a fingerprint over the first `prefix_messages` of a child request.
+    pub fn from_request_prefix(
+        req: &orangeagent_ai::ProviderRequest,
+        prefix_messages: usize,
+    ) -> Self {
+        let end = prefix_messages.min(req.messages.len());
+        Self::compute(
+            req.system.as_deref(),
+            &req.tools,
+            &req.model,
+            &req.messages[..end],
+        )
+    }
+
+    /// Compute deterministic FNV-1a 64-bit hashes across `system`, `tools`, `model`,
+    /// `messages`, and `thinking` blocks contained in `messages`.
+    pub fn compute(
+        system: Option<&str>,
+        tools: &[ToolDefinition],
+        model: &str,
+        messages: &[Message],
+    ) -> Self {
+        let system_hash = fnv1a_64_hex(system.unwrap_or("").as_bytes());
+        let tools_json = serde_json::to_string(tools).unwrap_or_default();
+        let tools_hash = fnv1a_64_hex(tools_json.as_bytes());
+        let model_hash = fnv1a_64_hex(model.as_bytes());
+        let messages_json = serde_json::to_string(messages).unwrap_or_default();
+        let messages_hash = fnv1a_64_hex(messages_json.as_bytes());
+        let thinking_blocks: Vec<(&str, Option<&str>, Option<orangeagent_ai::ProviderFamily>)> =
+            messages
+                .iter()
+                .flat_map(|m| m.content.iter())
+                .filter_map(|b| match b {
+                    ContentBlock::Thinking {
+                        text,
+                        signature,
+                        provider,
+                    } => Some((text.as_str(), signature.as_deref(), *provider)),
+                    _ => None,
+                })
+                .collect();
+        let thinking_json = serde_json::to_string(&thinking_blocks).unwrap_or_default();
+        let thinking_hash = fnv1a_64_hex(thinking_json.as_bytes());
+        let combined_hash = fnv1a_64_hex(
+            format!("{system_hash}:{tools_hash}:{model_hash}:{messages_hash}:{thinking_hash}")
+                .as_bytes(),
+        );
+        Self {
+            system_hash,
+            tools_hash,
+            model_hash,
+            messages_hash,
+            thinking_hash,
+            combined_hash,
+        }
+    }
+}
+
 impl PrefixFingerprint {
     pub fn compute(system: Option<&str>, tools: &[ToolDefinition]) -> Self {
         let sys_norm = system

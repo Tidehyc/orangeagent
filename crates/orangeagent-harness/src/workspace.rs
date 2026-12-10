@@ -100,6 +100,50 @@ impl ReadFileTracker {
         self.recorded_hash(canonical_path)
             .is_some_and(|recorded| recorded == fnv1a_64(current_content))
     }
+
+    /// Create an independent snapshot clone of this tracker's read state.
+    ///
+    /// Used by Fork-mode subagents so they inherit all parent file reads without
+    /// mutating the parent's `ReadFileTracker` on subsequent child reads/edits.
+    #[must_use]
+    pub fn snapshot_clone(&self) -> Self {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self {
+            state: Arc::new(Mutex::new(ReadTrackerState {
+                hashes: guard.hashes.clone(),
+                ranges: guard.ranges.clone(),
+            })),
+        }
+    }
+
+    /// Create an independent snapshot clone, remapping paths under `from_root` to `to_root`
+    /// (used when a Fork-mode subagent runs inside an isolated git worktree).
+    #[must_use]
+    pub fn snapshot_clone_remapped(&self, from_root: &Path, to_root: &Path) -> Self {
+        let remap = |p: &PathBuf| -> PathBuf {
+            if let Ok(rel) = p.strip_prefix(from_root) {
+                to_root.join(rel)
+            } else {
+                p.clone()
+            }
+        };
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let hashes = guard.hashes.iter().map(|(k, v)| (remap(k), *v)).collect();
+        let ranges = guard
+            .ranges
+            .iter()
+            .map(|((k, off, lim), v)| ((remap(k), *off, *lim), *v))
+            .collect();
+        Self {
+            state: Arc::new(Mutex::new(ReadTrackerState { hashes, ranges })),
+        }
+    }
 }
 
 /// Shared workspace root and read-state handle injected into all harness tools.
@@ -147,6 +191,13 @@ impl WorkspaceContext {
 
     pub fn read_tracker(&self) -> &ReadFileTracker {
         &self.read_tracker
+    }
+
+    /// Replace the workspace's [`ReadFileTracker`] (used when cloning parent read state for Fork mode).
+    #[must_use]
+    pub fn with_read_tracker(mut self, tracker: ReadFileTracker) -> Self {
+        self.read_tracker = tracker;
+        self
     }
 
     /// Resolve an existing file or directory path, strictly enforcing workspace (or approved

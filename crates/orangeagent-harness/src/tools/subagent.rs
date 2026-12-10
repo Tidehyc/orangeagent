@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use orangeagent_ai::{LlmProvider, Message, ModelRole, RoleModelProfile, TokenUsage};
 use orangeagent_core::{
-    AgentLoop, CompositeHook, ConcurrencyMode, LoopConfig, SteerQueue, Tool, ToolContext,
-    ToolOutput, ToolRegistry, TurnOutcome,
+    AgentLoop, CompositeHook, ConcurrencyMode, ForkSnapshotHandle, LoopConfig, SteerQueue, Tool,
+    ToolContext, ToolOutput, ToolRegistry, TurnOutcome,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -45,6 +45,9 @@ pub enum SubagentMode {
     ReadOnly,
     /// Full core coding tools (`read`, `grep`, `glob`, `write`, `edit`, `bash`) on [`ModelRole::Main`].
     Write,
+    /// Prompt-Cache-aligned fork of the parent loop (`system`/`tools`/`model`/`messages`/`thinking`),
+    /// cloned `read_tracker`, and parent-terminal approval bubbling via `write_hooks_factory`.
+    Fork,
 }
 
 impl SubagentMode {
@@ -52,6 +55,7 @@ impl SubagentMode {
         match self {
             Self::ReadOnly => "read_only",
             Self::Write => "write",
+            Self::Fork => "fork",
         }
     }
 }
@@ -269,6 +273,7 @@ pub struct SubagentRuntimeConfig {
     pub background_sink: Option<Arc<dyn BackgroundSubagentSink>>,
     pub background_cancel: CancellationToken,
     pub write_hooks_factory: Option<SubagentHooksFactory>,
+    pub fork_snapshot: Option<ForkSnapshotHandle>,
     pub default_max_iterations: usize,
     pub default_timeout: Duration,
     pub max_sync_concurrency: usize,
@@ -290,6 +295,7 @@ impl SubagentRuntimeConfig {
             background_sink: None,
             background_cancel: CancellationToken::new(),
             write_hooks_factory: None,
+            fork_snapshot: None,
             default_max_iterations: DEFAULT_SUBAGENT_MAX_ITERATIONS,
             default_timeout: Duration::from_secs(DEFAULT_SUBAGENT_TIMEOUT_SECS),
             max_sync_concurrency: DEFAULT_MAX_SYNC_CONCURRENCY,
@@ -323,6 +329,12 @@ impl SubagentRuntimeConfig {
     #[must_use]
     pub fn with_write_hooks_factory(mut self, factory: SubagentHooksFactory) -> Self {
         self.write_hooks_factory = Some(factory);
+        self
+    }
+
+    #[must_use]
+    pub fn with_fork_snapshot(mut self, handle: ForkSnapshotHandle) -> Self {
+        self.fork_snapshot = Some(handle);
         self
     }
 
@@ -427,8 +439,8 @@ impl Tool for SubagentTool {
                 },
                 "mode": {
                     "type": "string",
-                    "enum": ["read_only", "write"],
-                    "description": "Tool & model tier (`read_only`: read/grep/glob + explore model; `write`: core coding tools + main model). Default: `read_only`."
+                    "enum": ["read_only", "write", "fork"],
+                    "description": "Tool & model tier (`read_only`: read/grep/glob + explore model; `write`: core coding tools + main model; `fork`: inherit parent 5-item Prompt Cache prefix + cloned read_tracker + parent approval hooks). Default: `read_only`."
                 },
                 "isolation": {
                     "type": "string",
@@ -472,7 +484,7 @@ impl Tool for SubagentTool {
         }
 
         let isolation = parsed.isolation.unwrap_or(match parsed.mode {
-            SubagentMode::ReadOnly => SubagentIsolation::None,
+            SubagentMode::ReadOnly | SubagentMode::Fork => SubagentIsolation::None,
             SubagentMode::Write => SubagentIsolation::Worktree,
         });
         let label = parsed
@@ -625,34 +637,16 @@ async fn execute_job(
         }
     };
 
-    let mut registry = ToolRegistry::new();
-    let hooks = match job.mode {
-        SubagentMode::ReadOnly => {
-            register_readonly_tools(&mut registry, child_ws);
-            CompositeHook::new()
-        }
-        SubagentMode::Write => {
-            let root = child_ws.root().to_path_buf();
-            register_core_tools(&mut registry, child_ws);
-            config
-                .write_hooks_factory
-                .as_ref()
-                .map_or_else(CompositeHook::new, |factory| {
-                    factory(&root, job_cancel.clone())
-                })
-        }
-    };
-
-    let mut loop_cfg = LoopConfig::new(&model);
-    loop_cfg.system = Some(match job.mode {
-        SubagentMode::ReadOnly => READONLY_SUBAGENT_SYSTEM_PROMPT.to_owned(),
-        SubagentMode::Write => WRITE_SUBAGENT_SYSTEM_PROMPT.to_owned(),
-    });
-    loop_cfg.max_iterations = job.max_iterations;
-    loop_cfg.max_tokens = target.max_tokens;
+    let (registry, hooks, loop_cfg, mut messages) = build_child_runtime(
+        config,
+        job,
+        child_ws,
+        &model,
+        target.max_tokens,
+        &job_cancel,
+    );
 
     let agent = AgentLoop::new(provider, registry, hooks, loop_cfg);
-    let mut messages = vec![Message::user(job.task.clone())];
     let steer = SteerQueue::new();
 
     let outcome_res = tokio::time::timeout(
@@ -734,26 +728,36 @@ async fn prepare_child_workspace(
                 .create(label)
                 .await
                 .map_err(|err| format!("failed to allocate git worktree isolation: {err}"))?;
-            let ws = WorkspaceContext::new(&lease.path).map_err(|err| {
+            let mut ws = WorkspaceContext::new(&lease.path).map_err(|err| {
                 format!(
                     "failed to open isolated worktree `{}`: {err}",
                     lease.path.display()
                 )
             })?;
+            if mode == SubagentMode::Fork {
+                let cloned = config
+                    .workspace
+                    .read_tracker()
+                    .snapshot_clone_remapped(config.workspace.root(), ws.root());
+                ws = ws.with_read_tracker(cloned);
+            }
             Ok((ws, Some(lease), None))
         }
         SubagentIsolation::None => {
-            let guard = if mode == SubagentMode::Write {
+            let guard = if matches!(mode, SubagentMode::Write | SubagentMode::Fork) {
                 Some(Arc::clone(direct_write_lock).lock_owned().await)
             } else {
                 None
             };
-            let ws = WorkspaceContext::new(config.workspace.root()).map_err(|err| {
+            let mut ws = WorkspaceContext::new(config.workspace.root()).map_err(|err| {
                 format!(
                     "failed to bind subagent workspace `{}`: {err}",
                     config.workspace.root().display()
                 )
             })?;
+            if mode == SubagentMode::Fork {
+                ws = ws.with_read_tracker(config.workspace.read_tracker().snapshot_clone());
+            }
             Ok((ws, None, guard))
         }
     }
@@ -774,11 +778,106 @@ fn select_provider_and_target(
                 config.model_profile.target_for(ModelRole::ExploreSubagent),
             )
         }
-        SubagentMode::Write => (
+        SubagentMode::Write | SubagentMode::Fork => (
             Arc::clone(&config.main_provider),
             config.model_profile.target_for(ModelRole::Main),
         ),
     }
+}
+
+struct ForkDepthGuardTool {
+    inner: Arc<dyn Tool>,
+}
+
+#[async_trait]
+impl Tool for ForkDepthGuardTool {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn description(&self) -> &str {
+        self.inner.description()
+    }
+
+    fn parameters_schema(&self) -> Value {
+        self.inner.parameters_schema()
+    }
+
+    fn concurrency_mode(&self) -> ConcurrencyMode {
+        self.inner.concurrency_mode()
+    }
+
+    fn definition(&self) -> orangeagent_ai::ToolDefinition {
+        self.inner.definition()
+    }
+
+    async fn execute(&self, _args: Value, _ctx: &ToolContext) -> ToolOutput {
+        ToolOutput::error(
+            "nested `subagent` calls are disabled inside a forked subagent (depth=1).",
+        )
+    }
+}
+
+fn build_child_runtime(
+    config: &SubagentRuntimeConfig,
+    job: &SubagentJobSpec,
+    child_ws: WorkspaceContext,
+    default_model: &str,
+    default_max_tokens: Option<u32>,
+    job_cancel: &CancellationToken,
+) -> (ToolRegistry, CompositeHook, LoopConfig, Vec<Message>) {
+    let mut registry = ToolRegistry::new();
+    let root = child_ws.root().to_path_buf();
+    let hooks = match job.mode {
+        SubagentMode::ReadOnly => {
+            register_readonly_tools(&mut registry, child_ws);
+            CompositeHook::new()
+        }
+        SubagentMode::Write | SubagentMode::Fork => {
+            register_core_tools(&mut registry, child_ws);
+            config
+                .write_hooks_factory
+                .as_ref()
+                .map_or_else(CompositeHook::new, |factory| {
+                    factory(&root, job_cancel.clone())
+                })
+        }
+    };
+
+    if job.mode == SubagentMode::Fork
+        && let Some(snap) = config
+            .fork_snapshot
+            .as_ref()
+            .and_then(ForkSnapshotHandle::get)
+    {
+        for (name, tool) in snap.registry.iter() {
+            if name == "subagent" {
+                registry.register(Arc::new(ForkDepthGuardTool {
+                    inner: Arc::clone(tool),
+                }));
+            } else if registry.get(name).is_none() {
+                registry.register(Arc::clone(tool));
+            }
+        }
+        let mut loop_cfg = LoopConfig::new(snap.model);
+        loop_cfg.system = snap.system;
+        loop_cfg.max_iterations = job.max_iterations;
+        loop_cfg.max_tokens = snap.max_tokens;
+        loop_cfg.temperature = snap.temperature;
+        let mut messages = snap.messages;
+        messages.push(Message::user(job.task.clone()));
+        return (registry, hooks, loop_cfg, messages);
+    }
+
+    let mut loop_cfg = LoopConfig::new(default_model);
+    loop_cfg.system = Some(match job.mode {
+        SubagentMode::ReadOnly => READONLY_SUBAGENT_SYSTEM_PROMPT.to_owned(),
+        SubagentMode::Write | SubagentMode::Fork => WRITE_SUBAGENT_SYSTEM_PROMPT.to_owned(),
+    });
+    loop_cfg.max_iterations = job.max_iterations;
+    loop_cfg.max_tokens = default_max_tokens;
+    let messages = vec![Message::user(job.task.clone())];
+    (registry, hooks, loop_cfg, messages)
 }
 
 fn report_from_outcome(
@@ -1432,5 +1531,280 @@ mod tests {
 
         assert!(out.is_error);
         assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    struct RecordingSubagentProvider {
+        requests: StdMutex<Vec<orangeagent_ai::ProviderRequest>>,
+        tool_call_on_first: Option<(String, Value)>,
+    }
+
+    impl RecordingSubagentProvider {
+        fn new(tool_call_on_first: Option<(String, Value)>) -> Self {
+            Self {
+                requests: StdMutex::new(Vec::new()),
+                tool_call_on_first,
+            }
+        }
+
+        fn recorded(&self) -> Vec<orangeagent_ai::ProviderRequest> {
+            self.requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for RecordingSubagentProvider {
+        fn family(&self) -> ProviderFamily {
+            ProviderFamily::Anthropic
+        }
+
+        async fn stream(
+            &self,
+            req: orangeagent_ai::ProviderRequest,
+            cancel: CancellationToken,
+        ) -> Result<orangeagent_ai::EventStream, orangeagent_ai::AiError> {
+            let call_idx = {
+                let mut guard = self
+                    .requests
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let idx = guard.len();
+                guard.push(req);
+                idx
+            };
+
+            let events = if call_idx == 0
+                && let Some((name, args)) = &self.tool_call_on_first
+            {
+                vec![
+                    Ok(orangeagent_ai::StreamEvent::ThinkingDelta {
+                        text: "parent reasoning".to_owned(),
+                    }),
+                    Ok(orangeagent_ai::StreamEvent::ThinkingSignature {
+                        signature: "sig-parent-1".to_owned(),
+                    }),
+                    Ok(orangeagent_ai::StreamEvent::ToolCallStart {
+                        index: 0,
+                        id: "call_parent_1".to_owned(),
+                        name: name.clone(),
+                    }),
+                    Ok(orangeagent_ai::StreamEvent::ToolCallArgsDelta {
+                        index: 0,
+                        json_fragment: args.to_string(),
+                    }),
+                    Ok(orangeagent_ai::StreamEvent::Done {
+                        reason: orangeagent_ai::FinishReason::ToolCalls,
+                    }),
+                ]
+            } else {
+                vec![
+                    Ok(orangeagent_ai::StreamEvent::TextDelta {
+                        text: "fork complete".to_owned(),
+                    }),
+                    Ok(orangeagent_ai::StreamEvent::Done {
+                        reason: orangeagent_ai::FinishReason::Stop,
+                    }),
+                ]
+            };
+
+            Ok(orangeagent_ai::stream_from_events(events, cancel))
+        }
+    }
+
+    #[tokio::test]
+    async fn fork_mode_aligns_five_item_prefix_fnv1a_hash_with_parent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = WorkspaceContext::new(dir.path()).expect("ws");
+        let fork_handle = ForkSnapshotHandle::new();
+
+        let child_provider = Arc::new(RecordingSubagentProvider::new(None));
+        let profile = RoleModelProfile::single(ModelTarget::new(
+            ProviderFamily::Anthropic,
+            "claude-sonnet-4-5",
+        ));
+        let subagent = SubagentTool::new(
+            SubagentRuntimeConfig::new(ws.clone(), child_provider.clone(), profile)
+                .with_fork_snapshot(fork_handle.clone()),
+        );
+
+        let mut parent_registry = ToolRegistry::new();
+        register_core_tools(&mut parent_registry, ws);
+        parent_registry.register(Arc::new(subagent));
+
+        let parent_provider = Arc::new(RecordingSubagentProvider::new(Some((
+            "subagent".to_owned(),
+            json!({ "mode": "fork", "task": "verify fork prefix" }),
+        ))));
+        let mut parent_cfg = LoopConfig::new("claude-sonnet-4-5");
+        parent_cfg.system = Some("Parent static system prompt.".to_owned());
+        parent_cfg.max_tokens = Some(4096);
+        parent_cfg.temperature = Some(0.2);
+
+        let parent_loop = AgentLoop::new(
+            parent_provider.clone(),
+            parent_registry,
+            CompositeHook::new(),
+            parent_cfg,
+        )
+        .with_fork_snapshot(fork_handle);
+
+        let mut messages = vec![
+            Message::user("initial question"),
+            Message {
+                role: orangeagent_ai::Role::Assistant,
+                content: vec![
+                    orangeagent_ai::ContentBlock::Thinking {
+                        text: "prior thinking".to_owned(),
+                        signature: Some("sig-0".to_owned()),
+                        provider: Some(ProviderFamily::Anthropic),
+                    },
+                    orangeagent_ai::ContentBlock::Text {
+                        text: "prior answer".to_owned(),
+                    },
+                ],
+            },
+            Message::user("please fork"),
+        ];
+
+        let outcome = parent_loop
+            .run_turn(
+                "parent-turn",
+                &mut messages,
+                &SteerQueue::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+
+        let parent_reqs = parent_provider.recorded();
+        let child_reqs = child_provider.recorded();
+        assert_eq!(parent_reqs.len(), 2);
+        assert_eq!(child_reqs.len(), 1);
+
+        let parent_req = &parent_reqs[0];
+        let child_req = &child_reqs[0];
+        let parent_fp = orangeagent_context::ForkPrefixFingerprint::from_request(parent_req);
+        let child_fp = orangeagent_context::ForkPrefixFingerprint::from_request_prefix(
+            child_req,
+            parent_req.messages.len(),
+        );
+        assert_eq!(parent_fp.system_hash, child_fp.system_hash);
+        assert_eq!(parent_fp.tools_hash, child_fp.tools_hash);
+        assert_eq!(parent_fp.model_hash, child_fp.model_hash);
+        assert_eq!(parent_fp.messages_hash, child_fp.messages_hash);
+        assert_eq!(parent_fp.thinking_hash, child_fp.thinking_hash);
+        assert_eq!(parent_fp.combined_hash, child_fp.combined_hash);
+        assert_eq!(child_req.messages.len(), parent_req.messages.len() + 1);
+    }
+
+    #[tokio::test]
+    async fn fork_mode_clones_parent_read_tracker_without_mutating_parent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.txt"), "before\n").expect("write a");
+        std::fs::write(dir.path().join("b.txt"), "other\n").expect("write b");
+
+        let ws = WorkspaceContext::new(dir.path()).expect("ws");
+        let a_canon = std::fs::canonicalize(dir.path().join("a.txt")).expect("canon a");
+        let b_canon = std::fs::canonicalize(dir.path().join("b.txt")).expect("canon b");
+        ws.read_tracker().record_read(a_canon.clone(), b"before\n");
+
+        let child_provider = Arc::new(ScriptedToolProvider::new(vec![
+            (
+                "edit",
+                json!({ "path": "a.txt", "old_text": "before", "new_text": "after" }),
+            ),
+            ("read", json!({ "path": "b.txt" })),
+        ]));
+        let profile =
+            RoleModelProfile::single(ModelTarget::new(ProviderFamily::OpenAiChat, "main-model"));
+        let tool = SubagentTool::new(SubagentRuntimeConfig::new(
+            ws.clone(),
+            child_provider,
+            profile,
+        ));
+
+        let out = tool
+            .execute(
+                json!({ "mode": "fork", "task": "edit a.txt and read b.txt" }),
+                &ToolContext {
+                    turn_id: "t".to_owned(),
+                    call_id: "c".to_owned(),
+                    cancel: CancellationToken::new(),
+                },
+            )
+            .await;
+
+        assert!(
+            !out.is_error,
+            "fork edit should succeed using inherited read_tracker: {}",
+            out.content
+        );
+        let updated = std::fs::read_to_string(dir.path().join("a.txt")).expect("read a");
+        assert_eq!(updated, "after\n");
+        assert!(
+            !ws.read_tracker().has_read(&b_canon),
+            "child read of b.txt must not mutate parent read_tracker"
+        );
+    }
+
+    struct ScriptedToolProvider {
+        calls: StdMutex<Vec<(&'static str, Value)>>,
+    }
+
+    impl ScriptedToolProvider {
+        fn new(mut calls: Vec<(&'static str, Value)>) -> Self {
+            calls.reverse();
+            Self {
+                calls: StdMutex::new(calls),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for ScriptedToolProvider {
+        fn family(&self) -> ProviderFamily {
+            ProviderFamily::OpenAiChat
+        }
+
+        async fn stream(
+            &self,
+            _req: orangeagent_ai::ProviderRequest,
+            cancel: CancellationToken,
+        ) -> Result<orangeagent_ai::EventStream, orangeagent_ai::AiError> {
+            let next = self
+                .calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop();
+            let events = if let Some((name, args)) = next {
+                vec![
+                    Ok(orangeagent_ai::StreamEvent::ToolCallStart {
+                        index: 0,
+                        id: format!("call_{name}"),
+                        name: (*name).to_owned(),
+                    }),
+                    Ok(orangeagent_ai::StreamEvent::ToolCallArgsDelta {
+                        index: 0,
+                        json_fragment: args.to_string(),
+                    }),
+                    Ok(orangeagent_ai::StreamEvent::Done {
+                        reason: orangeagent_ai::FinishReason::ToolCalls,
+                    }),
+                ]
+            } else {
+                vec![
+                    Ok(orangeagent_ai::StreamEvent::TextDelta {
+                        text: "done".to_owned(),
+                    }),
+                    Ok(orangeagent_ai::StreamEvent::Done {
+                        reason: orangeagent_ai::FinishReason::Stop,
+                    }),
+                ]
+            };
+            Ok(orangeagent_ai::stream_from_events(events, cancel))
+        }
     }
 }

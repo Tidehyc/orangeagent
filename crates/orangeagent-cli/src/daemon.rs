@@ -12,9 +12,9 @@ use orangeagent_core::{
 use orangeagent_harness::{
     AskUserAnswer, AskUserBroker, AskUserTool, ChannelSubagentSink, CompactTool,
     DEFAULT_MCP_LAZY_THRESHOLD, ExternalHooksRunner, LspDiagnosticsHook, LspManager,
-    McpClientManager, PendingQuestion, SubagentHooksFactory, SubagentRuntimeConfig, SubagentTool,
-    WorkspaceContext, WorkspaceExtensions, WorktreeManager, register_agent_tools,
-    register_core_tools_with_runtime, register_mcp_tools,
+    McpClientManager, PendingQuestion, SubagentRuntimeConfig, SubagentTool, WorkspaceContext,
+    WorkspaceExtensions, WorktreeManager, register_agent_tools, register_core_tools_with_runtime,
+    register_mcp_tools,
 };
 use orangeagent_sandbox::{ApprovalBroker, ApprovalDecision, OsSandbox, PendingApproval};
 use orangeagent_spine::transport::{
@@ -283,22 +283,12 @@ impl TurnExecutor for DaemonTurnExecutor {
             &self.runtime.model,
             self.runtime.explore_model.as_deref(),
         );
-        let hook_session = session.session_id.clone();
-        let hook_broker = session.approval_broker.clone();
-        let sub_ext_hooks = self.runtime.external_hooks.clone();
-        let hooks_factory: SubagentHooksFactory = Arc::new(move |ws_root, child_cancel| {
-            let mut sub_hooks = CompositeHook::new();
-            if let Some(ext) = &sub_ext_hooks {
-                sub_hooks.push(Arc::clone(ext) as Arc<dyn orangeagent_core::AgentHook>);
-            }
-            sub_hooks.push(Arc::new(ApprovalGuardHook::new(
-                hook_session.clone(),
-                ws_root.to_path_buf(),
-                hook_broker.clone(),
-                child_cancel,
-            )));
-            sub_hooks
-        });
+        let hooks_factory = crate::subagent_bridge::build_approval_hooks_factory(
+            session.session_id.clone(),
+            session.approval_broker.clone(),
+            self.runtime.external_hooks.clone(),
+        );
+        let fork_snapshot = orangeagent_core::ForkSnapshotHandle::new();
         let subagent = SubagentTool::new(
             SubagentRuntimeConfig::new(
                 self.runtime.workspace.clone(),
@@ -308,7 +298,8 @@ impl TurnExecutor for DaemonTurnExecutor {
             .with_worktree_manager(Arc::clone(&self.runtime.worktree_manager))
             .with_background_sink(subagent_sink)
             .with_background_cancel(bg_cancel)
-            .with_write_hooks_factory(hooks_factory),
+            .with_write_hooks_factory(hooks_factory)
+            .with_fork_snapshot(fork_snapshot.clone()),
         );
         let ask_user = AskUserTool::new(session.ask_broker.clone());
         register_agent_tools(&mut registry, subagent, ask_user);
@@ -341,7 +332,8 @@ impl TurnExecutor for DaemonTurnExecutor {
 
         let agent_loop =
             AgentLoop::new(Arc::clone(&self.runtime.provider), registry, hooks, config)
-                .with_context_governance(context_governance.clone());
+                .with_context_governance(context_governance.clone())
+                .with_fork_snapshot(fork_snapshot);
         let outcome = agent_loop
             .run_turn(
                 &ctx.turn_id,

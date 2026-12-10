@@ -123,6 +123,11 @@ impl ToolRegistry {
     pub fn is_empty(&self) -> bool {
         self.tools.is_empty()
     }
+
+    /// Iterate over `(name, tool)` pairs in deterministic sorted order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &Arc<dyn Tool>)> {
+        self.tools.iter().map(|(k, v)| (k.as_str(), v))
+    }
 }
 
 #[cfg(test)]

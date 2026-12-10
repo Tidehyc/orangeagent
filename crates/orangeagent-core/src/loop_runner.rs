@@ -143,6 +143,48 @@ pub struct CompactionRequest {
     pub reason: Option<String>,
 }
 
+/// Snapshot of the parent [`AgentLoop`] state captured at each LLM request for Fork-mode
+/// subagents so they can byte-align all 5 Prompt Cache prefix items
+/// (`system`, `tools`, `model`, `messages`, `thinking`).
+#[derive(Clone)]
+pub struct ForkParentSnapshot {
+    pub model: String,
+    pub system: Option<String>,
+    pub tools: Vec<ToolDefinition>,
+    pub messages: Vec<Message>,
+    pub max_tokens: Option<u32>,
+    pub temperature: Option<f32>,
+    pub registry: ToolRegistry,
+}
+
+/// Thread-safe handle updated by [`AgentLoop`] before each model call and read by
+/// `SubagentMode::Fork`.
+#[derive(Default, Clone)]
+pub struct ForkSnapshotHandle {
+    inner: Arc<Mutex<Option<ForkParentSnapshot>>>,
+}
+
+impl ForkSnapshotHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn update(&self, snapshot: ForkParentSnapshot) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(snapshot);
+    }
+
+    pub fn get(&self) -> Option<ForkParentSnapshot> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
 /// Thread-safe handle allowing `compact` tool calls to schedule context compaction
 /// on [`ContextGovernance`] before the next LLM invocation.
 #[derive(Debug, Clone, Default)]
@@ -326,6 +368,7 @@ pub struct AgentLoop {
     hooks: CompositeHook,
     config: LoopConfig,
     context_governance: Option<ContextGovernance>,
+    fork_snapshot: Option<ForkSnapshotHandle>,
 }
 
 impl AgentLoop {
@@ -342,6 +385,7 @@ impl AgentLoop {
             hooks,
             config,
             context_governance: None,
+            fork_snapshot: None,
         }
     }
 
@@ -357,6 +401,14 @@ impl AgentLoop {
     #[must_use]
     pub fn with_context_governance(mut self, governance: ContextGovernance) -> Self {
         self.context_governance = Some(governance);
+        self
+    }
+
+    /// Attach a [`ForkSnapshotHandle`] updated at each model request so Fork-mode
+    /// subagents can inherit the exact parent Prompt Cache prefix.
+    #[must_use]
+    pub fn with_fork_snapshot(mut self, handle: ForkSnapshotHandle) -> Self {
+        self.fork_snapshot = Some(handle);
         self
     }
 
@@ -649,6 +701,17 @@ impl AgentLoop {
                 messages,
                 tools.clone(),
             );
+            if let Some(handle) = &self.fork_snapshot {
+                handle.update(ForkParentSnapshot {
+                    model: req.model.clone(),
+                    system: req.system.clone(),
+                    tools: req.tools.clone(),
+                    messages: req.messages.clone(),
+                    max_tokens: req.max_tokens,
+                    temperature: req.temperature,
+                    registry: self.registry.clone(),
+                });
+            }
 
             match self
                 .collect_model_stream(
