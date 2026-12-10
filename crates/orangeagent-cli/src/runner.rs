@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -42,6 +42,96 @@ Follow these rules strictly:\n\
 2. Prefer minimal, surgical `edit` hunks over rewriting whole files with `write`.\n\
 3. Verify code changes with `bash` (build/test/lint) before concluding.\n\
 4. Keep final responses concise and grounded in observed tool outputs.";
+
+/// Per-session dynamic system prompt context emitted after
+/// [`orangeagent_context::SYSTEM_PROMPT_DYNAMIC_BOUNDARY`] with `cache_control: None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DynamicSystemContext {
+    pub workspace_root: PathBuf,
+    pub memory_indexed_sessions: Option<usize>,
+    pub mcp_servers: usize,
+    pub mcp_tools: usize,
+    pub mcp_warnings: Vec<String>,
+}
+
+impl DynamicSystemContext {
+    pub(crate) fn from_runtime(
+        workspace_root: &Path,
+        memory_index: Option<&SqliteSessionIndex>,
+        mcp_manager: Option<&McpClientManager>,
+    ) -> Self {
+        let memory_indexed_sessions =
+            memory_index.map(|idx| idx.list_sessions(100).map_or(0, |sessions| sessions.len()));
+        let (mcp_servers, mcp_tools, mcp_warnings) = match mcp_manager {
+            Some(mgr) => (
+                mgr.server_count(),
+                mgr.total_tools(),
+                mgr.warnings().to_vec(),
+            ),
+            None => (0, 0, Vec::new()),
+        };
+        Self {
+            workspace_root: workspace_root.to_path_buf(),
+            memory_indexed_sessions,
+            mcp_servers,
+            mcp_tools,
+            mcp_warnings,
+        }
+    }
+
+    pub(crate) fn render_section(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "<environment>\nworkspace_root: {}\nos: {} ({})\n</environment>",
+            self.workspace_root.display(),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+
+        let memory_status = match self.memory_indexed_sessions {
+            Some(count) => format!("enabled (indexed_sessions: {count})"),
+            None => "disabled".to_owned(),
+        };
+        let _ = writeln!(
+            out,
+            "\n<memory_index>\nstatus: {memory_status}\n</memory_index>"
+        );
+
+        let mcp_mode = if self.mcp_tools == 0 {
+            "none"
+        } else if self.mcp_tools > DEFAULT_MCP_LAZY_THRESHOLD {
+            "lazy"
+        } else {
+            "direct"
+        };
+        let _ = writeln!(
+            out,
+            "\n<mcp_status>\nservers: {}\ntools: {} ({mcp_mode})",
+            self.mcp_servers, self.mcp_tools
+        );
+        if !self.mcp_warnings.is_empty() {
+            let _ = writeln!(out, "warnings: {}", self.mcp_warnings.join("; "));
+        }
+        out.push_str("</mcp_status>");
+        out
+    }
+}
+
+/// Compose static system prompt (`base_prompt` + `AGENTS.md` + `<available_skills>`)
+/// followed by [`orangeagent_context::SYSTEM_PROMPT_DYNAMIC_BOUNDARY`] and dynamic
+/// runtime context (environment, memory index, MCP status).
+pub(crate) fn compose_runtime_system_prompt(
+    base_prompt: &str,
+    extensions: &WorkspaceExtensions,
+    dynamic: &DynamicSystemContext,
+) -> String {
+    let static_prompt = extensions.compose_system_prompt(base_prompt);
+    let dynamic_section = dynamic.render_section();
+    orangeagent_context::compose_system_prompt_with_boundary(&static_prompt, Some(&dynamic_section))
+}
 
 /// Structured result returned by [`execute_run`].
 #[derive(Debug)]
@@ -138,11 +228,14 @@ where
     messages.push(Message::user(user_prompt));
 
     let mut config = LoopConfig::new(&args.model);
-    config.system = Some(
-        args.system
-            .clone()
-            .unwrap_or_else(|| extensions.compose_system_prompt(DEFAULT_SYSTEM_PROMPT)),
+    let dynamic_ctx = DynamicSystemContext::from_runtime(
+        workspace.root(),
+        memory_index.as_deref(),
+        mcp_manager.as_deref(),
     );
+    config.system = Some(args.system.clone().unwrap_or_else(|| {
+        compose_runtime_system_prompt(DEFAULT_SYSTEM_PROMPT, &extensions, &dynamic_ctx)
+    }));
     config.max_iterations = args.max_iterations.max(1);
 
     let mut hooks = CompositeHook::new();
@@ -1329,5 +1422,55 @@ mod tests {
             .iter()
             .any(|m| m.text_content().contains("<recovery_drift"));
         assert!(has_drift, "expected <recovery_drift> injected on resume");
+    }
+
+    #[test]
+    fn runtime_system_prompt_places_env_memory_and_mcp_after_dynamic_boundary() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ext = WorkspaceExtensions::default();
+
+        let p1 = compose_runtime_system_prompt(
+            DEFAULT_SYSTEM_PROMPT,
+            &ext,
+            &DynamicSystemContext {
+                workspace_root: dir.path().join("ws-a"),
+                memory_indexed_sessions: Some(0),
+                mcp_servers: 0,
+                mcp_tools: 0,
+                mcp_warnings: Vec::new(),
+            },
+        );
+        let p2 = compose_runtime_system_prompt(
+            DEFAULT_SYSTEM_PROMPT,
+            &ext,
+            &DynamicSystemContext {
+                workspace_root: dir.path().join("ws-b"),
+                memory_indexed_sessions: Some(4),
+                mcp_servers: 2,
+                mcp_tools: 18,
+                mcp_warnings: vec!["github: timeout".into()],
+            },
+        );
+
+        let split1 = orangeagent_context::split_system_prompt(&p1);
+        let split2 = orangeagent_context::split_system_prompt(&p2);
+        assert_eq!(split1.static_part, Some(DEFAULT_SYSTEM_PROMPT));
+        assert_eq!(split2.static_part, Some(DEFAULT_SYSTEM_PROMPT));
+        let dyn2 = split2.dynamic_part.expect("dynamic part");
+        assert!(dyn2.contains("<environment>"));
+        assert!(dyn2.contains("ws-b"));
+        assert!(dyn2.contains("<memory_index>"));
+        assert!(dyn2.contains("indexed_sessions: 4"));
+        assert!(dyn2.contains("<mcp_status>"));
+        assert!(dyn2.contains("servers: 2"));
+        assert!(dyn2.contains("tools: 18"));
+        assert!(dyn2.contains("github: timeout"));
+
+        let mut guard = orangeagent_context::PrefixGuard::new();
+        assert!(guard.verify(Some(&p1), &[]).is_stable());
+        assert!(matches!(
+            guard.verify(Some(&p2), &[]),
+            orangeagent_context::PrefixCheck::Stable(_)
+        ));
     }
 }

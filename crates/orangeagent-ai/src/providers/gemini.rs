@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use crate::cache::strip_system_prompt_boundary;
 use crate::error::AiError;
 use crate::providers::openai_chat::SseLineDecoder;
 use crate::providers::{EventStream, LlmProvider, parse_retry_after_ms};
@@ -179,10 +180,11 @@ pub fn build_request_body(req: &ProviderRequest, config: &GeminiConfig) -> Value
     let call_names = collect_call_names(&sanitized);
 
     let mut system_parts = Vec::new();
-    if let Some(sys) = &req.system
-        && !sys.is_empty()
-    {
-        system_parts.push(json!({ "text": sys }));
+    if let Some(sys) = &req.system {
+        let clean = strip_system_prompt_boundary(sys);
+        if !clean.is_empty() {
+            system_parts.push(json!({ "text": clean.as_ref() }));
+        }
     }
 
     let mut contents: Vec<Value> = Vec::new();

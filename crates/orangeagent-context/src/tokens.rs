@@ -1,4 +1,4 @@
-use orangeagent_ai::{ContentBlock, Message, ToolDefinition};
+use orangeagent_ai::{ContentBlock, Message, ToolDefinition, strip_system_prompt_boundary};
 
 const MESSAGE_FRAMING_TOKENS: u64 = 4;
 
@@ -60,7 +60,14 @@ pub fn estimate_request_tokens(
     tools: &[ToolDefinition],
     messages: &[Message],
 ) -> u64 {
-    let sys_tokens = system.map_or(0, |s| estimate_text_tokens(s) + MESSAGE_FRAMING_TOKENS);
+    let sys_tokens = system.map_or(0, |s| {
+        let clean = strip_system_prompt_boundary(s);
+        if clean.is_empty() {
+            0
+        } else {
+            estimate_text_tokens(clean.as_ref()) + MESSAGE_FRAMING_TOKENS
+        }
+    });
     sys_tokens + estimate_tools_tokens(tools) + estimate_messages_tokens(messages)
 }
 

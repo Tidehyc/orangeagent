@@ -33,9 +33,10 @@ use tokio_util::sync::CancellationToken;
 use crate::approval_hook::ApprovalGuardHook;
 use crate::cli::{AcpArgs, ProviderArg, ServeArgs};
 use crate::runner::{
-    DEFAULT_SYSTEM_PROMPT, build_context_governance, build_optional_lsp_manager,
-    build_provider_from_params, build_role_model_profile, capture_post_turn_checkpoint,
-    connect_optional_mcp, detect_drift_for_sha, init_optional_os_sandbox, latest_checkpoint_sha,
+    DEFAULT_SYSTEM_PROMPT, DynamicSystemContext, build_context_governance,
+    build_optional_lsp_manager, build_provider_from_params, build_role_model_profile,
+    capture_post_turn_checkpoint, compose_runtime_system_prompt, connect_optional_mcp,
+    detect_drift_for_sha, init_optional_os_sandbox, latest_checkpoint_sha,
     open_optional_memory_index, open_session_store, outcome_usage, persist_turn_with_compaction,
 };
 use crate::tui::time_machine::default_data_dir;
@@ -495,13 +496,18 @@ impl CliDaemonBackend {
         )?;
         let lsp_manager = build_optional_lsp_manager(params.lsp, workspace.root());
         let mcp_manager = connect_optional_mcp(workspace.root(), &data_dir).await;
+        let os_sandbox = init_optional_os_sandbox(workspace.root(), &data_dir);
+        let memory_index = open_optional_memory_index(&data_dir);
+        let dynamic_ctx = DynamicSystemContext::from_runtime(
+            workspace.root(),
+            memory_index.as_deref(),
+            mcp_manager.as_deref(),
+        );
         let system_prompt = params.system.map_or_else(
-            || extensions.compose_system_prompt(DEFAULT_SYSTEM_PROMPT),
+            || compose_runtime_system_prompt(DEFAULT_SYSTEM_PROMPT, &extensions, &dynamic_ctx),
             ToOwned::to_owned,
         );
         let worktree_manager = Arc::new(WorktreeManager::with_defaults(workspace.root()));
-        let os_sandbox = init_optional_os_sandbox(workspace.root(), &data_dir);
-        let memory_index = open_optional_memory_index(&data_dir);
 
         let runtime = Arc::new(DaemonRuntimeConfig {
             workspace,

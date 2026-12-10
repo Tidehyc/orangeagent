@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -5,6 +7,56 @@ use crate::ProviderFamily;
 
 /// Anthropic Messages API allows at most 4 explicit `cache_control` breakpoints per request.
 pub const MAX_ANTHROPIC_CACHE_BREAKPOINTS: usize = 4;
+
+/// Sentinel separating the globally cacheable static system prompt prefix from
+/// per-session/per-turn dynamic context (workspace environment, memory index, MCP status).
+///
+/// Content before this boundary receives Anthropic's `SystemEnd` `cache_control` breakpoint;
+/// content after this marker is emitted in a separate uncached block (`cache_control: None`).
+pub const SYSTEM_PROMPT_DYNAMIC_BOUNDARY: &str = "<!-- SYSTEM_PROMPT_DYNAMIC_BOUNDARY -->";
+
+/// Static and dynamic slices parsed from a single `system` prompt string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SystemPromptParts<'a> {
+    pub static_part: Option<&'a str>,
+    pub dynamic_part: Option<&'a str>,
+    pub has_boundary: bool,
+}
+
+/// Split `system` at [`SYSTEM_PROMPT_DYNAMIC_BOUNDARY`] (first occurrence) into static and
+/// dynamic sections. When the boundary is absent, the entire non-empty prompt is static.
+pub fn split_system_prompt(system: &str) -> SystemPromptParts<'_> {
+    let Some((raw_static, raw_dynamic)) = system.split_once(SYSTEM_PROMPT_DYNAMIC_BOUNDARY) else {
+        return SystemPromptParts {
+            static_part: (!system.is_empty()).then_some(system),
+            dynamic_part: None,
+            has_boundary: false,
+        };
+    };
+
+    let static_part = (!raw_static.trim().is_empty()).then(|| raw_static.trim_end());
+    let dynamic_part = (!raw_dynamic.trim().is_empty()).then(|| raw_dynamic.trim());
+    SystemPromptParts {
+        static_part,
+        dynamic_part,
+        has_boundary: true,
+    }
+}
+
+/// Strip [`SYSTEM_PROMPT_DYNAMIC_BOUNDARY`] and join non-empty sections for providers
+/// that take a single system prompt string without per-block `cache_control`.
+pub fn strip_system_prompt_boundary(system: &str) -> Cow<'_, str> {
+    if !system.contains(SYSTEM_PROMPT_DYNAMIC_BOUNDARY) {
+        return Cow::Borrowed(system);
+    }
+    let parts = split_system_prompt(system);
+    match (parts.static_part, parts.dynamic_part) {
+        (Some(s), Some(d)) => Cow::Owned(format!("{s}\n\n{d}")),
+        (Some(s), None) => Cow::Borrowed(s),
+        (None, Some(d)) => Cow::Borrowed(d),
+        (None, None) => Cow::Borrowed(""),
+    }
+}
 
 /// Prompt cache retention TTL supported by Anthropic's explicit `cache_control`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -201,5 +253,49 @@ mod tests {
             ProviderFamily::OpenAiResponses
         ));
         assert!(!supports_explicit_cache_control(ProviderFamily::Gemini));
+    }
+
+    #[test]
+    fn split_system_prompt_handles_boundary_and_empty_segments() {
+        let plain = split_system_prompt("Static prompt only");
+        assert_eq!(plain.static_part, Some("Static prompt only"));
+        assert_eq!(plain.dynamic_part, None);
+        assert!(!plain.has_boundary);
+        assert_eq!(
+            strip_system_prompt_boundary("Static prompt only").as_ref(),
+            "Static prompt only"
+        );
+
+        let both = format!(
+            "Static prompt\n\n{SYSTEM_PROMPT_DYNAMIC_BOUNDARY}\n\nEnv: /ws\nMCP: 2 servers"
+        );
+        let split_both = split_system_prompt(&both);
+        assert_eq!(split_both.static_part, Some("Static prompt"));
+        assert_eq!(split_both.dynamic_part, Some("Env: /ws\nMCP: 2 servers"));
+        assert!(split_both.has_boundary);
+        assert_eq!(
+            strip_system_prompt_boundary(&both).as_ref(),
+            "Static prompt\n\nEnv: /ws\nMCP: 2 servers"
+        );
+
+        let dyn_only = format!("{SYSTEM_PROMPT_DYNAMIC_BOUNDARY}\n\nDynamic only");
+        let split_dyn = split_system_prompt(&dyn_only);
+        assert_eq!(split_dyn.static_part, None);
+        assert_eq!(split_dyn.dynamic_part, Some("Dynamic only"));
+        assert!(split_dyn.has_boundary);
+        assert_eq!(
+            strip_system_prompt_boundary(&dyn_only).as_ref(),
+            "Dynamic only"
+        );
+
+        let static_trailing = format!("Static prompt\n\n{SYSTEM_PROMPT_DYNAMIC_BOUNDARY}\n\n");
+        let split_trailing = split_system_prompt(&static_trailing);
+        assert_eq!(split_trailing.static_part, Some("Static prompt"));
+        assert_eq!(split_trailing.dynamic_part, None);
+        assert!(split_trailing.has_boundary);
+        assert_eq!(
+            strip_system_prompt_boundary(&static_trailing).as_ref(),
+            "Static prompt"
+        );
     }
 }

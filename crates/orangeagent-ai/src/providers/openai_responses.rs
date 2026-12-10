@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use crate::cache::strip_system_prompt_boundary;
 use crate::error::AiError;
 use crate::providers::openai_chat::SseLineDecoder;
 use crate::providers::{EventStream, LlmProvider, parse_retry_after_ms};
@@ -173,10 +174,11 @@ fn classify_http_error(status: u16, body: &str, retry_after_ms: Option<u64>) -> 
 pub fn build_request_body(req: &ProviderRequest, config: &OpenAiResponsesConfig) -> Value {
     let sanitized = sanitize_for_provider(&req.messages, ProviderFamily::OpenAiResponses);
     let mut system_parts = Vec::new();
-    if let Some(sys) = &req.system
-        && !sys.is_empty()
-    {
-        system_parts.push(sys.clone());
+    if let Some(sys) = &req.system {
+        let clean = strip_system_prompt_boundary(sys);
+        if !clean.is_empty() {
+            system_parts.push(clean.into_owned());
+        }
     }
 
     let mut input = Vec::new();

@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     AiError, ContentBlock, EventStream, FinishReason, LlmProvider, Message, ProviderFamily,
     ProviderRequest, Role, StreamEvent, TokenUsage, sanitize_for_provider,
+    strip_system_prompt_boundary,
 };
 
 /// Configuration for an OpenAI Chat Completions compatible provider
@@ -106,10 +107,13 @@ pub fn build_request_body(req: &ProviderRequest) -> Value {
     let mut wire_messages = Vec::with_capacity(sanitized.len() + usize::from(req.system.is_some()));
 
     if let Some(system) = &req.system {
-        wire_messages.push(json!({
-            "role": "system",
-            "content": system,
-        }));
+        let clean = strip_system_prompt_boundary(system);
+        if !clean.is_empty() || system.is_empty() {
+            wire_messages.push(json!({
+                "role": "system",
+                "content": clean.as_ref(),
+            }));
+        }
     }
 
     for msg in &sanitized {

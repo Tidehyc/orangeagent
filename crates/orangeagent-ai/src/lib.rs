@@ -12,7 +12,8 @@ pub mod vcr;
 
 pub use cache::{
     CacheBreakpointSlot, CachePlan, CacheTtl, MAX_ANTHROPIC_CACHE_BREAKPOINTS,
-    supports_explicit_cache_control,
+    SYSTEM_PROMPT_DYNAMIC_BOUNDARY, SystemPromptParts, split_system_prompt,
+    strip_system_prompt_boundary, supports_explicit_cache_control,
 };
 pub use error::{AiError, ErrorCategory, ErrorVerdict};
 pub use pricing::{

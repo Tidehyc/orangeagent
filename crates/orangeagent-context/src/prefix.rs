@@ -1,4 +1,7 @@
-use orangeagent_ai::{ContentBlock, Message, Role, ToolDefinition};
+pub use orangeagent_ai::{
+    ContentBlock, Message, Role, SYSTEM_PROMPT_DYNAMIC_BOUNDARY, SystemPromptParts, ToolDefinition,
+    split_system_prompt, strip_system_prompt_boundary,
+};
 use serde::{Deserialize, Serialize};
 
 /// Lightweight skill descriptor injected into the static system prefix.
@@ -56,6 +59,27 @@ impl StaticPrefixSpec {
     }
 }
 
+/// Join a globally cacheable `static_prefix` with an optional uncached `dynamic_section`
+/// separated by [`SYSTEM_PROMPT_DYNAMIC_BOUNDARY`].
+///
+/// When `dynamic_section` is `None` or whitespace-empty, `static_prefix` is returned
+/// unchanged without inserting the boundary sentinel.
+pub fn compose_system_prompt_with_boundary(
+    static_prefix: &str,
+    dynamic_section: Option<&str>,
+) -> String {
+    let Some(dynamic_trimmed) = dynamic_section.map(str::trim).filter(|s| !s.is_empty()) else {
+        return static_prefix.to_owned();
+    };
+    if static_prefix.trim().is_empty() {
+        return format!("{SYSTEM_PROMPT_DYNAMIC_BOUNDARY}\n\n{dynamic_trimmed}");
+    }
+    format!(
+        "{}\n\n{SYSTEM_PROMPT_DYNAMIC_BOUNDARY}\n\n{dynamic_trimmed}",
+        static_prefix.trim_end()
+    )
+}
+
 /// Deterministic FNV-1a 64-bit hashes of the static prefix (`system` + `tools`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrefixFingerprint {
@@ -66,7 +90,9 @@ pub struct PrefixFingerprint {
 
 impl PrefixFingerprint {
     pub fn compute(system: Option<&str>, tools: &[ToolDefinition]) -> Self {
-        let sys_norm = system.unwrap_or("");
+        let sys_norm = system
+            .and_then(|s| split_system_prompt(s).static_part)
+            .unwrap_or("");
         let system_hash = fnv1a_64_hex(sys_norm.as_bytes());
         let tools_json = serde_json::to_string(tools).unwrap_or_default();
         let tools_hash = fnv1a_64_hex(tools_json.as_bytes());
@@ -140,12 +166,15 @@ impl PrefixGuard {
     }
 }
 
-/// Heuristic lint detecting common cache-busting dynamic data inside `system`.
+/// Heuristic lint detecting common cache-busting dynamic data inside the static `system` prefix.
+///
+/// Content placed after [`SYSTEM_PROMPT_DYNAMIC_BOUNDARY`] is intentionally uncached and ignored.
 pub fn detect_volatile_system_prompt(system: &str) -> Vec<&'static str> {
+    let static_prefix = split_system_prompt(system).static_part.unwrap_or("");
     let mut warnings = Vec::new();
-    let lower = system.to_ascii_lowercase();
+    let lower = static_prefix.to_ascii_lowercase();
 
-    if contains_iso_timestamp(system) {
+    if contains_iso_timestamp(static_prefix) {
         warnings.push("iso_timestamp");
     }
     if lower.contains("current time:") || lower.contains("today's date:") {
@@ -272,6 +301,45 @@ mod tests {
                 tools_changed: false,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn prefix_guard_remains_stable_when_dynamic_boundary_section_changes() {
+        let tools = vec![ToolDefinition {
+            name: "read".into(),
+            description: "Read file".into(),
+            parameters: json!({ "type": "object" }),
+        }];
+        let static_only = "You are OrangeAgent.\nAlways verify with tests.";
+        let turn1 = compose_system_prompt_with_boundary(
+            static_only,
+            Some(
+                "<environment>\nworkspace: /tmp/ws1\n</environment>\nCurrent time: 2026-12-10T10:00:00Z",
+            ),
+        );
+        let turn2 = compose_system_prompt_with_boundary(
+            static_only,
+            Some(
+                "<environment>\nworkspace: /tmp/ws2\n</environment>\n<memory_index>3 sessions</memory_index>",
+            ),
+        );
+
+        assert!(turn1.contains(SYSTEM_PROMPT_DYNAMIC_BOUNDARY));
+        assert_eq!(detect_volatile_system_prompt(&turn1), Vec::<&str>::new());
+        assert_eq!(
+            PrefixFingerprint::compute(Some(static_only), &tools),
+            PrefixFingerprint::compute(Some(&turn1), &tools)
+        );
+
+        let mut guard = PrefixGuard::new();
+        assert!(matches!(
+            guard.verify(Some(&turn1), &tools),
+            PrefixCheck::Pinned(_)
+        ));
+        assert!(matches!(
+            guard.verify(Some(&turn2), &tools),
+            PrefixCheck::Stable(_)
         ));
     }
 }

@@ -43,10 +43,10 @@ use crate::approval_hook::ApprovalGuardHook;
 use crate::cli::{AttachArgs, TuiArgs};
 use crate::daemon::default_socket_path;
 use crate::runner::{
-    DEFAULT_SYSTEM_PROMPT, build_context_governance, build_optional_lsp_manager,
-    build_provider_from_params, build_role_model_profile, connect_optional_mcp,
-    detect_session_resume_drift, init_optional_os_sandbox, make_turn_id,
-    open_optional_memory_index, outcome_usage,
+    DEFAULT_SYSTEM_PROMPT, DynamicSystemContext, build_context_governance,
+    build_optional_lsp_manager, build_provider_from_params, build_role_model_profile,
+    compose_runtime_system_prompt, connect_optional_mcp, detect_session_resume_drift,
+    init_optional_os_sandbox, make_turn_id, open_optional_memory_index, outcome_usage,
 };
 use crate::subagent_bridge::TuiSubagentSink;
 use crate::tui::state::{TuiAction, TuiState};
@@ -122,10 +122,16 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
     let bg_subagent_cancel = CancellationToken::new();
     let steer = Arc::new(SteerQueue::new());
 
-    let system_prompt = args
-        .system
-        .clone()
-        .unwrap_or_else(|| extensions.compose_system_prompt(DEFAULT_SYSTEM_PROMPT));
+    let os_sandbox = init_optional_os_sandbox(workspace.root(), &data_dir);
+    let memory_index = open_optional_memory_index(&data_dir);
+    let dynamic_ctx = DynamicSystemContext::from_runtime(
+        workspace.root(),
+        memory_index.as_deref(),
+        mcp_manager.as_deref(),
+    );
+    let system_prompt = args.system.clone().unwrap_or_else(|| {
+        compose_runtime_system_prompt(DEFAULT_SYSTEM_PROMPT, &extensions, &dynamic_ctx)
+    });
     let max_iterations = args.max_iterations.max(1);
     let viewport_height = args.viewport_height.clamp(8, 24);
 
@@ -162,9 +168,6 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
     terminal
         .draw(|frame| render_frame(&state, frame))
         .map_err(|err| format!("failed to draw initial frame: {err}"))?;
-
-    let os_sandbox = init_optional_os_sandbox(workspace.root(), &data_dir);
-    let memory_index = open_optional_memory_index(&data_dir);
 
     let loop_res = run_event_loop(
         &mut terminal,

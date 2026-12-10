@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     AiError, CachePlan, CacheTtl, ContentBlock, EventStream, FinishReason, LlmProvider, Message,
     ProviderFamily, ProviderRequest, Role, StreamEvent, TokenUsage, sanitize_for_provider,
+    split_system_prompt,
 };
 
 use super::openai_chat::SseLineDecoder;
@@ -188,13 +189,21 @@ struct WireMessage {
 pub fn build_request_body(req: &ProviderRequest, config: &AnthropicConfig) -> Value {
     let sanitized = sanitize_for_provider(&req.messages, ProviderFamily::Anthropic);
     let mut system_blocks = Vec::new();
-    if let Some(system) = &req.system
-        && !system.is_empty()
-    {
-        system_blocks.push(json!({
-            "type": "text",
-            "text": system,
-        }));
+    let mut static_system_end_idx: Option<usize> = None;
+    let mut dynamic_system_text: Option<&str> = None;
+    let mut has_dynamic_boundary = false;
+
+    if let Some(system) = &req.system {
+        let parts = split_system_prompt(system);
+        has_dynamic_boundary = parts.has_boundary;
+        if let Some(static_text) = parts.static_part {
+            system_blocks.push(json!({
+                "type": "text",
+                "text": static_text,
+            }));
+            static_system_end_idx = Some(system_blocks.len() - 1);
+        }
+        dynamic_system_text = parts.dynamic_part;
     }
 
     let mut wire_messages: Vec<WireMessage> = Vec::with_capacity(sanitized.len());
@@ -206,6 +215,9 @@ pub fn build_request_body(req: &ProviderRequest, config: &AnthropicConfig) -> Va
                     "type": "text",
                     "text": text,
                 }));
+                if !has_dynamic_boundary {
+                    static_system_end_idx = Some(system_blocks.len() - 1);
+                }
             }
             continue;
         }
@@ -220,6 +232,13 @@ pub fn build_request_body(req: &ProviderRequest, config: &AnthropicConfig) -> Va
         } else {
             wire_messages.push(WireMessage { role, blocks });
         }
+    }
+
+    if let Some(dynamic_text) = dynamic_system_text {
+        system_blocks.push(json!({
+            "type": "text",
+            "text": dynamic_text,
+        }));
     }
 
     let mut wire_tools: Vec<Value> = req
@@ -243,7 +262,7 @@ pub fn build_request_body(req: &ProviderRequest, config: &AnthropicConfig) -> Va
     let plan = if config.cache_enabled {
         CachePlan::for_anthropic(
             !wire_tools.is_empty(),
-            !system_blocks.is_empty(),
+            static_system_end_idx.is_some(),
             &cacheable_indices,
             config.cache_ttl,
         )
@@ -253,6 +272,7 @@ pub fn build_request_body(req: &ProviderRequest, config: &AnthropicConfig) -> Va
 
     apply_cache_plan(
         &plan,
+        static_system_end_idx,
         &mut wire_tools,
         &mut system_blocks,
         &mut wire_messages,
@@ -361,6 +381,7 @@ fn is_cacheable_block(block: &Value) -> bool {
 
 fn apply_cache_plan(
     plan: &CachePlan,
+    static_system_end_idx: Option<usize>,
     wire_tools: &mut [Value],
     system_blocks: &mut [Value],
     wire_messages: &mut [WireMessage],
@@ -377,9 +398,10 @@ fn apply_cache_plan(
     }
 
     if plan.mark_system
-        && let Some(last_sys) = system_blocks.last_mut()
+        && let Some(idx) = static_system_end_idx
+        && let Some(static_sys) = system_blocks.get_mut(idx)
     {
-        attach_cache_control(last_sys, &marker);
+        attach_cache_control(static_sys, &marker);
     }
 
     for &msg_idx in &plan.message_indices {
@@ -1384,5 +1406,44 @@ mod tests {
         );
         assert_eq!(auth.verdict().category, ErrorCategory::Auth);
         assert!(!auth.verdict().retryable);
+    }
+
+    #[test]
+    fn build_request_body_splits_static_and_dynamic_system_cache_control() {
+        let req = ProviderRequest {
+            model: "claude-sonnet-4-6".into(),
+            system: Some(format!(
+                "Static system prefix.\n\n{}\n\nWorkspace: /tmp/ws\nMCP: 1 server",
+                crate::SYSTEM_PROMPT_DYNAMIC_BOUNDARY
+            )),
+            messages: vec![Message::user("hello")],
+            tools: vec![],
+            max_tokens: Some(1_024),
+            temperature: None,
+        };
+        let body = build_request_body(&req, &AnthropicConfig::new("sk-ant-test"));
+        let sys = body["system"].as_array().expect("system array");
+        assert_eq!(sys.len(), 2);
+        assert_eq!(sys[0]["text"], "Static system prefix.");
+        assert_eq!(sys[0]["cache_control"], json!({ "type": "ephemeral" }));
+        assert_eq!(sys[1]["text"], "Workspace: /tmp/ws\nMCP: 1 server");
+        assert!(sys[1].get("cache_control").is_none());
+
+        let dyn_only_req = ProviderRequest {
+            model: "claude-sonnet-4-6".into(),
+            system: Some(format!(
+                "{}\n\nDynamic only",
+                crate::SYSTEM_PROMPT_DYNAMIC_BOUNDARY
+            )),
+            messages: vec![Message::user("hello")],
+            tools: vec![],
+            max_tokens: Some(1_024),
+            temperature: None,
+        };
+        let dyn_body = build_request_body(&dyn_only_req, &AnthropicConfig::new("sk-ant-test"));
+        let dyn_sys = dyn_body["system"].as_array().expect("system array");
+        assert_eq!(dyn_sys.len(), 1);
+        assert_eq!(dyn_sys[0]["text"], "Dynamic only");
+        assert!(dyn_sys[0].get("cache_control").is_none());
     }
 }
