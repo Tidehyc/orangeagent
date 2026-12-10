@@ -408,7 +408,13 @@ impl AgentLoop {
             .provider_for(active_route.family)
             .map_or_else(|| self.provider.family(), |provider| provider.family());
 
-        if model_turn.tool_calls.is_empty() {
+        if model_turn.tool_calls.is_empty()
+            || (is_max_tokens_finish(model_turn.finish_reason.as_ref())
+                && model_turn
+                    .tool_calls
+                    .iter()
+                    .any(|call| parse_tool_arguments(&call.raw_args).is_err()))
+        {
             return self.handle_no_tool_turn(
                 model_turn,
                 active_family,
@@ -534,6 +540,13 @@ impl AgentLoop {
             {
                 Ok(model_turn) => {
                     recovery.on_model_success();
+                    if is_max_tokens_finish(model_turn.finish_reason.as_ref())
+                        && let Some(escalated) =
+                            recovery.try_escalate_max_tokens(active_route.max_tokens)
+                    {
+                        active_route.max_tokens = Some(escalated);
+                        continue;
+                    }
                     return Ok(model_turn);
                 }
                 Err(AiError::Cancelled) => {
@@ -624,7 +637,7 @@ impl AgentLoop {
                 TransientDecision::SwitchToFallback => {
                     if let Some(target) = next_fallback {
                         let prev_model = active_route.model.clone();
-                        active_route.switch_to(target);
+                        active_route.switch_to(target, recovery.is_max_tokens_escalated());
                         emit(
                             events,
                             AgentEvent::RecoveryTriggered {
@@ -759,7 +772,7 @@ impl AgentLoop {
         Ok(model_turn)
     }
 
-    #[allow(clippy::too_many_arguments, clippy::unused_self)]
+    #[allow(clippy::too_many_arguments)]
     fn handle_no_tool_turn(
         &self,
         model_turn: ModelTurn,
@@ -770,6 +783,24 @@ impl AgentLoop {
         iterations: usize,
         total_usage: TokenUsage,
     ) -> Option<TurnOutcome> {
+        if is_max_tokens_finish(model_turn.finish_reason.as_ref()) {
+            if let Some((_attempt, prompt)) = recovery.on_max_tokens_continuation() {
+                if !model_turn.is_empty() {
+                    messages.push(model_turn.into_text_assistant_message(family));
+                }
+                messages.push(Message::user(prompt));
+                return None;
+            }
+            return Some(TurnOutcome::Failed {
+                error: format!(
+                    "exceeded max_tokens continuation budget ({})",
+                    self.config.recovery.max_tokens_continuation_retries
+                ),
+                iterations,
+                total_usage,
+            });
+        }
+
         if model_turn.text.trim().is_empty() {
             if let Some((attempt, prompt)) = recovery.on_empty_response() {
                 emit(
@@ -1188,13 +1219,28 @@ impl ActiveModelRoute {
         None
     }
 
-    fn switch_to(&mut self, target: ModelTarget) {
+    fn switch_to(&mut self, target: ModelTarget, max_tokens_escalated: bool) {
         self.attempted_models.push(self.model.clone());
         self.family = target.family;
         self.model = target.model;
         if let Some(target_max) = target.max_tokens {
-            self.max_tokens = Some(target_max);
+            self.max_tokens = if max_tokens_escalated {
+                Some(
+                    self.max_tokens
+                        .map_or(target_max, |cur| cur.min(target_max)),
+                )
+            } else {
+                Some(target_max)
+            };
         }
+    }
+}
+
+fn is_max_tokens_finish(reason: Option<&FinishReason>) -> bool {
+    match reason {
+        Some(FinishReason::Length) => true,
+        Some(FinishReason::Other(raw)) => raw == "max_tokens" || raw == "length",
+        _ => false,
     }
 }
 
@@ -1213,6 +1259,10 @@ struct ModelTurn {
 }
 
 impl ModelTurn {
+    fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.thinking.is_empty() && self.thinking_signature.is_none()
+    }
+
     fn into_text_assistant_message(self, family: ProviderFamily) -> Message {
         let mut content = Vec::new();
         if !self.thinking.is_empty() || self.thinking_signature.is_some() {
@@ -2806,11 +2856,279 @@ mod tests {
         assert_eq!(failing_fallback.recorded_requests().len(), 4);
     }
 
+    #[tokio::test]
+    async fn step31_max_tokens_silent_escalation_recovers_without_polluting_history() {
+        let provider = Arc::new(RecordingScriptedProvider::new(
+            ProviderFamily::Anthropic,
+            vec![
+                Ok(vec![
+                    Ok(StreamEvent::TextDelta {
+                        text: "Partial 8K output".into(),
+                    }),
+                    Ok(StreamEvent::Done {
+                        reason: FinishReason::Length,
+                    }),
+                ]),
+                Ok(vec![
+                    Ok(StreamEvent::TextDelta {
+                        text: "Complete 64K answer.".into(),
+                    }),
+                    Ok(StreamEvent::Done {
+                        reason: FinishReason::Stop,
+                    }),
+                ]),
+            ],
+        ));
+
+        let mut cfg = LoopConfig::new("claude-sonnet-4-6");
+        cfg.max_tokens = Some(8_192);
+        let agent = AgentLoop::new(
+            Arc::clone(&provider) as Arc<dyn LlmProvider>,
+            ToolRegistry::new(),
+            CompositeHook::new(),
+            cfg,
+        );
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut messages = vec![Message::user("write detailed plan")];
+        let outcome = agent
+            .run_turn(
+                "turn_max_tokens_stage1",
+                &mut messages,
+                &SteerQueue::new(),
+                Some(&tx),
+                CancellationToken::new(),
+            )
+            .await;
+        drop(tx);
+
+        assert!(matches!(
+            outcome,
+            TurnOutcome::Completed {
+                ref final_text,
+                iterations: 1,
+                ..
+            } if final_text == "Complete 64K answer."
+        ));
+
+        let reqs = provider.recorded_requests();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].max_tokens, Some(8_192));
+        assert_eq!(reqs[1].max_tokens, Some(65_536));
+        assert_eq!(
+            reqs[1].messages.len(),
+            1,
+            "must not pollute history on Stage-1 retry"
+        );
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].text_content(), "Complete 64K answer.");
+
+        while let Some(ev) = rx.recv().await {
+            assert!(
+                !matches!(ev, AgentEvent::RecoveryTriggered { .. }),
+                "silent Stage-1 escalation must not emit warning event: {ev:?}"
+            );
+            assert!(!matches!(
+                ev,
+                AgentEvent::TurnFinished {
+                    outcome: TurnOutcome::Failed { .. }
+                }
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn step31_max_tokens_bounded_continuation_caps_at_3() {
+        // 1 initial 64K call + 3 bounded continuations, all truncated => exits cleanly on attempt 4.
+        let truncated_interactions: Vec<VcrInteraction> = (0..4)
+            .map(|idx| VcrInteraction {
+                request_hash: "any".into(),
+                model: "claude-sonnet-4-6".into(),
+                initial_error: None,
+                items: vec![
+                    VcrItem::Event {
+                        event: StreamEvent::TextDelta {
+                            text: format!("chunk-{idx} "),
+                        },
+                    },
+                    VcrItem::Event {
+                        event: StreamEvent::Done {
+                            reason: FinishReason::Length,
+                        },
+                    },
+                ],
+            })
+            .collect();
+
+        let provider: Arc<dyn LlmProvider> = Arc::new(VcrProvider::from_interactions(
+            ProviderFamily::Anthropic,
+            truncated_interactions,
+            false,
+        ));
+        let mut cfg = LoopConfig::new("claude-sonnet-4-6");
+        cfg.max_tokens = Some(65_536);
+        let agent = AgentLoop::new(provider, ToolRegistry::new(), CompositeHook::new(), cfg);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut messages = vec![Message::user("endless output")];
+        let outcome = agent
+            .run_turn(
+                "turn_max_tokens_cap",
+                &mut messages,
+                &SteerQueue::new(),
+                Some(&tx),
+                CancellationToken::new(),
+            )
+            .await;
+        drop(tx);
+
+        assert!(matches!(
+            outcome,
+            TurnOutcome::Failed {
+                ref error,
+                iterations: 4,
+                ..
+            } if error.contains("exceeded max_tokens continuation budget (3)")
+        ));
+
+        let mut events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            events.push(ev);
+        }
+        assert!(
+            !events
+                .iter()
+                .any(|ev| matches!(ev, AgentEvent::RecoveryTriggered { .. })),
+            "recoverable MaxTokens continuations must not flash recovery warning events"
+        );
+        let failed_events = events
+            .iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    AgentEvent::TurnFinished {
+                        outcome: TurnOutcome::Failed { .. }
+                    }
+                )
+            })
+            .count();
+        assert_eq!(
+            failed_events, 1,
+            "only terminal TurnFinished(Failed) may be emitted"
+        );
+    }
+
+    #[tokio::test]
+    async fn step31_holds_back_recoverable_stream_context_overflow() {
+        use orangeagent_ai::VcrErrorKind;
+        use orangeagent_context::DeterministicFallbackSummarizer;
+
+        let overflow_stream_provider: Arc<dyn LlmProvider> =
+            Arc::new(VcrProvider::from_interactions(
+                ProviderFamily::OpenAiChat,
+                vec![
+                    VcrInteraction {
+                        request_hash: "any".into(),
+                        model: "deepseek-chat".into(),
+                        initial_error: None,
+                        items: vec![
+                            VcrItem::Event {
+                                event: StreamEvent::TextDelta {
+                                    text: "partial".into(),
+                                },
+                            },
+                            VcrItem::Error {
+                                error: VcrErrorKind::ContextOverflow {
+                                    message: "mid-stream prompt too long".into(),
+                                },
+                            },
+                        ],
+                    },
+                    VcrInteraction {
+                        request_hash: "any".into(),
+                        model: "deepseek-chat".into(),
+                        initial_error: None,
+                        items: vec![
+                            VcrItem::Event {
+                                event: StreamEvent::TextDelta {
+                                    text: "Recovered cleanly.".into(),
+                                },
+                            },
+                            VcrItem::Event {
+                                event: StreamEvent::Done {
+                                    reason: FinishReason::Stop,
+                                },
+                            },
+                        ],
+                    },
+                ],
+                false,
+            ));
+
+        let gov = ContextGovernance::new(
+            CompactionConfig {
+                context_window: 1_000,
+                watermark_ratio: 0.75,
+                protected_tail_ratio: 0.25,
+                min_protected_groups: 1,
+            },
+            SpillConfig::default(),
+            Arc::new(DeterministicFallbackSummarizer),
+            None,
+        );
+        let overflow_agent = AgentLoop::new(
+            overflow_stream_provider,
+            ToolRegistry::new(),
+            CompositeHook::new(),
+            LoopConfig::new("deepseek-chat"),
+        )
+        .with_context_governance(gov);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut msgs = Vec::new();
+        for i in 1..=8 {
+            msgs.push(Message::user(format!("Turn {i}: read module_{i}.rs")));
+            msgs.push(Message::assistant_text(format!("Reply {i} ").repeat(20)));
+        }
+        msgs.push(Message::user("Continue"));
+        let outcome = overflow_agent
+            .run_turn(
+                "turn_stream_overflow_holdback",
+                &mut msgs,
+                &SteerQueue::new(),
+                Some(&tx),
+                CancellationToken::new(),
+            )
+            .await;
+        drop(tx);
+
+        assert!(matches!(
+            outcome,
+            TurnOutcome::Completed { ref final_text, .. } if final_text == "Recovered cleanly."
+        ));
+        while let Some(ev) = rx.recv().await {
+            assert!(!matches!(
+                ev,
+                AgentEvent::TurnFinished {
+                    outcome: TurnOutcome::Failed { .. }
+                }
+            ));
+        }
+    }
+
     fn cross_fallback_primary_responses() -> Vec<ScriptedStream> {
         let to_stream = |events: Vec<StreamEvent>| -> ScriptedStream {
             Ok(events.into_iter().map(Ok).collect())
         };
         vec![
+            to_stream(vec![
+                StreamEvent::TextDelta {
+                    text: "Truncated".into(),
+                },
+                StreamEvent::Done {
+                    reason: FinishReason::Length,
+                },
+            ]),
             to_stream(vec![
                 StreamEvent::ThinkingDelta {
                     text: "anthropic thought".into(),
@@ -2975,5 +3293,87 @@ mod tests {
                 .all(|req| req.model == "claude-sonnet-4-6"),
             "non-consecutive 529s must not trigger fallback switch"
         );
+    }
+
+    #[tokio::test]
+    async fn step31_max_tokens_truncated_tool_call_continues_without_malformed_warning() {
+        let interactions = vec![
+            VcrInteraction {
+                request_hash: "any".into(),
+                model: "claude-sonnet-4-6".into(),
+                initial_error: None,
+                items: vec![
+                    VcrItem::Event {
+                        event: StreamEvent::ToolCallStart {
+                            index: 0,
+                            id: "call_cut".into(),
+                            name: "read".into(),
+                        },
+                    },
+                    VcrItem::Event {
+                        event: StreamEvent::ToolCallArgsDelta {
+                            index: 0,
+                            json_fragment: "{\"path\":\"trun".into(),
+                        },
+                    },
+                    VcrItem::Event {
+                        event: StreamEvent::Done {
+                            reason: FinishReason::Length,
+                        },
+                    },
+                ],
+            },
+            VcrInteraction {
+                request_hash: "any".into(),
+                model: "claude-sonnet-4-6".into(),
+                initial_error: None,
+                items: vec![
+                    VcrItem::Event {
+                        event: StreamEvent::TextDelta {
+                            text: "Completed after truncated tool call.".into(),
+                        },
+                    },
+                    VcrItem::Event {
+                        event: StreamEvent::Done {
+                            reason: FinishReason::Stop,
+                        },
+                    },
+                ],
+            },
+        ];
+
+        let provider: Arc<dyn LlmProvider> = Arc::new(VcrProvider::from_interactions(
+            ProviderFamily::Anthropic,
+            interactions,
+            false,
+        ));
+        let mut cfg = LoopConfig::new("claude-sonnet-4-6");
+        cfg.max_tokens = Some(65_536);
+        let agent = AgentLoop::new(provider, ToolRegistry::new(), CompositeHook::new(), cfg);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut messages = vec![Message::user("write big file")];
+        let outcome = agent
+            .run_turn(
+                "turn_truncated_tool_call",
+                &mut messages,
+                &SteerQueue::new(),
+                Some(&tx),
+                CancellationToken::new(),
+            )
+            .await;
+        drop(tx);
+
+        assert!(matches!(
+            outcome,
+            TurnOutcome::Completed { ref final_text, .. }
+                if final_text == "Completed after truncated tool call."
+        ));
+        while let Some(ev) = rx.recv().await {
+            assert!(
+                !matches!(ev, AgentEvent::RecoveryTriggered { .. }),
+                "truncated tool call on MaxTokens must not emit malformed JSON warning: {ev:?}"
+            );
+        }
     }
 }

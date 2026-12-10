@@ -11,6 +11,8 @@ const DEFAULT_INITIAL_BACKOFF_MS: u64 = 500;
 const DEFAULT_MAX_BACKOFF_MS: u64 = 32_000;
 const DEFAULT_JITTER_RATIO_PCT: u8 = 25;
 const DEFAULT_MAX_TOTAL_ATTEMPTS_PER_CALL: usize = 16;
+const DEFAULT_MAX_TOKENS_ESCALATION_TARGET: u32 = 65_536;
+const DEFAULT_MAX_TOKENS_CONTINUATION_RETRIES: usize = 3;
 
 const fn default_max_empty_retries() -> usize {
     DEFAULT_MAX_EMPTY_RETRIES
@@ -35,6 +37,12 @@ const fn default_jitter_ratio_pct() -> u8 {
 }
 const fn default_max_total_attempts_per_call() -> usize {
     DEFAULT_MAX_TOTAL_ATTEMPTS_PER_CALL
+}
+const fn default_max_tokens_escalation_target() -> u32 {
+    DEFAULT_MAX_TOKENS_ESCALATION_TARGET
+}
+const fn default_max_tokens_continuation_retries() -> usize {
+    DEFAULT_MAX_TOKENS_CONTINUATION_RETRIES
 }
 
 /// Bounded self-healing limits for transient LLM API errors and output glitches.
@@ -64,6 +72,12 @@ pub struct RecoveryConfig {
     /// Hard safety ceiling on total provider calls within a single `invoke_model` invocation.
     #[serde(default = "default_max_total_attempts_per_call")]
     pub max_total_attempts_per_call: usize,
+    /// Stage-1 silent `max_tokens` escalation target when truncated by `FinishReason::Length`.
+    #[serde(default = "default_max_tokens_escalation_target")]
+    pub max_tokens_escalation_target: u32,
+    /// Maximum Stage-2 bounded continuation prompts after `max_tokens` escalation (default: 3).
+    #[serde(default = "default_max_tokens_continuation_retries")]
+    pub max_tokens_continuation_retries: usize,
 }
 
 impl Default for RecoveryConfig {
@@ -77,6 +91,8 @@ impl Default for RecoveryConfig {
             max_backoff_ms: DEFAULT_MAX_BACKOFF_MS,
             jitter_ratio_pct: DEFAULT_JITTER_RATIO_PCT,
             max_total_attempts_per_call: DEFAULT_MAX_TOTAL_ATTEMPTS_PER_CALL,
+            max_tokens_escalation_target: DEFAULT_MAX_TOKENS_ESCALATION_TARGET,
+            max_tokens_continuation_retries: DEFAULT_MAX_TOKENS_CONTINUATION_RETRIES,
         }
     }
 }
@@ -104,6 +120,8 @@ pub struct RecoveryState {
     transient_attempts: usize,
     consecutive_529: usize,
     total_api_attempts: usize,
+    max_tokens_escalated: bool,
+    max_tokens_continuation_attempts: usize,
 }
 
 impl RecoveryState {
@@ -115,13 +133,16 @@ impl RecoveryState {
             transient_attempts: 0,
             consecutive_529: 0,
             total_api_attempts: 0,
+            max_tokens_escalated: false,
+            max_tokens_continuation_attempts: 0,
         }
     }
 
-    /// Clear consecutive failure counters after valid model progress.
+    /// Clear consecutive failure counters after valid non-truncated model progress.
     pub fn reset(&mut self) {
         self.empty_attempts = 0;
         self.malformed_json_attempts = 0;
+        self.max_tokens_continuation_attempts = 0;
     }
 
     /// Reset per-call API attempt counters at the beginning of a model invocation.
@@ -135,6 +156,11 @@ impl RecoveryState {
     pub fn on_model_success(&mut self) {
         self.transient_attempts = 0;
         self.consecutive_529 = 0;
+    }
+
+    /// Whether Stage-1 silent `max_tokens` escalation has already occurred in this turn.
+    pub fn is_max_tokens_escalated(&self) -> bool {
+        self.max_tokens_escalated
     }
 
     /// Compute retry delay in milliseconds.
@@ -200,6 +226,40 @@ impl RecoveryState {
             attempt: self.transient_attempts,
             delay_ms,
         }
+    }
+
+    /// Attempt Stage-1 silent `max_tokens` escalation (e.g., 8K -> 64K) on truncation.
+    ///
+    /// Returns `Some(escalated_max_tokens)` at most once per turn when `current_max_tokens`
+    /// is unset or smaller than `max_tokens_escalation_target`.
+    pub fn try_escalate_max_tokens(&mut self, current_max_tokens: Option<u32>) -> Option<u32> {
+        if self.max_tokens_escalated {
+            return None;
+        }
+        let target = self.config.max_tokens_escalation_target;
+        if current_max_tokens.is_none_or(|current| current < target) {
+            self.max_tokens_escalated = true;
+            Some(target)
+        } else {
+            self.max_tokens_escalated = true;
+            None
+        }
+    }
+
+    /// Attempt Stage-2 bounded continuation after `max_tokens` truncation.
+    ///
+    /// Returns `Some((attempt, continuation_prompt))` while within
+    /// `max_tokens_continuation_retries`, or `None` once exhausted.
+    pub fn on_max_tokens_continuation(&mut self) -> Option<(usize, String)> {
+        if self.max_tokens_continuation_attempts >= self.config.max_tokens_continuation_retries {
+            return None;
+        }
+        self.max_tokens_continuation_attempts += 1;
+        let prompt =
+            "Your previous response was truncated because it reached the max_tokens limit. \
+                      Continue directly from where you stopped without repeating earlier content."
+                .to_string();
+        Some((self.max_tokens_continuation_attempts, prompt))
     }
 
     /// Record an empty assistant response (no text and no tool calls).
@@ -368,5 +428,21 @@ mod tests {
             state.on_transient_error(true, None, true),
             TransientDecision::RetryAfterDelay { attempt: 1, .. }
         ));
+    }
+
+    #[test]
+    fn max_tokens_two_stage_recovery_respects_escalation_and_continuation_cap() {
+        let mut state = RecoveryState::new(RecoveryConfig::default());
+
+        assert_eq!(state.try_escalate_max_tokens(Some(8_192)), Some(65_536));
+        assert_eq!(state.try_escalate_max_tokens(Some(8_192)), None);
+
+        assert_eq!(state.on_max_tokens_continuation().map(|(n, _)| n), Some(1));
+        assert_eq!(state.on_max_tokens_continuation().map(|(n, _)| n), Some(2));
+        assert_eq!(state.on_max_tokens_continuation().map(|(n, _)| n), Some(3));
+        assert!(state.on_max_tokens_continuation().is_none());
+
+        state.reset();
+        assert_eq!(state.on_max_tokens_continuation().map(|(n, _)| n), Some(1));
     }
 }
