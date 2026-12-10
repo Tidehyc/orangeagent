@@ -127,7 +127,17 @@ impl ContextGovernance {
             .take()
     }
 
-    async fn maybe_spill(&self, turn_id: &str, call_id: &str, content: String) -> String {
+    async fn maybe_spill(
+        &self,
+        turn_id: &str,
+        call_id: &str,
+        tool_name: &str,
+        content: String,
+    ) -> String {
+        // Exempt `read` so paging through a previously spilled file never re-spills in a loop.
+        if tool_name == "read" {
+            return content;
+        }
         let Some(dir) = &self.spill_artifacts_dir else {
             return content;
         };
@@ -689,10 +699,11 @@ impl AgentLoop {
                                 name,
                                 output,
                             } => {
-                                tool_outcomes.push((name, output.is_error));
+                                tool_outcomes.push((name.clone(), output.is_error));
                                 let content = match &self.context_governance {
                                     Some(gov) => {
-                                        gov.maybe_spill(turn_id, &call_id, output.content).await
+                                        gov.maybe_spill(turn_id, &call_id, &name, output.content)
+                                            .await
                                     }
                                     None => output.content,
                                 };
@@ -719,10 +730,11 @@ impl AgentLoop {
                             name,
                             output,
                         } => {
-                            tool_outcomes.push((name, output.is_error));
+                            tool_outcomes.push((name.clone(), output.is_error));
                             let content = match &self.context_governance {
                                 Some(gov) => {
-                                    gov.maybe_spill(turn_id, &call_id, output.content).await
+                                    gov.maybe_spill(turn_id, &call_id, &name, output.content)
+                                        .await
                                 }
                                 None => output.content,
                             };
@@ -1739,6 +1751,116 @@ mod tests {
             })
         });
         assert!(spilled, "expected oversized tool output to spill to disk");
+        let _ = std::fs::remove_dir_all(&spill_dir);
+    }
+
+    #[tokio::test]
+    async fn read_tool_output_is_exempt_from_spill_to_prevent_loop() {
+        use orangeagent_context::DeterministicFallbackSummarizer;
+
+        struct ReadToolStub;
+        #[async_trait]
+        impl Tool for ReadToolStub {
+            fn name(&self) -> &str {
+                "read"
+            }
+
+            fn description(&self) -> &str {
+                "Read oversized file content"
+            }
+
+            fn parameters_schema(&self) -> Value {
+                json!({ "type": "object" })
+            }
+
+            async fn execute(&self, _args: Value, _ctx: &ToolContext) -> ToolOutput {
+                ToolOutput::ok("line\n".repeat(7_000))
+            }
+        }
+
+        let provider = replay_provider(vec![
+            vec![
+                StreamEvent::ToolCallStart {
+                    index: 0,
+                    id: "call_read_1".into(),
+                    name: "read".into(),
+                },
+                StreamEvent::ToolCallArgsDelta {
+                    index: 0,
+                    json_fragment: "{}".into(),
+                },
+                StreamEvent::Done {
+                    reason: FinishReason::ToolCalls,
+                },
+            ],
+            vec![
+                StreamEvent::TextDelta {
+                    text: "Read finished without re-spilling.".into(),
+                },
+                StreamEvent::Done {
+                    reason: FinishReason::Stop,
+                },
+            ],
+        ]);
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(ReadToolStub));
+
+        let spill_dir =
+            std::env::temp_dir().join(format!("oa-core-read-exempt-{}", std::process::id()));
+        let gov = ContextGovernance::new(
+            CompactionConfig {
+                context_window: 100_000,
+                watermark_ratio: 0.75,
+                protected_tail_ratio: 0.25,
+                min_protected_groups: 1,
+            },
+            SpillConfig {
+                max_inline_bytes: 512,
+                max_inline_lines: 40,
+                head_lines: 5,
+                tail_lines: 5,
+            },
+            Arc::new(DeterministicFallbackSummarizer),
+            Some(spill_dir.clone()),
+        );
+
+        let agent = AgentLoop::new(
+            provider,
+            registry,
+            CompositeHook::new(),
+            LoopConfig::new("deepseek-chat"),
+        )
+        .with_context_governance(gov);
+
+        let mut messages = vec![Message::user("Read the spilled file")];
+        let outcome = agent
+            .run_turn(
+                "turn_read_exempt",
+                &mut messages,
+                &SteerQueue::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        let read_result = messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .find_map(|b| match b {
+                ContentBlock::ToolResult { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .expect("read tool result");
+        assert!(
+            !read_result.contains("Full output saved to"),
+            "read output must not be spilled"
+        );
+        assert!(
+            read_result.len() > 30_000,
+            "expected full >30KB read output inline"
+        );
         let _ = std::fs::remove_dir_all(&spill_dir);
     }
 

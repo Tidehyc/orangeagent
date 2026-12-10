@@ -126,8 +126,21 @@ fn read_file_sync(
     let text = String::from_utf8(bytes.clone())
         .map_err(|_| format!("`{raw_path}` is not valid UTF-8 text"))?;
 
-    // Record full-file digest so Step 7 edit/write can verify the file was read first.
-    workspace.read_tracker().record_read(canonical, &bytes);
+    // Deduplicate identical repeat reads of unchanged files/ranges.
+    if workspace
+        .read_tracker()
+        .is_unchanged_range(&canonical, offset, limit, &bytes)
+    {
+        let rel = workspace.display_relative(&canonical);
+        return Ok(format!(
+            "FILE_UNCHANGED_STUB: `{rel}` (offset={offset}, limit={limit}) has not changed since it was last read; refer to the earlier `read` output in this conversation."
+        ));
+    }
+
+    // Record full-file and range digest so Step 7 edit/write and repeat-read deduplication stay accurate.
+    workspace
+        .read_tracker()
+        .record_read_range(canonical, offset, limit, &bytes);
 
     let lines: Vec<&str> = text.lines().collect();
     let total_lines = lines.len();
@@ -216,5 +229,60 @@ mod tests {
             .execute(json!({ "path": "../../etc/passwd" }), &dummy_ctx())
             .await;
         assert!(esc_out.is_error);
+    }
+
+    #[tokio::test]
+    async fn read_returns_unchanged_stub_for_repeat_range_and_recovers_on_change() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("notes.txt");
+        std::fs::write(&file, "alpha\nbeta\ngamma\ndelta\n").expect("write");
+
+        let ws = WorkspaceContext::new(dir.path()).expect("ws");
+        let tool = ReadTool::new(ws);
+
+        // First read of lines 1..=2 returns full content.
+        let first = tool
+            .execute(
+                json!({ "path": "notes.txt", "offset": 1, "limit": 2 }),
+                &dummy_ctx(),
+            )
+            .await;
+        assert!(!first.is_error);
+        assert!(first.content.contains("   1 | alpha"));
+        assert!(first.content.contains("   2 | beta"));
+
+        // Second read of the same file & range returns FILE_UNCHANGED_STUB.
+        let repeat = tool
+            .execute(
+                json!({ "path": "notes.txt", "offset": 1, "limit": 2 }),
+                &dummy_ctx(),
+            )
+            .await;
+        assert!(!repeat.is_error);
+        assert!(repeat.content.starts_with("FILE_UNCHANGED_STUB:"));
+        assert!(!repeat.content.contains("   1 | alpha"));
+
+        // Different range on the same unchanged file still returns full lines.
+        let other_range = tool
+            .execute(
+                json!({ "path": "notes.txt", "offset": 3, "limit": 2 }),
+                &dummy_ctx(),
+            )
+            .await;
+        assert!(!other_range.is_error);
+        assert!(other_range.content.contains("   3 | gamma"));
+        assert!(other_range.content.contains("   4 | delta"));
+
+        // After modifying the file, reading lines 1..=2 returns updated content.
+        std::fs::write(&file, "ALPHA_V2\nbeta\ngamma\ndelta\n").expect("rewrite");
+        let after_edit = tool
+            .execute(
+                json!({ "path": "notes.txt", "offset": 1, "limit": 2 }),
+                &dummy_ctx(),
+            )
+            .await;
+        assert!(!after_edit.is_error);
+        assert!(after_edit.content.contains("   1 | ALPHA_V2"));
+        assert!(!after_edit.content.starts_with("FILE_UNCHANGED_STUB:"));
     }
 }

@@ -3,14 +3,20 @@ use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+#[derive(Debug, Default)]
+struct ReadTrackerState {
+    hashes: HashMap<PathBuf, u64>,
+    ranges: HashMap<(PathBuf, usize, usize), u64>,
+}
+
 /// Shared tracker of files read during the current session.
 ///
 /// Records a deterministic 64-bit FNV-1a content digest for every file read via `read`,
-/// enabling downstream `edit`/`write` tools (Step 7) to block blind edits and detect
-/// external modifications between read and write.
+/// enabling downstream `edit`/`write` tools (Step 7) to block blind edits, detect
+/// external modifications between read and write, and deduplicate unchanged repeat reads.
 #[derive(Debug, Default, Clone)]
 pub struct ReadFileTracker {
-    hashes: Arc<Mutex<HashMap<PathBuf, u64>>>,
+    state: Arc<Mutex<ReadTrackerState>>,
 }
 
 impl ReadFileTracker {
@@ -18,32 +24,75 @@ impl ReadFileTracker {
         Self::default()
     }
 
-    /// Record that `canonical_path` was read with `content`.
+    /// Record that `canonical_path` was read or written with `content`.
+    ///
+    /// Invalidates cached range-level read digests for `canonical_path` so subsequent
+    /// `read` calls after an `edit`/`write` return fresh content.
     pub fn record_read(&self, canonical_path: PathBuf, content: &[u8]) {
         let digest = fnv1a_64(content);
         let mut guard = self
-            .hashes
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.insert(canonical_path, digest);
+        guard
+            .ranges
+            .retain(|(path, _, _), _| path != &canonical_path);
+        guard.hashes.insert(canonical_path, digest);
+    }
+
+    /// Record that `canonical_path` was read for a specific `(offset, limit)` window.
+    pub fn record_read_range(
+        &self,
+        canonical_path: PathBuf,
+        offset: usize,
+        limit: usize,
+        content: &[u8],
+    ) {
+        let digest = fnv1a_64(content);
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.hashes.insert(canonical_path.clone(), digest);
+        guard.ranges.insert((canonical_path, offset, limit), digest);
+    }
+
+    /// Return `true` iff `canonical_path` was previously read at `(offset, limit)`
+    /// and its current bytes on disk match the recorded digest.
+    pub fn is_unchanged_range(
+        &self,
+        canonical_path: &Path,
+        offset: usize,
+        limit: usize,
+        current_content: &[u8],
+    ) -> bool {
+        let current_digest = fnv1a_64(current_content);
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .ranges
+            .get(&(canonical_path.to_path_buf(), offset, limit))
+            .is_some_and(|recorded| *recorded == current_digest)
     }
 
     /// Return `true` if `canonical_path` has been read at least once in this session.
     pub fn has_read(&self, canonical_path: &Path) -> bool {
         let guard = self
-            .hashes
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.contains_key(canonical_path)
+        guard.hashes.contains_key(canonical_path)
     }
 
     /// Return the last recorded content hash for `canonical_path`, if any.
     pub fn recorded_hash(&self, canonical_path: &Path) -> Option<u64> {
         let guard = self
-            .hashes
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.get(canonical_path).copied()
+        guard.hashes.get(canonical_path).copied()
     }
 
     /// Return `true` iff `canonical_path` was previously read and its current bytes match.
