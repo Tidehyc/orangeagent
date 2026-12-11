@@ -253,28 +253,39 @@ impl ContextGovernance {
     }
 
     fn emit_prefix_drift_if_needed(&self, check: &PrefixCheck, events: Option<&EventSink>) {
-        if let PrefixCheck::Drifted {
-            expected,
-            actual,
-            system_changed,
-            tools_changed,
-        } = check
-        {
-            let mut last = self
-                .last_drift_hash
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if last.as_deref() != Some(actual.combined_hash.as_str()) {
-                *last = Some(actual.combined_hash.clone());
-                emit(
-                    events,
-                    AgentEvent::PrefixDrifted {
-                        expected_hash: expected.combined_hash.clone(),
-                        actual_hash: actual.combined_hash.clone(),
-                        system_changed: *system_changed,
-                        tools_changed: *tools_changed,
-                    },
-                );
+        match check {
+            PrefixCheck::Stable(_) | PrefixCheck::Pinned(_) => {
+                let mut last = self
+                    .last_drift_hash
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *last = None;
+            }
+            PrefixCheck::Drifted {
+                expected,
+                actual,
+                system_changed,
+                tools_changed,
+            } => {
+                if events.is_none() {
+                    return;
+                }
+                let mut last = self
+                    .last_drift_hash
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if last.as_deref() != Some(actual.combined_hash.as_str()) {
+                    *last = Some(actual.combined_hash.clone());
+                    emit(
+                        events,
+                        AgentEvent::PrefixDrifted {
+                            expected_hash: expected.combined_hash.clone(),
+                            actual_hash: actual.combined_hash.clone(),
+                            system_changed: *system_changed,
+                            tools_changed: *tools_changed,
+                        },
+                    );
+                }
             }
         }
     }

@@ -172,14 +172,22 @@ where
     let workspace = extensions.apply_read_roots(workspace);
     let external_hooks = extensions.hook_runner().map(Arc::new);
 
+    let mut session_store = match &args.session {
+        Some(path) => Some(open_session_store(path, workspace.root())?),
+        None => None,
+    };
+
     // Route OpenAI prompt-cache lookups by session so multi-turn and
     // multi-iteration requests stick to the same cache shard. Without a
     // session file, fall back to a per-process key (still stable across the
     // iterations of this turn).
-    let prompt_cache_key = args
-        .session
-        .as_deref()
-        .map_or_else(make_turn_id, default_session_id);
+    let prompt_cache_key = match (&args.session, &session_store) {
+        (_, Some(store)) if store.session_id().is_some() => {
+            store.session_id().unwrap_or_default().to_owned()
+        }
+        (Some(path), _) => default_session_id(path),
+        (None, _) => make_turn_id(),
+    };
     let provider = build_provider_with_options(
         args.provider,
         args.base_url.as_deref(),
@@ -247,11 +255,6 @@ where
         "orangeagent run is non-interactive",
     ));
     register_agent_tools(&mut registry, subagent, ask_user);
-
-    let mut session_store = match &args.session {
-        Some(path) => Some(open_session_store(path, workspace.root())?),
-        None => None,
-    };
 
     let mut messages: Vec<Message> = match &session_store {
         Some(store) => store
@@ -523,7 +526,12 @@ impl ProviderBuildOptions {
         Self {
             prompt_cache_key,
             thinking_budget: tuning.thinking_budget,
-            reasoning_effort: tuning.reasoning_effort.clone(),
+            reasoning_effort: tuning
+                .reasoning_effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
             cache_ttl_1h: tuning.cache_ttl_1h,
         }
     }
@@ -591,8 +599,13 @@ pub(crate) fn build_provider_with_options(
             if let Some(cache_key) = &options.prompt_cache_key {
                 config = config.with_prompt_cache_key(cache_key.clone());
             }
-            if let Some(effort) = &options.reasoning_effort {
-                config = config.with_reasoning_effort(effort.clone());
+            if let Some(effort) = options
+                .reasoning_effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                config = config.with_reasoning_effort(effort.to_owned());
             }
             Arc::new(OpenAiResponsesProvider::new(config))
         }
@@ -1089,15 +1102,11 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            finished_tools,
-            vec![
-                ("read", false),
-                ("glob", false),
-                ("edit", false),
-                ("bash", false),
-            ]
-        );
+        assert_eq!(finished_tools.len(), 4);
+        // `read` and `glob` execute concurrently via StreamingToolExecutor, so either may finish first.
+        assert!(finished_tools[..2].contains(&("read", false)));
+        assert!(finished_tools[..2].contains(&("glob", false)));
+        assert_eq!(finished_tools[2..], [("edit", false), ("bash", false)]);
 
         // Session JSONL persisted all turn messages and reloads cleanly.
         assert!(report.persisted_entries >= 8);
@@ -1711,5 +1720,39 @@ mod tests {
         .expect("responses provider builds with cache key");
         assert_eq!(provider.family(), ProviderFamily::OpenAiResponses);
         assert!(ProviderBuildOptions::default().prompt_cache_key.is_none());
+
+        let tuning = crate::cli::ProviderTuningArgs {
+            thinking_budget: Some(2048),
+            reasoning_effort: Some("   ".into()),
+            cache_ttl_1h: true,
+        };
+        let from_tuning = ProviderBuildOptions::from_tuning(&tuning, Some("sess-43".into()));
+        assert_eq!(from_tuning.thinking_budget, Some(2048));
+        assert!(from_tuning.reasoning_effort.is_none());
+        assert!(from_tuning.cache_ttl_1h);
+
+        let anthropic = build_provider_with_options(
+            ProviderArg::Anthropic,
+            Some("http://localhost:0"),
+            Some("test-key"),
+            None,
+            None,
+            false,
+            &from_tuning,
+        )
+        .expect("anthropic provider builds with thinking budget and 1h ttl");
+        assert_eq!(anthropic.family(), ProviderFamily::Anthropic);
+
+        let gemini = build_provider_with_options(
+            ProviderArg::Gemini,
+            Some("http://localhost:0/v1beta"),
+            Some("test-key"),
+            None,
+            None,
+            false,
+            &from_tuning,
+        )
+        .expect("gemini provider builds with thinking budget");
+        assert_eq!(gemini.family(), ProviderFamily::Gemini);
     }
 }
