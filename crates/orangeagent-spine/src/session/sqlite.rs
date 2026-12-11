@@ -206,7 +206,22 @@ impl SqliteSessionIndex {
         sessions_dir: impl AsRef<Path>,
         pricing: &PricingCatalog,
     ) -> Result<RebuildReport, SqliteIndexError> {
-        let files = collect_jsonl_files(sessions_dir.as_ref())?;
+        self.rebuild_from_jsonl_dirs(&[sessions_dir.as_ref().to_path_buf()], pricing)
+    }
+
+    /// Wipe all derived tables and deterministically rebuild them from all `*.jsonl`
+    /// files across one or more session directories.
+    pub fn rebuild_from_jsonl_dirs<P: AsRef<Path>>(
+        &self,
+        sessions_dirs: &[P],
+        pricing: &PricingCatalog,
+    ) -> Result<RebuildReport, SqliteIndexError> {
+        let mut files = Vec::new();
+        for dir in sessions_dirs {
+            files.extend(collect_jsonl_files(dir.as_ref())?);
+        }
+        files.sort();
+        files.dedup();
 
         let mut guard = self.lock_conn();
         let tx = guard.transaction()?;

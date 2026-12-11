@@ -24,7 +24,7 @@ pub struct MarkdownStreamParser {
 impl MarkdownStreamParser {
     #[must_use]
     pub fn new() -> Self {
-        Self::with_theme(Theme::truecolor())
+        Self::with_theme(Theme::default())
     }
 
     #[must_use]
@@ -113,7 +113,7 @@ impl MarkdownStreamParser {
 /// Render a complete Markdown string into styled `Line<'static>` items using the default theme.
 #[must_use]
 pub fn render_markdown_block(text: &str) -> Vec<Line<'static>> {
-    render_markdown_block_with_theme(text, Theme::truecolor())
+    render_markdown_block_with_theme(text, Theme::default())
 }
 
 /// Render a complete Markdown string into styled `Line<'static>` items using `theme`.
@@ -146,7 +146,7 @@ pub fn looks_like_diff(text: &str) -> bool {
 /// Style a unified diff payload into colored `Line<'static>` rows using the default theme.
 #[must_use]
 pub fn style_diff_lines(text: &str) -> Vec<Line<'static>> {
-    style_diff_lines_with_theme(text, Theme::truecolor())
+    style_diff_lines_with_theme(text, Theme::default())
 }
 
 /// Style a unified diff payload into colored `Line<'static>` rows using `theme`.

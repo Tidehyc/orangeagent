@@ -320,11 +320,22 @@ impl McpClientManager {
     }
 
     /// Re-query `tools/list` across active sessions and atomically swap the BM25 catalog.
+    ///
+    /// Preserves prior catalog entries for any server whose `tools/list` call transiently fails.
     pub async fn refresh_catalog(&self) -> usize {
+        let prev_tools = self.tools_snapshot();
         let mut all_tools = Vec::new();
-        for session in self.sessions.values() {
-            if let Ok(tools) = session.list_tools().await {
-                all_tools.extend(tools);
+        for (server_name, session) in &self.sessions {
+            match session.list_tools().await {
+                Ok(tools) => all_tools.extend(tools),
+                Err(_) => {
+                    all_tools.extend(
+                        prev_tools
+                            .iter()
+                            .filter(|tool| tool.server == *server_name)
+                            .cloned(),
+                    );
+                }
             }
         }
         let count = all_tools.len();

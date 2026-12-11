@@ -37,12 +37,10 @@ pub fn run_sessions_command(args: &SessionsArgs) -> Result<String, String> {
             format_usage_summary(session.as_deref(), &summary, *json)
         }
         SessionSubcommand::Rebuild { json } => {
-            let sessions_dir = data_dir.join("sessions");
-            std::fs::create_dir_all(&sessions_dir)
-                .map_err(|err| format!("failed to create `{}`: {err}", sessions_dir.display()))?;
+            let session_dirs = discover_session_dirs(&data_dir);
             let pricing = load_layered_pricing_catalog(&data_dir);
             let report = index
-                .rebuild_from_jsonl_dir(&sessions_dir, &pricing)
+                .rebuild_from_jsonl_dirs(&session_dirs, &pricing)
                 .map_err(|err| format!("failed to rebuild SQLite index: {err}"))?;
             format_rebuild_report(&report, *json)
         }
@@ -81,22 +79,53 @@ pub fn run_sessions_command(args: &SessionsArgs) -> Result<String, String> {
     }
 }
 
+fn discover_session_dirs(data_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let daemon_sessions = data_dir.join("sessions");
+    if daemon_sessions.is_dir() {
+        dirs.push(daemon_sessions);
+    }
+    let projects_dir = data_dir.join("projects");
+    if let Ok(entries) = std::fs::read_dir(projects_dir) {
+        for entry in entries.flatten() {
+            let proj_sessions = entry.path().join("sessions");
+            if proj_sessions.is_dir() {
+                dirs.push(proj_sessions);
+            }
+        }
+    }
+    dirs
+}
+
 fn resolve_session_path(data_dir: &Path, session_id_or_path: &str) -> Result<PathBuf, String> {
     let candidate = Path::new(session_id_or_path);
     if candidate.is_file() {
         return Ok(candidate.to_path_buf());
     }
-    if session_id_or_path.is_empty()
-        || !session_id_or_path
+    let normalized = session_id_or_path
+        .strip_suffix(".jsonl")
+        .unwrap_or(session_id_or_path);
+    if normalized.is_empty()
+        || !normalized
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
-        || session_id_or_path.contains("..")
+        || normalized.contains("..")
     {
         return Err(format!("invalid session identifier `{session_id_or_path}`"));
     }
-    Ok(data_dir
+    let daemon_path = data_dir
         .join("sessions")
-        .join(format!("{session_id_or_path}.jsonl")))
+        .join(format!("{normalized}.jsonl"));
+    if daemon_path.is_file() {
+        return Ok(daemon_path);
+    }
+    for dir in discover_session_dirs(data_dir) {
+        let proj_path = dir.join(format!("{normalized}.jsonl"));
+        if proj_path.is_file() {
+            return Ok(proj_path);
+        }
+    }
+    Ok(daemon_path)
 }
 
 fn format_sessions_list(sessions: &[SessionRecord], json: bool) -> Result<String, String> {
@@ -282,5 +311,60 @@ mod tests {
             .expect("get after")
             .expect("exists");
         assert_eq!(after.title.as_deref(), Some("Auth Refactor"));
+    }
+
+    #[test]
+    fn sessions_rebuild_and_rename_discover_tui_project_sessions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tui_sessions_dir = dir
+            .path()
+            .join("projects")
+            .join("ws-hash-1")
+            .join("sessions");
+        std::fs::create_dir_all(&tui_sessions_dir).expect("mkdir tui");
+        let tui_path = tui_sessions_dir.join("tui-sess-1.jsonl");
+        let mut tui_store = JsonlSessionStore::open_or_create(
+            &tui_path,
+            "tui-sess-1",
+            "/tmp/ws",
+            Some("TUI Initial".to_owned()),
+        )
+        .expect("open tui store");
+        tui_store
+            .append_message(
+                Message::assistant_text("tui reply"),
+                Some("gpt-4o-mini".to_owned()),
+                None,
+                None,
+            )
+            .expect("append tui message");
+
+        let rebuild_all = run_sessions_command(&SessionsArgs {
+            data_dir: Some(dir.path().to_path_buf()),
+            subcommand: SessionSubcommand::Rebuild { json: true },
+        })
+        .expect("rebuild tui projects");
+        let rebuild_all_json: serde_json::Value = serde_json::from_str(&rebuild_all).expect("json");
+        assert_eq!(rebuild_all_json["sessions_indexed"], 1);
+
+        let tui_renamed = run_sessions_command(&SessionsArgs {
+            data_dir: Some(dir.path().to_path_buf()),
+            subcommand: SessionSubcommand::Rename {
+                session_id: "tui-sess-1".to_owned(),
+                title: "TUI Renamed".to_owned(),
+                json: false,
+            },
+        })
+        .expect("rename tui session by id");
+        assert!(tui_renamed.contains("TUI Renamed"));
+        let idx = SqliteSessionIndex::open(dir.path().join("index.sqlite")).expect("open db");
+        assert_eq!(
+            idx.get_session("tui-sess-1")
+                .expect("get tui")
+                .expect("tui exists")
+                .title
+                .as_deref(),
+            Some("TUI Renamed")
+        );
     }
 }

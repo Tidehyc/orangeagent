@@ -183,7 +183,7 @@ struct DaemonRuntimeConfig {
     explore_provider: Option<Arc<dyn LlmProvider>>,
     compactor_provider: Option<Arc<dyn LlmProvider>>,
     compactor_model: Option<String>,
-    fallback_providers: Vec<Arc<dyn LlmProvider>>,
+    fallback_providers: Vec<(String, Arc<dyn LlmProvider>)>,
     provider: Arc<dyn LlmProvider>,
     system_prompt: String,
     max_iterations: usize,
@@ -304,14 +304,20 @@ impl TurnExecutor for DaemonTurnExecutor {
             self.runtime.workspace.root().join(".tasks"),
         ))));
         if let Some(index) = &self.runtime.memory_index {
-            let rewrite_model = self
-                .runtime
-                .explore_model
-                .as_deref()
-                .unwrap_or(&self.runtime.model);
+            let (rewrite_provider, rewrite_model) = match (
+                self.runtime.explore_provider.as_ref(),
+                self.runtime.explore_model.as_deref(),
+            ) {
+                (Some(ep), Some(em)) => (Arc::clone(ep), em),
+                (_, Some(em)) => (Arc::clone(&self.runtime.provider), em),
+                (_, None) => (
+                    Arc::clone(&self.runtime.provider),
+                    self.runtime.model.as_str(),
+                ),
+            };
             registry.register(Arc::new(
                 MemorySearchTool::new(Arc::clone(index))
-                    .with_hybrid_rewrite(Arc::clone(&self.runtime.provider), rewrite_model),
+                    .with_hybrid_rewrite(rewrite_provider, rewrite_model),
             ));
         }
         if let Some(mcp) = &self.runtime.mcp_manager {
@@ -372,6 +378,7 @@ impl TurnExecutor for DaemonTurnExecutor {
         config.system = Some(self.runtime.system_prompt.clone());
         config.max_iterations = self.runtime.max_iterations;
         config.fallback_model = self.runtime.fallback_model.clone();
+        config.model_profile = Some(self.runtime.role_profile.clone());
 
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
         let hub_for_events = Arc::clone(&session.hub);
@@ -385,8 +392,9 @@ impl TurnExecutor for DaemonTurnExecutor {
             AgentLoop::new(Arc::clone(&self.runtime.provider), registry, hooks, config)
                 .with_context_governance(context_governance.clone())
                 .with_fork_snapshot(fork_snapshot);
-        for fallback_prov in &self.runtime.fallback_providers {
-            agent_loop = agent_loop.with_fallback_provider(Arc::clone(fallback_prov));
+        for (fb_model, fallback_prov) in &self.runtime.fallback_providers {
+            agent_loop = agent_loop
+                .with_fallback_target_provider(fb_model.clone(), Arc::clone(fallback_prov));
         }
         let outcome = agent_loop
             .run_turn(

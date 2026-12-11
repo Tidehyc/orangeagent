@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use orangeagent_core::{AgentHook, HookDecision, HookEvent, HookPhase};
 use orangeagent_sandbox::{
-    ApprovalBroker, ApprovalOutcome, CommandGuard, GuardDecision, OperationRequest, SandboxProfile,
+    ApprovalBroker, ApprovalOutcome, CommandGuard, GuardDecision, OperationRequest, RiskAssessment,
+    RiskCategory, SandboxProfile,
 };
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -129,7 +130,19 @@ impl AgentHook for ApprovalGuardHook {
             return HookDecision::PassThrough;
         };
 
-        let assessment = self.guard.assess(&op);
+        let assessment = if self.sandbox_profile == SandboxProfile::ReadOnly
+            && matches!(tool_name, "write" | "edit")
+        {
+            RiskAssessment::require_approval(
+                RiskCategory::OutsideWorkspaceWrite,
+                "profile:read_only",
+                format!(
+                    "file modification via `{tool_name}` requires approval under ReadOnly sandbox profile"
+                ),
+            )
+        } else {
+            self.guard.assess(&op)
+        };
         let GuardDecision::RequireApproval { reason, .. } = &assessment.decision else {
             return HookDecision::PassThrough;
         };
@@ -313,6 +326,31 @@ mod tests {
 
         let bash_ev = tool_event("bash", json!({ "command": "echo hello" }));
         assert_eq!(hook.on_event(&bash_ev).await, HookDecision::PassThrough);
+        driver.await.expect("join");
+    }
+
+    #[tokio::test]
+    async fn read_only_profile_gates_in_process_write_and_edit_tools() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (broker, mut rx) = ApprovalBroker::channel();
+        let hook = ApprovalGuardHook::new("s1", dir.path(), broker, CancellationToken::new())
+            .with_sandbox_profile(SandboxProfile::ReadOnly);
+
+        let driver = tokio::spawn(async move {
+            let prompt = rx.recv().await.expect("ReadOnly must gate write tool");
+            assert_eq!(prompt.request.rule_key, "profile:read_only");
+            prompt
+                .respond(ApprovalDecision::Deny {
+                    reason: "read-only mode blocks writes".into(),
+                })
+                .expect("deny");
+        });
+
+        let write_ev = tool_event("write", json!({ "path": "foo.txt", "content": "x" }));
+        assert_eq!(
+            hook.on_event(&write_ev).await,
+            HookDecision::Deny("read-only mode blocks writes".into())
+        );
         driver.await.expect("join");
     }
 }

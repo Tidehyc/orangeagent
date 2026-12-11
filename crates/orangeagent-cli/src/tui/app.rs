@@ -332,7 +332,7 @@ struct EventLoopCtx {
     event_tx: mpsc::UnboundedSender<AgentEvent>,
     role_profile: orangeagent_ai::RoleModelProfile,
     explore_provider: Option<Arc<dyn LlmProvider>>,
-    fallback_providers: Vec<Arc<dyn LlmProvider>>,
+    fallback_providers: Vec<(String, Arc<dyn LlmProvider>)>,
     model: String,
     explore_model: Option<String>,
     fallback_model: Option<String>,
@@ -832,10 +832,15 @@ fn spawn_turn_task(
             workspace.root().join(".tasks"),
         ))));
         if let Some(index) = &memory_index {
-            let rewrite_model = explore_model.as_deref().unwrap_or(&model);
+            let (rewrite_provider, rewrite_model) =
+                match (explore_provider.as_ref(), explore_model.as_deref()) {
+                    (Some(ep), Some(em)) => (Arc::clone(ep), em),
+                    (_, Some(em)) => (Arc::clone(&provider), em),
+                    (_, None) => (Arc::clone(&provider), model.as_str()),
+                };
             registry.register(Arc::new(
                 MemorySearchTool::new(Arc::clone(index))
-                    .with_hybrid_rewrite(Arc::clone(&provider), rewrite_model),
+                    .with_hybrid_rewrite(rewrite_provider, rewrite_model),
             ));
         }
 
@@ -849,13 +854,16 @@ fn spawn_turn_task(
         );
         let fork_snapshot = orangeagent_core::ForkSnapshotHandle::new();
 
-        let mut sub_cfg =
-            SubagentRuntimeConfig::new(workspace.clone(), Arc::clone(&provider), role_profile)
-                .with_worktree_manager(worktree_manager)
-                .with_background_sink(subagent_sink)
-                .with_background_cancel(bg_subagent_cancel)
-                .with_write_hooks_factory(hooks_factory)
-                .with_fork_snapshot(fork_snapshot.clone());
+        let mut sub_cfg = SubagentRuntimeConfig::new(
+            workspace.clone(),
+            Arc::clone(&provider),
+            role_profile.clone(),
+        )
+        .with_worktree_manager(worktree_manager)
+        .with_background_sink(subagent_sink)
+        .with_background_cancel(bg_subagent_cancel)
+        .with_write_hooks_factory(hooks_factory)
+        .with_fork_snapshot(fork_snapshot.clone());
         if let Some(explore_prov) = explore_provider {
             sub_cfg = sub_cfg.with_explore_provider(explore_prov);
         }
@@ -895,12 +903,13 @@ fn spawn_turn_task(
         config.system = Some(system_prompt);
         config.max_iterations = max_iterations;
         config.fallback_model = fallback_model;
+        config.model_profile = Some(role_profile);
 
         let mut agent = AgentLoop::new(provider, registry, hooks, config)
             .with_context_governance(context_governance.clone())
             .with_fork_snapshot(fork_snapshot);
-        for fallback_prov in fallback_providers {
-            agent = agent.with_fallback_provider(fallback_prov);
+        for (fb_model, fallback_prov) in fallback_providers {
+            agent = agent.with_fallback_target_provider(fb_model, fallback_prov);
         }
         let turn_id = make_turn_id();
         let outcome = agent
@@ -994,11 +1003,14 @@ pub async fn run_attached_tui(args: &AttachArgs) -> Result<(), String> {
     )
     .map_err(|err| format!("failed to initialize inline viewport terminal: {err}"))?;
 
+    let data_dir = args.data_dir.clone().unwrap_or_else(default_data_dir);
+    let pricing = load_layered_pricing_catalog(&data_dir);
     let mut state = TuiState::new(
         &snapshot.model,
         &snapshot.workspace_root,
         Some(format!("daemon:{session_id}")),
     );
+    state.set_pricing(pricing);
     state.set_active_leaf(snapshot.active_leaf_id.clone());
 
     let term_width = terminal.size().map_or(80, |size| size.width);
@@ -1363,6 +1375,7 @@ mod tests {
             &PricingCatalog::builtin(),
             &data_dir,
         );
+        let role_family = provider.family();
         let ctx = EventLoopCtx {
             workspace,
             data_dir,
@@ -1387,7 +1400,7 @@ mod tests {
             steer: Arc::new(SteerQueue::new()),
             event_tx,
             role_profile: crate::runner::build_role_model_profile(
-                ProviderFamily::Anthropic,
+                role_family,
                 "claude-sonnet-4-6",
                 None,
             ),

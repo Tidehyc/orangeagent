@@ -435,6 +435,7 @@ impl ContextGovernance {
 pub struct AgentLoop {
     provider: Arc<dyn LlmProvider>,
     fallback_providers: HashMap<ProviderFamily, Arc<dyn LlmProvider>>,
+    fallback_target_providers: HashMap<(ProviderFamily, String), Arc<dyn LlmProvider>>,
     registry: ToolRegistry,
     hooks: CompositeHook,
     config: LoopConfig,
@@ -452,6 +453,7 @@ impl AgentLoop {
         Self {
             provider,
             fallback_providers: HashMap::new(),
+            fallback_target_providers: HashMap::new(),
             registry,
             hooks,
             config,
@@ -465,6 +467,25 @@ impl AgentLoop {
     #[must_use]
     pub fn with_fallback_provider(mut self, provider: Arc<dyn LlmProvider>) -> Self {
         self.fallback_providers.insert(provider.family(), provider);
+        self
+    }
+
+    /// Register an explicit fallback provider bound to a `(provider.family(), model)` target.
+    ///
+    /// Preferred over the primary provider so same-family fallback targets with custom
+    /// endpoints or credentials route cleanly instead of reusing the primary provider.
+    #[must_use]
+    pub fn with_fallback_target_provider(
+        mut self,
+        model: impl Into<String>,
+        provider: Arc<dyn LlmProvider>,
+    ) -> Self {
+        let family = provider.family();
+        self.fallback_providers
+            .entry(family)
+            .or_insert_with(|| Arc::clone(&provider));
+        self.fallback_target_providers
+            .insert((family, model.into()), provider);
         self
     }
 
@@ -627,7 +648,7 @@ impl AgentLoop {
         };
 
         let active_family = self
-            .provider_for(active_route.family)
+            .provider_for(active_route.family, &active_route.model)
             .map_or_else(|| self.provider.family(), |provider| provider.family());
 
         if model_turn.tool_calls.is_empty()
@@ -697,7 +718,13 @@ impl AgentLoop {
         None
     }
 
-    fn provider_for(&self, family: ProviderFamily) -> Option<&Arc<dyn LlmProvider>> {
+    fn provider_for(&self, family: ProviderFamily, model: &str) -> Option<&Arc<dyn LlmProvider>> {
+        if let Some(target_prov) = self
+            .fallback_target_providers
+            .get(&(family, model.to_owned()))
+        {
+            return Some(target_prov);
+        }
         if family == self.provider.family() {
             Some(&self.provider)
         } else {
@@ -756,7 +783,7 @@ impl AgentLoop {
                 });
             }
 
-            let Some(provider) = self.provider_for(active_route.family) else {
+            let Some(provider) = self.provider_for(active_route.family, &active_route.model) else {
                 return Err(TurnOutcome::Failed {
                     error: format!(
                         "no provider registered for model family {:?}",
@@ -957,9 +984,10 @@ impl AgentLoop {
         }
 
         if verdict.retryable {
-            let next_fallback = active_route.next_fallback(&self.config, verdict, |family| {
-                self.provider_for(family).is_some()
-            });
+            let next_fallback =
+                active_route.next_fallback(&self.config, verdict, |family, model| {
+                    self.provider_for(family, model).is_some()
+                });
             match recovery.on_transient_error(
                 err.is_overloaded(),
                 verdict.retry_after_ms,
@@ -1589,7 +1617,7 @@ impl ActiveModelRoute {
         &self,
         config: &LoopConfig,
         verdict: orangeagent_ai::ErrorVerdict,
-        has_provider: impl Fn(ProviderFamily) -> bool,
+        has_provider: impl Fn(ProviderFamily, &str) -> bool,
     ) -> Option<ModelTarget> {
         if !RoleModelProfile::supports_fallback(verdict) {
             return None;
@@ -1598,15 +1626,18 @@ impl ActiveModelRoute {
         seen.push(self.model.clone());
         if let Some(profile) = &config.model_profile {
             while let Some(target) = profile.next_fallback_excluding(&seen, verdict) {
-                if has_provider(target.family) {
+                if has_provider(target.family, &target.model) {
                     return Some(target.clone());
                 }
                 seen.push(target.model.clone());
             }
+            if !profile.fallbacks.is_empty() {
+                return None;
+            }
         }
         if let Some(fallback) = &config.fallback_model
             && !seen.iter().any(|model| model == fallback)
-            && has_provider(self.family)
+            && has_provider(self.family, fallback)
         {
             return Some(ModelTarget::new(self.family, fallback.clone()));
         }
@@ -3627,6 +3658,70 @@ mod tests {
             !has_foreign_sig,
             "cross-provider fallback must strip Anthropic thinking signature"
         );
+    }
+
+    #[tokio::test]
+    async fn same_family_fallback_target_provider_overrides_primary_provider() {
+        let mut profile =
+            RoleModelProfile::single(ModelTarget::new(ProviderFamily::OpenAiChat, "gpt-4o"));
+        profile.fallbacks = vec![ModelTarget::new(
+            ProviderFamily::OpenAiChat,
+            "deepseek-chat",
+        )];
+
+        let primary = Arc::new(RecordingScriptedProvider::new(
+            ProviderFamily::OpenAiChat,
+            vec![
+                overloaded_529_error(),
+                overloaded_529_error(),
+                overloaded_529_error(),
+            ],
+        ));
+        let custom_same_family_fb = Arc::new(RecordingScriptedProvider::new(
+            ProviderFamily::OpenAiChat,
+            vec![Ok(vec![
+                Ok(StreamEvent::TextDelta {
+                    text: "Same-family custom endpoint ok.".into(),
+                }),
+                Ok(StreamEvent::Done {
+                    reason: FinishReason::Stop,
+                }),
+            ])],
+        ));
+
+        let cfg = LoopConfig::new("gpt-4o")
+            .with_model_profile(profile)
+            .with_recovery(fast_recovery_config());
+        let agent = AgentLoop::new(
+            Arc::clone(&primary) as Arc<dyn LlmProvider>,
+            ToolRegistry::new(),
+            CompositeHook::new(),
+            cfg,
+        )
+        .with_fallback_target_provider(
+            "deepseek-chat",
+            Arc::clone(&custom_same_family_fb) as Arc<dyn LlmProvider>,
+        );
+
+        let mut messages = vec![Message::user("fallback test")];
+        let outcome = agent
+            .run_turn(
+                "turn_same_family_fb",
+                &mut messages,
+                &SteerQueue::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert!(matches!(
+            outcome,
+            TurnOutcome::Completed { ref final_text, .. } if final_text == "Same-family custom endpoint ok."
+        ));
+        assert_eq!(primary.recorded_requests().len(), 3);
+        let fb_reqs = custom_same_family_fb.recorded_requests();
+        assert_eq!(fb_reqs.len(), 1);
+        assert_eq!(fb_reqs[0].model, "deepseek-chat");
     }
 
     #[tokio::test]

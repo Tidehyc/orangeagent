@@ -157,6 +157,7 @@ pub struct WorktreeManager {
     git_meta_lock: Arc<AsyncMutex<()>>,
     next_seq: Arc<AtomicU64>,
     active: Arc<StdMutex<BTreeMap<String, PathBuf>>>,
+    lease_locks: Arc<StdMutex<BTreeMap<String, std::fs::File>>>,
     session_lease: Arc<StdMutex<Option<WorktreeLease>>>,
 }
 
@@ -170,6 +171,7 @@ impl WorktreeManager {
             git_meta_lock: Arc::new(AsyncMutex::new(())),
             next_seq: Arc::new(AtomicU64::new(1)),
             active: Arc::new(StdMutex::new(BTreeMap::new())),
+            lease_locks: Arc::new(StdMutex::new(BTreeMap::new())),
             session_lease: Arc::new(StdMutex::new(None)),
         }
     }
@@ -351,6 +353,20 @@ impl WorktreeManager {
         .await?;
 
         let canonical_wt = std::fs::canonicalize(&wt_path).unwrap_or(wt_path);
+        let lock_path = self.config.worktree_base_dir.join(format!(".{id}.lock"));
+        if let Ok(lock_file) = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            && lock_file.try_lock().is_ok()
+        {
+            self.lease_locks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id.clone(), lock_file);
+        }
         self.active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -482,6 +498,21 @@ impl WorktreeManager {
             if !path.is_dir() || active_paths.contains(&path) {
                 continue;
             }
+            if let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) {
+                let lock_path = self
+                    .config
+                    .worktree_base_dir
+                    .join(format!(".{dir_name}.lock"));
+                if lock_path.exists()
+                    && let Ok(lock_file) = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&lock_path)
+                    && lock_file.try_lock().is_err()
+                {
+                    continue;
+                }
+            }
             let status = self
                 .run_git(&path, "status porcelain", &["status", "--porcelain"])
                 .await;
@@ -528,6 +559,17 @@ impl WorktreeManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(id);
+        self.lease_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(id);
+        if let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) {
+            let _ = std::fs::remove_file(
+                self.config
+                    .worktree_base_dir
+                    .join(format!(".{dir_name}.lock")),
+            );
+        }
         Ok(())
     }
 
@@ -578,6 +620,7 @@ impl WorktreeManager {
 }
 
 fn format_worktree_id(seq: u64, label: Option<&str>) -> String {
+    let pid = std::process::id();
     let sanitized: String = label
         .unwrap_or("")
         .chars()
@@ -591,10 +634,10 @@ fn format_worktree_id(seq: u64, label: Option<&str>) -> String {
         .collect();
     let trimmed = sanitized.trim_matches('-');
     if trimmed.is_empty() {
-        format!("wt-{seq}")
+        format!("wt-p{pid}-{seq}")
     } else {
         let short: String = trimmed.chars().take(24).collect();
-        format!("wt-{seq}-{short}")
+        format!("wt-p{pid}-{seq}-{short}")
     }
 }
 
@@ -862,5 +905,27 @@ mod tests {
             dirty_path.exists(),
             "dirty stale directory must be preserved"
         );
+    }
+
+    #[tokio::test]
+    async fn prune_stale_on_startup_skips_actively_locked_concurrent_worktree() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        let wt_base = dir.path().join("wt-base");
+        init_committed_repo(&repo).await;
+
+        let cfg = WorktreeConfig::default_for_workspace(&repo).with_base_dir(&wt_base);
+        let live_mgr = WorktreeManager::new(&repo, cfg.clone());
+        let live_lease = live_mgr.create(Some("live-sibling")).await.expect("create");
+        assert!(live_lease.path.exists());
+
+        let other_mgr = WorktreeManager::new(&repo, cfg);
+        let removed = other_mgr.prune_stale_on_startup().await;
+        assert_eq!(removed, 0);
+        assert!(
+            live_lease.path.exists(),
+            "live concurrent worktree must not be pruned while lease lock is held"
+        );
+        let _ = live_mgr.cleanup_all().await;
     }
 }
