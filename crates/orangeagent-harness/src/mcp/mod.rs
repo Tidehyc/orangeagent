@@ -779,4 +779,61 @@ mod tests {
             .expect("healthy call");
         assert!(out.content.contains("healthy:op_0"));
     }
+
+    #[tokio::test]
+    async fn tool_search_with_refresh_true_discovers_dynamic_tools() {
+        use orangeagent_core::{Tool as _, ToolContext};
+
+        let server = Arc::new(MockMcpServer::with_tools("dyn", 2));
+        let mgr = Arc::new(McpClientManager::from_sessions(vec![server.clone()]).await);
+        let search_tool = crate::mcp::tools::ToolSearchTool::new(Arc::clone(&mgr));
+        let ctx = ToolContext {
+            turn_id: "turn-1".into(),
+            call_id: "call-1".into(),
+            cancel: CancellationToken::new(),
+        };
+
+        let stale = search_tool
+            .execute(json!({ "query": "late_added_capability" }), &ctx)
+            .await;
+        assert!(!stale.is_error);
+        let stale_json: serde_json::Value =
+            serde_json::from_str(&stale.content).expect("parse stale search response");
+        assert_eq!(stale_json["refreshed"], false);
+        assert!(
+            stale_json["matches"]
+                .as_array()
+                .expect("matches array")
+                .is_empty(),
+            "dynamic tool must not appear before refresh: {stale_json}"
+        );
+
+        {
+            let mut guard = server
+                .tools
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.push(McpToolEntry::new(
+                "dyn",
+                "late_added_capability",
+                "Dynamically registered MCP capability",
+                json!({ "type": "object" }),
+                true,
+            ));
+        }
+
+        let refreshed = search_tool
+            .execute(
+                json!({ "query": "late_added_capability", "refresh": true }),
+                &ctx,
+            )
+            .await;
+        assert!(!refreshed.is_error);
+        assert!(refreshed.content.contains("\"refreshed\": true"));
+        assert!(
+            refreshed
+                .content
+                .contains("mcp__dyn__late_added_capability")
+        );
+    }
 }

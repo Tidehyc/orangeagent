@@ -162,6 +162,8 @@ pub enum Commands {
     Acp(AcpArgs),
     /// Run health diagnostics (sandbox, SQLite, extensions, and optional `--probe` LLM check).
     Doctor(DoctorArgs),
+    /// Query, inspect usage, rename, or rebuild the local SQLite session index.
+    Sessions(SessionsArgs),
 }
 
 /// Arguments for the default interactive Inline TUI (`orangeagent`).
@@ -565,6 +567,63 @@ pub struct DoctorArgs {
     /// Enforce strict request-fingerprint matching when replaying a VCR cassette.
     #[arg(long, default_value_t = false)]
     pub vcr_strict_hash: bool,
+}
+
+/// Arguments for `orangeagent sessions`.
+#[derive(Debug, Clone, Args)]
+pub struct SessionsArgs {
+    /// Base directory for OrangeAgent state (`index.sqlite`, `sessions`, `snapshots`).
+    #[arg(long, env = "ORANGEAGENT_DATA_DIR")]
+    pub data_dir: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub subcommand: SessionSubcommand,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum SessionSubcommand {
+    /// List indexed sessions ordered by most recently updated.
+    List {
+        /// Maximum number of sessions to return (`1..=500`).
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Show metadata and total cost for one indexed session.
+    Show {
+        /// Session ID to inspect.
+        session_id: String,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Summarize token, cache-hit, and USD cost ledger metrics.
+    Usage {
+        /// Optional session ID filter (defaults to all sessions).
+        #[arg(long)]
+        session: Option<String>,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Rebuild `index.sqlite` cleanly from append-only `.jsonl` session files on disk.
+    Rebuild {
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Set or update the display title for a session JSONL file and re-index it.
+    Rename {
+        /// Session ID (or explicit `.jsonl` file path).
+        session_id: String,
+        /// New display title for the session.
+        title: String,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
 }
 
 #[cfg(test)]

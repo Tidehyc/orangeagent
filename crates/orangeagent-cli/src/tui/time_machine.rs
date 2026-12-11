@@ -217,6 +217,10 @@ impl TimeMachine {
         &self.store
     }
 
+    pub fn store_mut(&mut self) -> &mut JsonlSessionStore {
+        &mut self.store
+    }
+
     /// Persist messages produced in a completed turn, attaching optional pre-turn and post-turn
     /// Shadow-Git checkpoint SHAs.
     pub fn persist_turn(

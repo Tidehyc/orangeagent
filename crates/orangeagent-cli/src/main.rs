@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use clap::Parser as _;
 use orangeagent_cli::{
     Cli, Commands, execute_run, exit_code_for_outcome, format_doctor_report, run_acp, run_doctor,
-    run_serve, tui,
+    run_serve, run_sessions_command, tui,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -87,6 +87,16 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
+        Some(Commands::Sessions(args)) => match run_sessions_command(&args) {
+            Ok(output) => {
+                println!("{output}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("orangeagent sessions error: {err}");
+                ExitCode::FAILURE
+            }
+        },
         None => match tui::run_tui(&cli.tui).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {

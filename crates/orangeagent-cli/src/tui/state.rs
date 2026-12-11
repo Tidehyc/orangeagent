@@ -130,6 +130,8 @@ pub enum TuiAction {
     OpenTree { label: Option<String> },
     SwitchBranch(BranchRequest),
     RestoreSafety { snapshot_id: Option<String> },
+    RefreshMcp,
+    RenameSession { title: String },
     Quit,
 }
 
@@ -1180,6 +1182,33 @@ impl TuiState {
             return Some(TuiAction::RestoreSafety { snapshot_id });
         }
 
+        if text == "/mcp-refresh" {
+            return Some(TuiAction::RefreshMcp);
+        }
+
+        if text == "/rename" {
+            self.status_notice = Some("Usage: /rename <new session title>".to_owned());
+            return Some(TuiAction::None);
+        }
+
+        if let Some(rest) = text.strip_prefix("/rename ") {
+            if self.is_streaming() {
+                self.status_notice = Some(
+                    "Cannot rename session while a turn is running (Ctrl+C to interrupt first)."
+                        .to_owned(),
+                );
+                return Some(TuiAction::None);
+            }
+            let title = rest.trim();
+            if title.is_empty() {
+                self.status_notice = Some("Usage: /rename <new session title>".to_owned());
+                return Some(TuiAction::None);
+            }
+            return Some(TuiAction::RenameSession {
+                title: title.to_owned(),
+            });
+        }
+
         None
     }
 
@@ -1712,6 +1741,28 @@ mod tests {
         assert_eq!(
             h4.await.expect("h4"),
             AskUserOutcome::Answered(AskUserAnswer::cancelled())
+        );
+    }
+
+    #[test]
+    fn mcp_refresh_and_rename_slash_commands_emit_expected_actions() {
+        let mut state = TuiState::new("claude-sonnet-4-6", "/ws", None);
+        assert_eq!(
+            type_and_enter(&mut state, "/mcp-refresh"),
+            TuiAction::RefreshMcp
+        );
+        assert_eq!(
+            type_and_enter(&mut state, "/rename   Fix SQLite Index  "),
+            TuiAction::RenameSession {
+                title: "Fix SQLite Index".into(),
+            }
+        );
+        assert_eq!(type_and_enter(&mut state, "/rename"), TuiAction::None);
+        assert!(
+            state
+                .status_notice
+                .as_deref()
+                .is_some_and(|msg| msg.contains("Usage: /rename"))
         );
     }
 }

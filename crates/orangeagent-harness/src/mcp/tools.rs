@@ -116,6 +116,8 @@ struct ToolSearchArgs {
     server: Option<String>,
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    refresh: bool,
 }
 
 #[async_trait]
@@ -145,6 +147,10 @@ impl Tool for ToolSearchTool {
                     "minimum": 1,
                     "maximum": MAX_SEARCH_LIMIT,
                     "description": "Maximum matching tools to return (default: 6)."
+                },
+                "refresh": {
+                    "type": "boolean",
+                    "description": "When true, re-query connected MCP servers (`tools/list`) before searching."
                 }
             },
             "required": ["query"]
@@ -169,6 +175,13 @@ impl Tool for ToolSearchTool {
         if query.is_empty() {
             return ToolOutput::error("`tool_search` requires a non-empty `query`.");
         }
+
+        let refreshed = if parsed.refresh {
+            let _ = self.manager.refresh_catalog().await;
+            true
+        } else {
+            false
+        };
 
         let limit = parsed
             .limit
@@ -195,6 +208,7 @@ impl Tool for ToolSearchTool {
 
         let payload = json!({
             "query": query,
+            "refreshed": refreshed,
             "total_catalog_tools": self.manager.total_tools(),
             "matches": formatted,
         });

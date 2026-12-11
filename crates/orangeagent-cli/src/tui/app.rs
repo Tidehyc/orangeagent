@@ -577,6 +577,12 @@ async fn handle_tui_action(
                 apply_safety_restore(state, time_machine, snapshot_id.as_deref()).await;
             }
         }
+        TuiAction::RefreshMcp => apply_mcp_refresh(state, ctx).await,
+        TuiAction::RenameSession { title } => {
+            if active_turn.is_none() {
+                apply_session_rename(state, ctx, time_machine, &title);
+            }
+        }
         TuiAction::Quit => {
             ctx.bg_subagent_cancel.cancel();
             ctx.bg_bash_cancel.cancel();
@@ -680,6 +686,49 @@ async fn apply_branch_switch(
         Err(err) => {
             state.push_scrollback_line(Line::from(Span::styled(
                 format!("[tree error] {err}"),
+                state.theme.error_style(),
+            )));
+        }
+    }
+}
+
+async fn apply_mcp_refresh(state: &mut TuiState, ctx: &EventLoopCtx) {
+    if let Some(mgr) = ctx.mcp_manager.as_ref() {
+        let total = mgr.refresh_catalog().await;
+        state.push_scrollback_line(Line::from(Span::styled(
+            format!(
+                "[mcp] refreshed catalog ({total} tools across {} server(s))",
+                mgr.server_count()
+            ),
+            state.theme.success_style(),
+        )));
+    } else {
+        state.push_scrollback_line(Line::from(Span::styled(
+            "[mcp] no MCP servers connected",
+            state.theme.warning_style(),
+        )));
+    }
+}
+
+fn apply_session_rename(
+    state: &mut TuiState,
+    ctx: &EventLoopCtx,
+    time_machine: &mut TimeMachine,
+    title: &str,
+) {
+    match time_machine.store_mut().update_title(title) {
+        Ok(_) => {
+            if let Some(index) = &ctx.memory_index {
+                let _ = index.index_session(time_machine.store(), &ctx.pricing);
+            }
+            state.push_scrollback_line(Line::from(Span::styled(
+                format!("[session] renamed to \"{title}\""),
+                state.theme.success_style(),
+            )));
+        }
+        Err(err) => {
+            state.push_scrollback_line(Line::from(Span::styled(
+                format!("[session error] failed to rename: {err}"),
                 state.theme.error_style(),
             )));
         }
@@ -1009,9 +1058,11 @@ pub async fn run_attached_tui(args: &AttachArgs) -> Result<(), String> {
                             }
                             TuiAction::OpenTree { .. }
                             | TuiAction::SwitchBranch(_)
-                            | TuiAction::RestoreSafety { .. } => {
+                            | TuiAction::RestoreSafety { .. }
+                            | TuiAction::RefreshMcp
+                            | TuiAction::RenameSession { .. } => {
                                 state.push_scrollback_line(Line::from(Span::styled(
-                                    "[daemon] /tree and /branch are only available in local TUI mode",
+                                    "[daemon] local TUI-only slash commands are unavailable in attach mode",
                                     state.theme.muted(),
                                 )));
                             }
