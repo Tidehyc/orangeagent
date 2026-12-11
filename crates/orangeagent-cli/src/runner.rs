@@ -23,13 +23,14 @@ use orangeagent_harness::{
     SubagentTool, WorkspaceContext, WorkspaceExtensions, WorktreeManager, register_agent_tools,
     register_mcp_tools,
 };
-use orangeagent_sandbox::{OsSandbox, SandboxPolicy};
+use orangeagent_sandbox::{ApprovalBroker, OsSandbox, SandboxPolicy};
 use orangeagent_spine::{
     EntryKind, JsonlSessionStore, MemorySearchTool, SqliteSessionIndex, TaskGraphTool, TaskStore,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::approval_hook::ApprovalGuardHook;
 use crate::cli::{ProviderArg, RunArgs};
 use crate::render::{OutputMode, render_event_stream};
 
@@ -285,6 +286,21 @@ where
     if let Some(lsp_mgr) = build_optional_lsp_manager(args.lsp, workspace.root()) {
         hooks.push(Arc::new(LspDiagnosticsHook::new(lsp_mgr)));
     }
+    // Fail-closed approval guard, matching TUI/daemon wiring: `run` is
+    // non-interactive, so operations that would require approval are denied
+    // instead of executing unguarded.
+    let approval_session = args
+        .session
+        .as_deref()
+        .map_or_else(|| "headless-run".to_owned(), default_session_id);
+    hooks.push(Arc::new(ApprovalGuardHook::new(
+        approval_session,
+        workspace.root().to_path_buf(),
+        ApprovalBroker::auto_deny(
+            "orangeagent run is non-interactive; approval-required operations are denied",
+        ),
+        cancel.clone(),
+    )));
     let agent = AgentLoop::new(provider, registry, hooks, config)
         .with_context_governance(context_gov.clone())
         .with_fork_snapshot(fork_snapshot);
@@ -434,14 +450,24 @@ fn build_run_subagent(
     if let Some(sb) = os_sandbox {
         sub_cfg = sub_cfg.with_sandbox(sb);
     }
-    if let Some(ext) = external_hooks {
-        let factory: SubagentHooksFactory = Arc::new(move |_ws_root, _cancel| {
-            let mut ch = CompositeHook::new();
-            ch.push(Arc::clone(&ext) as Arc<dyn orangeagent_core::AgentHook>);
-            ch
-        });
-        sub_cfg = sub_cfg.with_write_hooks_factory(factory);
-    }
+    // Headless subagents get the same fail-closed approval guard as the main
+    // loop: nobody can answer an approval prompt in `run` mode.
+    let factory: SubagentHooksFactory = Arc::new(move |ws_root, child_cancel| {
+        let mut ch = CompositeHook::new();
+        if let Some(ext) = &external_hooks {
+            ch.push(Arc::clone(ext) as Arc<dyn orangeagent_core::AgentHook>);
+        }
+        ch.push(Arc::new(ApprovalGuardHook::new(
+            "headless-subagent",
+            ws_root.to_path_buf(),
+            ApprovalBroker::auto_deny(
+                "orangeagent run is non-interactive; approval-required operations are denied",
+            ),
+            child_cancel,
+        )));
+        ch
+    });
+    sub_cfg = sub_cfg.with_write_hooks_factory(factory);
     SubagentTool::new(sub_cfg)
 }
 
@@ -1536,5 +1562,59 @@ mod tests {
             guard.verify(Some(&p2), &[]),
             orangeagent_context::PrefixCheck::Stable(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn headless_run_denies_approval_required_bash_fail_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cassette_path = dir.path().join("risky_bash.jsonl");
+        VcrCassette {
+            interactions: vec![
+                interaction_with_events(vec![
+                    StreamEvent::ToolCallStart {
+                        index: 0,
+                        id: "call_risky".into(),
+                        name: "bash".into(),
+                    },
+                    StreamEvent::ToolCallArgsDelta {
+                        index: 0,
+                        json_fragment: json!({ "command": "rm -rf /tmp/orangeagent-test" })
+                            .to_string(),
+                    },
+                    StreamEvent::Done {
+                        reason: FinishReason::ToolCalls,
+                    },
+                ]),
+                interaction_with_events(vec![
+                    StreamEvent::TextDelta {
+                        text: "Command was denied in headless mode.".into(),
+                    },
+                    StreamEvent::Done {
+                        reason: FinishReason::Stop,
+                    },
+                ]),
+            ],
+        }
+        .save_jsonl(&cassette_path)
+        .expect("save cassette");
+
+        let stdout = SharedBuf::default();
+        let report = execute_run(
+            &base_args(dir.path(), &cassette_path),
+            stdout.clone(),
+            SharedBuf::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("execute_run");
+
+        assert!(matches!(report.outcome, TurnOutcome::Completed { .. }));
+        let jsonl = stdout.as_text();
+        assert!(jsonl.contains("\"name\":\"bash\""));
+        assert!(jsonl.contains("\"is_error\":true"));
+        assert!(
+            jsonl.contains("non-interactive"),
+            "expected fail-closed denial reason in events: {jsonl}"
+        );
     }
 }
