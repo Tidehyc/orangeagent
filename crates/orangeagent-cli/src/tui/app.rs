@@ -45,7 +45,7 @@ use crate::cli::{AttachArgs, TuiArgs};
 use crate::daemon::default_socket_path;
 use crate::runner::{
     DEFAULT_SYSTEM_PROMPT, DynamicSystemContext, build_context_governance,
-    build_optional_lsp_manager, build_provider_from_params, build_role_model_profile,
+    build_optional_lsp_manager, build_provider_with_options, build_role_model_profile,
     compose_runtime_system_prompt, connect_optional_mcp, detect_session_resume_drift,
     init_optional_os_sandbox, make_turn_id, open_optional_memory_index, outcome_usage,
 };
@@ -90,14 +90,6 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
     let workspace = WorkspaceContext::new(&args.workspace)
         .map_err(|err| format!("invalid workspace `{}`: {err}", args.workspace.display()))?;
 
-    let provider = build_provider_from_params(
-        args.provider,
-        args.base_url.as_deref(),
-        args.api_key.as_deref(),
-        args.vcr_replay.as_deref(),
-        args.vcr_record.as_deref(),
-        args.vcr_strict_hash,
-    )?;
     let lsp_manager = build_optional_lsp_manager(args.lsp, workspace.root());
 
     let data_dir = args.data_dir.clone().unwrap_or_else(default_data_dir);
@@ -110,6 +102,17 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
     let mut messages = time_machine.load_active_messages()?;
 
     let session_id = time_machine.session_id();
+    let provider = build_provider_with_options(
+        args.provider,
+        args.base_url.as_deref(),
+        args.api_key.as_deref(),
+        args.vcr_replay.as_deref(),
+        args.vcr_record.as_deref(),
+        args.vcr_strict_hash,
+        &crate::runner::ProviderBuildOptions {
+            prompt_cache_key: Some(session_id.clone()),
+        },
+    )?;
     let session_label = Some(time_machine.session_path().display().to_string());
 
     let (broker, mut approval_rx) = ApprovalBroker::channel();

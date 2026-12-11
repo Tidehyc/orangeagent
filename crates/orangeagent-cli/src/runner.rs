@@ -172,13 +172,24 @@ where
     let workspace = extensions.apply_read_roots(workspace);
     let external_hooks = extensions.hook_runner().map(Arc::new);
 
-    let provider = build_provider_from_params(
+    // Route OpenAI prompt-cache lookups by session so multi-turn and
+    // multi-iteration requests stick to the same cache shard. Without a
+    // session file, fall back to a per-process key (still stable across the
+    // iterations of this turn).
+    let prompt_cache_key = args
+        .session
+        .as_deref()
+        .map_or_else(make_turn_id, default_session_id);
+    let provider = build_provider_with_options(
         args.provider,
         args.base_url.as_deref(),
         args.api_key.as_deref(),
         args.vcr_replay.as_deref(),
         args.vcr_record.as_deref(),
         args.vcr_strict_hash,
+        &ProviderBuildOptions {
+            prompt_cache_key: Some(prompt_cache_key),
+        },
     )?;
 
     let steer = SteerQueue::new();
@@ -489,6 +500,15 @@ pub(crate) fn build_role_model_profile(
     }
 }
 
+/// Optional provider knobs threaded from CLI/session assembly into
+/// [`build_provider_with_options`]. Defaults preserve prior behavior.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ProviderBuildOptions {
+    /// Stable per-session key for OpenAI prompt-cache routing
+    /// (`prompt_cache_key`); ignored by other provider families.
+    pub prompt_cache_key: Option<String>,
+}
+
 pub(crate) fn build_provider_from_params(
     provider_arg: ProviderArg,
     base_url: Option<&str>,
@@ -496,6 +516,27 @@ pub(crate) fn build_provider_from_params(
     vcr_replay: Option<&Path>,
     vcr_record: Option<&Path>,
     vcr_strict_hash: bool,
+) -> Result<Arc<dyn LlmProvider>, String> {
+    build_provider_with_options(
+        provider_arg,
+        base_url,
+        api_key,
+        vcr_replay,
+        vcr_record,
+        vcr_strict_hash,
+        &ProviderBuildOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_provider_with_options(
+    provider_arg: ProviderArg,
+    base_url: Option<&str>,
+    api_key: Option<&str>,
+    vcr_replay: Option<&Path>,
+    vcr_record: Option<&Path>,
+    vcr_strict_hash: bool,
+    options: &ProviderBuildOptions,
 ) -> Result<Arc<dyn LlmProvider>, String> {
     let family = provider_arg.family();
     if let Some(cassette_path) = vcr_replay {
@@ -526,9 +567,11 @@ pub(crate) fn build_provider_from_params(
             let key = resolved_key.ok_or_else(|| {
                 "missing API key for OpenAI Responses (set --api-key or OPENAI_API_KEY)".to_string()
             })?;
-            Arc::new(OpenAiResponsesProvider::new(
-                OpenAiResponsesConfig::new(key).with_base_url(resolved_url),
-            ))
+            let mut config = OpenAiResponsesConfig::new(key).with_base_url(resolved_url);
+            if let Some(cache_key) = &options.prompt_cache_key {
+                config = config.with_prompt_cache_key(cache_key.clone());
+            }
+            Arc::new(OpenAiResponsesProvider::new(config))
         }
         ProviderArg::Anthropic => {
             let key = resolved_key.ok_or_else(|| {
@@ -1616,5 +1659,24 @@ mod tests {
             jsonl.contains("non-interactive"),
             "expected fail-closed denial reason in events: {jsonl}"
         );
+    }
+
+    #[test]
+    fn provider_options_thread_prompt_cache_key_without_breaking_build() {
+        let options = ProviderBuildOptions {
+            prompt_cache_key: Some("sess-42".into()),
+        };
+        let provider = build_provider_with_options(
+            ProviderArg::OpenaiResponses,
+            Some("http://localhost:0/v1"),
+            Some("test-key"),
+            None,
+            None,
+            false,
+            &options,
+        )
+        .expect("responses provider builds with cache key");
+        assert_eq!(provider.family(), ProviderFamily::OpenAiResponses);
+        assert!(ProviderBuildOptions::default().prompt_cache_key.is_none());
     }
 }
