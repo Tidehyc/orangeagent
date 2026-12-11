@@ -37,6 +37,25 @@ impl ProviderArg {
     }
 }
 
+/// Provider tuning knobs shared by TUI / run / serve / acp entry points.
+///
+/// All default to unset, preserving prior provider behavior; each knob only
+/// affects the provider family that supports it.
+#[derive(Debug, Clone, Default, Args)]
+pub struct ProviderTuningArgs {
+    /// Extended-thinking token budget (Anthropic / Gemini; unset = provider default).
+    #[arg(long, env = "ORANGEAGENT_THINKING_BUDGET")]
+    pub thinking_budget: Option<u32>,
+
+    /// Reasoning effort for OpenAI Responses models (`low` / `medium` / `high`).
+    #[arg(long, env = "ORANGEAGENT_REASONING_EFFORT")]
+    pub reasoning_effort: Option<String>,
+
+    /// Use the 1-hour Anthropic prompt-cache TTL instead of the 5-minute default.
+    #[arg(long, env = "ORANGEAGENT_CACHE_TTL_1H", default_value_t = false)]
+    pub cache_ttl_1h: bool,
+}
+
 /// Pure-Rust Coding Agent & Harness CLI.
 #[derive(Debug, Parser)]
 #[command(
@@ -97,6 +116,9 @@ pub struct TuiArgs {
     /// Bearer / provider API key (falls back to `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY`).
     #[arg(long, env = "ORANGEAGENT_API_KEY")]
     pub api_key: Option<String>,
+
+    #[command(flatten)]
+    pub tuning: ProviderTuningArgs,
 
     /// Enable optional post-write LSP diagnostics (`<=300ms` timeout).
     #[arg(long, env = "ORANGEAGENT_LSP", default_value_t = false)]
@@ -169,6 +191,9 @@ pub struct RunArgs {
     #[arg(long, env = "ORANGEAGENT_API_KEY")]
     pub api_key: Option<String>,
 
+    #[command(flatten)]
+    pub tuning: ProviderTuningArgs,
+
     /// Enable optional post-write LSP diagnostics (`<=300ms` timeout).
     #[arg(long, env = "ORANGEAGENT_LSP", default_value_t = false)]
     pub lsp: bool,
@@ -236,6 +261,9 @@ pub struct ServeArgs {
     /// Bearer / provider API key (falls back to `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY`).
     #[arg(long, env = "ORANGEAGENT_API_KEY")]
     pub api_key: Option<String>,
+
+    #[command(flatten)]
+    pub tuning: ProviderTuningArgs,
 
     /// Enable optional post-write LSP diagnostics (`<=300ms` timeout).
     #[arg(long, env = "ORANGEAGENT_LSP", default_value_t = false)]
@@ -343,6 +371,9 @@ pub struct AcpArgs {
     /// Bearer / provider API key (falls back to `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY`).
     #[arg(long, env = "ORANGEAGENT_API_KEY")]
     pub api_key: Option<String>,
+
+    #[command(flatten)]
+    pub tuning: ProviderTuningArgs,
 
     /// Enable optional post-write LSP diagnostics (`<=300ms` timeout).
     #[arg(long, env = "ORANGEAGENT_LSP", default_value_t = false)]
@@ -581,6 +612,37 @@ mod tests {
                 assert_eq!(doc.model, "gemini-2.5-flash");
             }
             _ => panic!("expected Doctor subcommand"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_provider_tuning_flags_with_unset_defaults() {
+        let cli = Cli::try_parse_from([
+            "orangeagent",
+            "run",
+            "--provider",
+            "anthropic",
+            "--thinking-budget",
+            "4096",
+            "--cache-ttl-1h",
+            "hello",
+        ])
+        .expect("parse tuning flags");
+        match cli.command {
+            Some(Commands::Run(run)) => {
+                assert_eq!(run.tuning.thinking_budget, Some(4096));
+                assert!(run.tuning.cache_ttl_1h);
+                assert!(run.tuning.reasoning_effort.is_none());
+            }
+            None | Some(_) => panic!("expected Run subcommand"),
+        }
+        let plain = Cli::try_parse_from(["orangeagent", "run", "hello"]).expect("parse plain");
+        match plain.command {
+            Some(Commands::Run(run)) => {
+                assert!(run.tuning.thinking_budget.is_none());
+                assert!(!run.tuning.cache_ttl_1h);
+            }
+            None | Some(_) => panic!("expected Run subcommand"),
         }
     }
 }

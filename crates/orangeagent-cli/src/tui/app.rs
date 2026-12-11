@@ -109,9 +109,7 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
         args.vcr_replay.as_deref(),
         args.vcr_record.as_deref(),
         args.vcr_strict_hash,
-        &crate::runner::ProviderBuildOptions {
-            prompt_cache_key: Some(session_id.clone()),
-        },
+        &crate::runner::ProviderBuildOptions::from_tuning(&args.tuning, Some(session_id.clone())),
     )?;
     let session_label = Some(time_machine.session_path().display().to_string());
 

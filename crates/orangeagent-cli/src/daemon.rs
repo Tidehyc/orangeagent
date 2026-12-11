@@ -30,13 +30,13 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::approval_hook::ApprovalGuardHook;
-use crate::cli::{AcpArgs, ProviderArg, ServeArgs};
+use crate::cli::{AcpArgs, ProviderArg, ProviderTuningArgs, ServeArgs};
 use crate::runner::{
     DEFAULT_SYSTEM_PROMPT, DynamicSystemContext, build_context_governance,
-    build_optional_lsp_manager, build_provider_from_params, build_role_model_profile,
-    capture_post_turn_checkpoint, compose_runtime_system_prompt, connect_optional_mcp,
-    detect_drift_for_sha, init_optional_os_sandbox, latest_checkpoint_sha,
-    open_optional_memory_index, open_session_store, outcome_usage, persist_turn_with_compaction,
+    build_optional_lsp_manager, build_role_model_profile, capture_post_turn_checkpoint,
+    compose_runtime_system_prompt, connect_optional_mcp, detect_drift_for_sha,
+    init_optional_os_sandbox, latest_checkpoint_sha, open_optional_memory_index,
+    open_session_store, outcome_usage, persist_turn_with_compaction,
 };
 use crate::tui::time_machine::default_data_dir;
 
@@ -473,6 +473,7 @@ struct BackendInitParams<'a> {
     vcr_replay: Option<&'a std::path::Path>,
     vcr_record: Option<&'a std::path::Path>,
     vcr_strict_hash: bool,
+    tuning: ProviderTuningArgs,
     pools: PoolConfig,
 }
 
@@ -504,6 +505,7 @@ impl CliDaemonBackend {
             vcr_replay: args.vcr_replay.as_deref(),
             vcr_record: args.vcr_record.as_deref(),
             vcr_strict_hash: args.vcr_strict_hash,
+            tuning: args.tuning.clone(),
             pools,
         })
         .await
@@ -526,6 +528,7 @@ impl CliDaemonBackend {
             vcr_replay: args.vcr_replay.as_deref(),
             vcr_record: args.vcr_record.as_deref(),
             vcr_strict_hash: args.vcr_strict_hash,
+            tuning: args.tuning.clone(),
             pools: PoolConfig::default(),
         })
         .await
@@ -540,13 +543,14 @@ impl CliDaemonBackend {
         let extensions = WorkspaceExtensions::discover(workspace.root(), Some(&data_dir));
         let workspace = extensions.apply_read_roots(workspace);
         let external_hooks = extensions.hook_runner().map(Arc::new);
-        let provider = build_provider_from_params(
+        let provider = crate::runner::build_provider_with_options(
             params.provider,
             params.base_url,
             params.api_key,
             params.vcr_replay,
             params.vcr_record,
             params.vcr_strict_hash,
+            &crate::runner::ProviderBuildOptions::from_tuning(&params.tuning, None),
         )?;
         let lsp_manager = build_optional_lsp_manager(params.lsp, workspace.root());
         let mcp_manager = connect_optional_mcp(workspace.root(), &data_dir).await;
@@ -980,6 +984,7 @@ mod tests {
             provider: ProviderArg::OpenaiChat,
             base_url: None,
             api_key: None,
+            tuning: ProviderTuningArgs::default(),
             lsp: false,
             system: None,
             max_iterations: 4,
@@ -1104,6 +1109,7 @@ mod tests {
             provider: ProviderArg::OpenaiChat,
             base_url: None,
             api_key: None,
+            tuning: ProviderTuningArgs::default(),
             lsp: false,
             system: None,
             max_iterations: 4,

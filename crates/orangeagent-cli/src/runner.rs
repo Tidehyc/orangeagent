@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use orangeagent_ai::{
-    AnthropicConfig, AnthropicProvider, GeminiConfig, GeminiProvider, LlmProvider, Message,
-    ModelTarget, OpenAiChatConfig, OpenAiChatProvider, OpenAiResponsesConfig,
+    AnthropicConfig, AnthropicProvider, CacheTtl, GeminiConfig, GeminiProvider, LlmProvider,
+    Message, ModelTarget, OpenAiChatConfig, OpenAiChatProvider, OpenAiResponsesConfig,
     OpenAiResponsesProvider, PricingCatalog, ProviderFamily, Role, RoleModelProfile, TokenUsage,
     VcrProvider,
 };
@@ -187,9 +187,7 @@ where
         args.vcr_replay.as_deref(),
         args.vcr_record.as_deref(),
         args.vcr_strict_hash,
-        &ProviderBuildOptions {
-            prompt_cache_key: Some(prompt_cache_key),
-        },
+        &ProviderBuildOptions::from_tuning(&args.tuning, Some(prompt_cache_key)),
     )?;
 
     let steer = SteerQueue::new();
@@ -507,6 +505,28 @@ pub(crate) struct ProviderBuildOptions {
     /// Stable per-session key for OpenAI prompt-cache routing
     /// (`prompt_cache_key`); ignored by other provider families.
     pub prompt_cache_key: Option<String>,
+    /// Extended-thinking token budget (Anthropic / Gemini).
+    pub thinking_budget: Option<u32>,
+    /// Reasoning effort (OpenAI Responses).
+    pub reasoning_effort: Option<String>,
+    /// Use Anthropic's 1-hour prompt-cache TTL instead of 5 minutes.
+    pub cache_ttl_1h: bool,
+}
+
+impl ProviderBuildOptions {
+    /// Build options from CLI tuning flags plus a session cache key.
+    #[must_use]
+    pub fn from_tuning(
+        tuning: &crate::cli::ProviderTuningArgs,
+        prompt_cache_key: Option<String>,
+    ) -> Self {
+        Self {
+            prompt_cache_key,
+            thinking_budget: tuning.thinking_budget,
+            reasoning_effort: tuning.reasoning_effort.clone(),
+            cache_ttl_1h: tuning.cache_ttl_1h,
+        }
+    }
 }
 
 pub(crate) fn build_provider_from_params(
@@ -571,24 +591,35 @@ pub(crate) fn build_provider_with_options(
             if let Some(cache_key) = &options.prompt_cache_key {
                 config = config.with_prompt_cache_key(cache_key.clone());
             }
+            if let Some(effort) = &options.reasoning_effort {
+                config = config.with_reasoning_effort(effort.clone());
+            }
             Arc::new(OpenAiResponsesProvider::new(config))
         }
         ProviderArg::Anthropic => {
             let key = resolved_key.ok_or_else(|| {
                 "missing API key for Anthropic (set --api-key or ANTHROPIC_API_KEY)".to_string()
             })?;
-            let live =
-                AnthropicProvider::new(AnthropicConfig::new(key).with_base_url(resolved_url))
-                    .map_err(|err| format!("failed to initialize Anthropic provider: {err}"))?;
+            let mut config = AnthropicConfig::new(key).with_base_url(resolved_url);
+            if options.thinking_budget.is_some() {
+                config = config.with_thinking_budget(options.thinking_budget);
+            }
+            if options.cache_ttl_1h {
+                config = config.with_cache_ttl(CacheTtl::Ephemeral1h);
+            }
+            let live = AnthropicProvider::new(config)
+                .map_err(|err| format!("failed to initialize Anthropic provider: {err}"))?;
             Arc::new(live)
         }
         ProviderArg::Gemini => {
             let key = resolved_key.ok_or_else(|| {
                 "missing API key for Gemini (set --api-key or GEMINI_API_KEY)".to_string()
             })?;
-            Arc::new(GeminiProvider::new(
-                GeminiConfig::new(key).with_base_url(resolved_url),
-            ))
+            let mut config = GeminiConfig::new(key).with_base_url(resolved_url);
+            if let Some(budget) = options.thinking_budget {
+                config = config.with_thinking_budget(budget);
+            }
+            Arc::new(GeminiProvider::new(config))
         }
     };
 
@@ -866,6 +897,7 @@ mod tests {
             provider: ProviderArg::OpenaiChat,
             base_url: Some("http://localhost:0/v1".into()),
             api_key: None,
+            tuning: crate::cli::ProviderTuningArgs::default(),
             lsp: false,
             system: None,
             max_iterations: 20,
@@ -1665,6 +1697,7 @@ mod tests {
     fn provider_options_thread_prompt_cache_key_without_breaking_build() {
         let options = ProviderBuildOptions {
             prompt_cache_key: Some("sess-42".into()),
+            ..ProviderBuildOptions::default()
         };
         let provider = build_provider_with_options(
             ProviderArg::OpenaiResponses,
