@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use orangeagent_ai::{LlmProvider, Message, PricingCatalog, ProviderFamily, TokenUsage};
+use orangeagent_ai::{LlmProvider, Message, PricingCatalog, TokenUsage};
 use orangeagent_context::CompactionRecord;
 use orangeagent_core::{
     AgentEvent, AgentLoop, CompositeHook, LoopConfig, ToolRegistry, TurnOutcome,
@@ -30,13 +30,13 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::approval_hook::ApprovalGuardHook;
-use crate::cli::{AcpArgs, ProviderArg, ProviderTuningArgs, ServeArgs};
+use crate::cli::{AcpArgs, ProviderArg, ProviderTuningArgs, RoleRoutingArgs, ServeArgs};
 use crate::runner::{
-    DEFAULT_SYSTEM_PROMPT, DynamicSystemContext, build_context_governance,
-    build_optional_lsp_manager, build_role_model_profile, capture_post_turn_checkpoint,
-    compose_runtime_system_prompt, connect_optional_mcp, detect_drift_for_sha,
-    init_optional_os_sandbox, latest_checkpoint_sha, open_optional_memory_index,
-    open_session_store, outcome_usage, persist_turn_with_compaction,
+    DEFAULT_SYSTEM_PROMPT, DynamicSystemContext, ProviderBuildOptions,
+    build_context_governance_with_compactor, build_optional_lsp_manager, build_role_routing_bundle,
+    capture_post_turn_checkpoint, compose_runtime_system_prompt, connect_optional_mcp,
+    detect_drift_for_sha, init_optional_os_sandbox, latest_checkpoint_sha,
+    open_optional_memory_index, open_session_store, outcome_usage, persist_turn_with_compaction,
 };
 use crate::tui::time_machine::default_data_dir;
 
@@ -68,9 +68,11 @@ impl ManagedSession {
         spawn_approval_forwarder(Arc::clone(&hub), approval_rx);
         spawn_question_forwarder(Arc::clone(&hub), question_rx);
 
-        let context_governance = build_context_governance(
+        let context_governance = build_context_governance_with_compactor(
             Arc::clone(&runtime.provider),
             &runtime.model,
+            runtime.compactor_provider.clone(),
+            runtime.compactor_model.as_deref(),
             &runtime.data_dir,
         )
         .with_on_compaction(Arc::new({
@@ -173,7 +175,11 @@ struct DaemonRuntimeConfig {
     model: String,
     explore_model: Option<String>,
     fallback_model: Option<String>,
-    provider_family: ProviderFamily,
+    role_profile: orangeagent_ai::RoleModelProfile,
+    explore_provider: Option<Arc<dyn LlmProvider>>,
+    compactor_provider: Option<Arc<dyn LlmProvider>>,
+    compactor_model: Option<String>,
+    fallback_providers: Vec<Arc<dyn LlmProvider>>,
     provider: Arc<dyn LlmProvider>,
     system_prompt: String,
     max_iterations: usize,
@@ -308,11 +314,6 @@ impl TurnExecutor for DaemonTurnExecutor {
 
         let subagent_sink = Arc::new(ChannelSubagentSink::new(2, Some(ctx.steer.clone()), None));
         let bg_cancel = ctx.cancel.child_token();
-        let profile = build_role_model_profile(
-            self.runtime.provider_family,
-            &self.runtime.model,
-            self.runtime.explore_model.as_deref(),
-        );
         let hooks_factory = crate::subagent_bridge::build_approval_hooks_factory(
             session.session_id.clone(),
             session.approval_broker.clone(),
@@ -322,13 +323,16 @@ impl TurnExecutor for DaemonTurnExecutor {
         let mut sub_cfg = SubagentRuntimeConfig::new(
             self.runtime.workspace.clone(),
             Arc::clone(&self.runtime.provider),
-            profile,
+            self.runtime.role_profile.clone(),
         )
         .with_worktree_manager(Arc::clone(&self.runtime.worktree_manager))
         .with_background_sink(subagent_sink)
         .with_background_cancel(bg_cancel)
         .with_write_hooks_factory(hooks_factory)
         .with_fork_snapshot(fork_snapshot.clone());
+        if let Some(explore_prov) = &self.runtime.explore_provider {
+            sub_cfg = sub_cfg.with_explore_provider(Arc::clone(explore_prov));
+        }
         if let Some(sb) = &self.runtime.os_sandbox {
             sub_cfg = sub_cfg.with_sandbox(Arc::clone(sb));
         }
@@ -367,10 +371,13 @@ impl TurnExecutor for DaemonTurnExecutor {
             }
         });
 
-        let agent_loop =
+        let mut agent_loop =
             AgentLoop::new(Arc::clone(&self.runtime.provider), registry, hooks, config)
                 .with_context_governance(context_governance.clone())
                 .with_fork_snapshot(fork_snapshot);
+        for fallback_prov in &self.runtime.fallback_providers {
+            agent_loop = agent_loop.with_fallback_provider(Arc::clone(fallback_prov));
+        }
         let outcome = agent_loop
             .run_turn(
                 &ctx.turn_id,
@@ -455,6 +462,8 @@ pub struct CliDaemonBackend {
     runtime: Arc<DaemonRuntimeConfig>,
     data_dir: PathBuf,
     scheduler: SpineScheduler,
+    reaper_cancel: CancellationToken,
+    reaper_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 struct BackendInitParams<'a> {
@@ -462,6 +471,7 @@ struct BackendInitParams<'a> {
     model: &'a str,
     explore_model: Option<&'a str>,
     fallback_model: Option<&'a str>,
+    routing: &'a RoleRoutingArgs,
     cron_config: Option<&'a std::path::Path>,
     provider: ProviderArg,
     base_url: Option<&'a str>,
@@ -494,6 +504,7 @@ impl CliDaemonBackend {
             model: &args.model,
             explore_model: args.explore_model.as_deref(),
             fallback_model: args.fallback_model.as_deref(),
+            routing: &args.routing,
             cron_config: args.cron_config.as_deref(),
             provider: args.provider,
             base_url: args.base_url.as_deref(),
@@ -517,6 +528,7 @@ impl CliDaemonBackend {
             model: &args.model,
             explore_model: args.explore_model.as_deref(),
             fallback_model: args.fallback_model.as_deref(),
+            routing: &args.routing,
             cron_config: None,
             provider: args.provider,
             base_url: args.base_url.as_deref(),
@@ -543,6 +555,7 @@ impl CliDaemonBackend {
         let extensions = WorkspaceExtensions::discover(workspace.root(), Some(&data_dir));
         let workspace = extensions.apply_read_roots(workspace);
         let external_hooks = extensions.hook_runner().map(Arc::new);
+        let provider_options = ProviderBuildOptions::from_tuning(&params.tuning, None);
         let provider = crate::runner::build_provider_with_options(
             params.provider,
             params.base_url,
@@ -550,7 +563,19 @@ impl CliDaemonBackend {
             params.vcr_replay,
             params.vcr_record,
             params.vcr_strict_hash,
-            &crate::runner::ProviderBuildOptions::from_tuning(&params.tuning, None),
+            &provider_options,
+        )?;
+        let routing_bundle = build_role_routing_bundle(
+            params.provider,
+            params.model,
+            params.explore_model,
+            params.fallback_model,
+            params.routing,
+            params.base_url,
+            params.api_key,
+            params.vcr_replay,
+            params.vcr_strict_hash,
+            &provider_options,
         )?;
         let lsp_manager = build_optional_lsp_manager(params.lsp, workspace.root());
         let mcp_manager = connect_optional_mcp(workspace.root(), &data_dir).await;
@@ -566,6 +591,7 @@ impl CliDaemonBackend {
             ToOwned::to_owned,
         );
         let worktree_manager = Arc::new(WorktreeManager::with_defaults(workspace.root()));
+        worktree_manager.prune_stale_on_startup().await;
         let cron_path = params
             .cron_config
             .map_or_else(|| data_dir.join("cron.json"), std::path::Path::to_path_buf);
@@ -578,7 +604,11 @@ impl CliDaemonBackend {
             model: params.model.to_owned(),
             explore_model: params.explore_model.map(ToOwned::to_owned),
             fallback_model: params.fallback_model.map(ToOwned::to_owned),
-            provider_family: params.provider.family(),
+            role_profile: routing_bundle.profile,
+            explore_provider: routing_bundle.explore_provider,
+            compactor_provider: routing_bundle.compactor_provider,
+            compactor_model: routing_bundle.compactor_model,
+            fallback_providers: routing_bundle.fallback_providers,
             provider,
             system_prompt,
             max_iterations: params.max_iterations.max(1),
@@ -602,11 +632,15 @@ impl CliDaemonBackend {
                 ..SchedulerConfig::server_default()
             },
         );
+        let reaper_cancel = CancellationToken::new();
+        let reaper_handle = scheduler.spawn_lane_reaper(reaper_cancel.clone());
 
         Ok(Arc::new(Self {
             runtime,
             data_dir,
             scheduler,
+            reaper_cancel,
+            reaper_handle: Mutex::new(Some(reaper_handle)),
         }))
     }
 
@@ -615,6 +649,15 @@ impl CliDaemonBackend {
     }
 
     pub async fn shutdown(&self) {
+        self.reaper_cancel.cancel();
+        let reaper = self
+            .reaper_handle
+            .lock()
+            .expect("reaper_handle mutex poisoned")
+            .take();
+        if let Some(handle) = reaper {
+            let _ = handle.await;
+        }
         {
             let guard = self
                 .runtime
@@ -626,6 +669,10 @@ impl CliDaemonBackend {
             }
         }
         self.scheduler.shutdown(Some(Duration::from_secs(5))).await;
+        if let Some(mcp) = &self.runtime.mcp_manager {
+            mcp.close_all().await;
+        }
+        self.runtime.worktree_manager.cleanup_all().await;
     }
 
     /// Submit a scheduled `Origin::Cron` turn and await its completion.
@@ -985,6 +1032,7 @@ mod tests {
             base_url: None,
             api_key: None,
             tuning: ProviderTuningArgs::default(),
+            routing: RoleRoutingArgs::default(),
             lsp: false,
             system: None,
             max_iterations: 4,
@@ -1110,6 +1158,7 @@ mod tests {
             base_url: None,
             api_key: None,
             tuning: ProviderTuningArgs::default(),
+            routing: RoleRoutingArgs::default(),
             lsp: false,
             system: None,
             max_iterations: 4,

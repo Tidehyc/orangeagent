@@ -8,7 +8,7 @@ use crossterm::event::{Event, EventStream, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use futures::StreamExt as _;
-use orangeagent_ai::{LlmProvider, Message, PricingCatalog, ProviderFamily};
+use orangeagent_ai::{LlmProvider, Message, PricingCatalog};
 use orangeagent_context::CompactionRecord;
 use orangeagent_core::{
     AgentEvent, AgentLoop, CompositeHook, LoopConfig, SteerQueue, ToolRegistry, TurnOutcome,
@@ -44,10 +44,11 @@ use crate::approval_hook::ApprovalGuardHook;
 use crate::cli::{AttachArgs, TuiArgs};
 use crate::daemon::default_socket_path;
 use crate::runner::{
-    DEFAULT_SYSTEM_PROMPT, DynamicSystemContext, build_context_governance,
-    build_optional_lsp_manager, build_provider_with_options, build_role_model_profile,
-    compose_runtime_system_prompt, connect_optional_mcp, detect_session_resume_drift,
-    init_optional_os_sandbox, make_turn_id, open_optional_memory_index, outcome_usage,
+    DEFAULT_SYSTEM_PROMPT, DynamicSystemContext, ProviderBuildOptions,
+    build_context_governance_with_compactor, build_optional_lsp_manager,
+    build_provider_with_options, build_role_routing_bundle, compose_runtime_system_prompt,
+    connect_optional_mcp, detect_session_resume_drift, init_optional_os_sandbox, make_turn_id,
+    open_optional_memory_index, outcome_usage,
 };
 use crate::subagent_bridge::TuiSubagentSink;
 use crate::tui::state::{TuiAction, TuiState};
@@ -102,6 +103,8 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
     let mut messages = time_machine.load_active_messages()?;
 
     let session_id = time_machine.session_id();
+    let provider_options =
+        ProviderBuildOptions::from_tuning(&args.tuning, Some(session_id.clone()));
     let provider = build_provider_with_options(
         args.provider,
         args.base_url.as_deref(),
@@ -109,7 +112,19 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
         args.vcr_replay.as_deref(),
         args.vcr_record.as_deref(),
         args.vcr_strict_hash,
-        &crate::runner::ProviderBuildOptions::from_tuning(&args.tuning, Some(session_id.clone())),
+        &provider_options,
+    )?;
+    let routing_bundle = build_role_routing_bundle(
+        args.provider,
+        &args.model,
+        args.explore_model.as_deref(),
+        args.fallback_model.as_deref(),
+        &args.routing,
+        args.base_url.as_deref(),
+        args.api_key.as_deref(),
+        args.vcr_replay.as_deref(),
+        args.vcr_strict_hash,
+        &provider_options,
     )?;
     let session_label = Some(time_machine.session_path().display().to_string());
 
@@ -121,6 +136,8 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
     let subagent_sink: Arc<dyn BackgroundSubagentSink> =
         Arc::new(TuiSubagentSink::new(pools, subagent_tx));
     let worktree_manager = Arc::new(WorktreeManager::with_defaults(workspace.root()));
+    worktree_manager.prune_stale_on_startup().await;
+    let worktree_cleanup = Arc::clone(&worktree_manager);
     let bg_subagent_cancel = CancellationToken::new();
     let steer = Arc::new(SteerQueue::new());
 
@@ -171,13 +188,17 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
         .draw(|frame| render_frame(&state, frame))
         .map_err(|err| format!("failed to draw initial frame: {err}"))?;
 
-    let context_governance =
-        build_context_governance(Arc::clone(&provider), &args.model, &data_dir).with_on_compaction(
-            Arc::new({
-                let ws = workspace.clone();
-                move || ws.read_tracker().clear_ranges()
-            }),
-        );
+    let context_governance = build_context_governance_with_compactor(
+        Arc::clone(&provider),
+        &args.model,
+        routing_bundle.compactor_provider,
+        routing_bundle.compactor_model.as_deref(),
+        &data_dir,
+    )
+    .with_on_compaction(Arc::new({
+        let ws = workspace.clone();
+        move || ws.read_tracker().clear_ranges()
+    }));
     let bg_bash_tracker = orangeagent_harness::BackgroundBashTracker::new();
     let bg_bash_cancel = CancellationToken::new();
     let (bg_bash_tx, mut bg_bash_rx) = mpsc::unbounded_channel::<String>();
@@ -207,7 +228,9 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
             mcp_manager,
             steer,
             event_tx,
-            provider_family: args.provider.family(),
+            role_profile: routing_bundle.profile,
+            explore_provider: routing_bundle.explore_provider,
+            fallback_providers: routing_bundle.fallback_providers,
             model: args.model.clone(),
             explore_model: args.explore_model.clone(),
             fallback_model: args.fallback_model.clone(),
@@ -225,6 +248,7 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
     )
     .await;
 
+    worktree_cleanup.cleanup_all().await;
     let _ = cleanup_inline_viewport(&mut terminal);
     loop_res
 }
@@ -299,7 +323,9 @@ struct EventLoopCtx {
     mcp_manager: Option<Arc<McpClientManager>>,
     steer: Arc<SteerQueue>,
     event_tx: mpsc::UnboundedSender<AgentEvent>,
-    provider_family: ProviderFamily,
+    role_profile: orangeagent_ai::RoleModelProfile,
+    explore_provider: Option<Arc<dyn LlmProvider>>,
+    fallback_providers: Vec<Arc<dyn LlmProvider>>,
     model: String,
     explore_model: Option<String>,
     fallback_model: Option<String>,
@@ -714,7 +740,9 @@ fn spawn_turn_task(
     let mcp_manager = ctx.mcp_manager.clone();
     let steer = Arc::clone(&ctx.steer);
     let event_tx = ctx.event_tx.clone();
-    let provider_family = ctx.provider_family;
+    let role_profile = ctx.role_profile.clone();
+    let explore_provider = ctx.explore_provider.clone();
+    let fallback_providers = ctx.fallback_providers.clone();
     let model = ctx.model.clone();
     let explore_model = ctx.explore_model.clone();
     let fallback_model = ctx.fallback_model.clone();
@@ -763,14 +791,16 @@ fn spawn_turn_task(
         );
         let fork_snapshot = orangeagent_core::ForkSnapshotHandle::new();
 
-        let profile = build_role_model_profile(provider_family, &model, explore_model.as_deref());
         let mut sub_cfg =
-            SubagentRuntimeConfig::new(workspace.clone(), Arc::clone(&provider), profile)
+            SubagentRuntimeConfig::new(workspace.clone(), Arc::clone(&provider), role_profile)
                 .with_worktree_manager(worktree_manager)
                 .with_background_sink(subagent_sink)
                 .with_background_cancel(bg_subagent_cancel)
                 .with_write_hooks_factory(hooks_factory)
                 .with_fork_snapshot(fork_snapshot.clone());
+        if let Some(explore_prov) = explore_provider {
+            sub_cfg = sub_cfg.with_explore_provider(explore_prov);
+        }
         if let Some(sb) = os_sandbox {
             sub_cfg = sub_cfg.with_sandbox(sb);
         }
@@ -805,9 +835,12 @@ fn spawn_turn_task(
         config.max_iterations = max_iterations;
         config.fallback_model = fallback_model;
 
-        let agent = AgentLoop::new(provider, registry, hooks, config)
+        let mut agent = AgentLoop::new(provider, registry, hooks, config)
             .with_context_governance(context_governance.clone())
             .with_fork_snapshot(fork_snapshot);
+        for fallback_prov in fallback_providers {
+            agent = agent.with_fallback_provider(fallback_prov);
+        }
         let turn_id = make_turn_id();
         let outcome = agent
             .run_turn(
@@ -1259,8 +1292,13 @@ mod tests {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (bg_bash_tx, _bg_bash_rx) = mpsc::unbounded_channel();
         let data_dir = std::env::temp_dir();
-        let context_governance =
-            build_context_governance(Arc::clone(&provider), "claude-sonnet-4-6", &data_dir);
+        let context_governance = build_context_governance_with_compactor(
+            Arc::clone(&provider),
+            "claude-sonnet-4-6",
+            None,
+            None,
+            &data_dir,
+        );
         let ctx = EventLoopCtx {
             workspace,
             data_dir,
@@ -1282,7 +1320,13 @@ mod tests {
             mcp_manager: None,
             steer: Arc::new(SteerQueue::new()),
             event_tx,
-            provider_family: ProviderFamily::Anthropic,
+            role_profile: crate::runner::build_role_model_profile(
+                ProviderFamily::Anthropic,
+                "claude-sonnet-4-6",
+                None,
+            ),
+            explore_provider: None,
+            fallback_providers: Vec::new(),
             model: "claude-sonnet-4-6".into(),
             explore_model: None,
             fallback_model: None,

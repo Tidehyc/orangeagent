@@ -56,6 +56,50 @@ pub struct ProviderTuningArgs {
     pub cache_ttl_1h: bool,
 }
 
+/// Role routing overrides shared by TUI / run / serve / acp entry points.
+#[derive(Debug, Clone, Default, Args)]
+pub struct RoleRoutingArgs {
+    /// Optional provider override for read-only exploration subagents.
+    #[arg(long, value_enum, env = "ORANGEAGENT_EXPLORE_PROVIDER")]
+    pub explore_provider: Option<ProviderArg>,
+
+    /// Optional base URL override for read-only exploration subagents.
+    #[arg(long, env = "ORANGEAGENT_EXPLORE_BASE_URL")]
+    pub explore_base_url: Option<String>,
+
+    /// Optional API key override for read-only exploration subagents.
+    #[arg(long, env = "ORANGEAGENT_EXPLORE_API_KEY")]
+    pub explore_api_key: Option<String>,
+
+    /// Optional lighter/cheaper model used specifically for context compaction summaries.
+    #[arg(long, env = "ORANGEAGENT_COMPACTOR_MODEL")]
+    pub compactor_model: Option<String>,
+
+    /// Optional provider override for context compaction summaries.
+    #[arg(long, value_enum, env = "ORANGEAGENT_COMPACTOR_PROVIDER")]
+    pub compactor_provider: Option<ProviderArg>,
+
+    /// Optional base URL override for context compaction summaries.
+    #[arg(long, env = "ORANGEAGENT_COMPACTOR_BASE_URL")]
+    pub compactor_base_url: Option<String>,
+
+    /// Optional API key override for context compaction summaries.
+    #[arg(long, env = "ORANGEAGENT_COMPACTOR_API_KEY")]
+    pub compactor_api_key: Option<String>,
+
+    /// Optional provider override for fallback models (used after 3 consecutive 529 errors).
+    #[arg(long, value_enum, env = "ORANGEAGENT_FALLBACK_PROVIDER")]
+    pub fallback_provider: Option<ProviderArg>,
+
+    /// Optional base URL override for fallback models.
+    #[arg(long, env = "ORANGEAGENT_FALLBACK_BASE_URL")]
+    pub fallback_base_url: Option<String>,
+
+    /// Optional API key override for fallback models.
+    #[arg(long, env = "ORANGEAGENT_FALLBACK_API_KEY")]
+    pub fallback_api_key: Option<String>,
+}
+
 /// Pure-Rust Coding Agent & Harness CLI.
 #[derive(Debug, Parser)]
 #[command(
@@ -104,6 +148,9 @@ pub struct TuiArgs {
     /// Optional fallback model switched to automatically after consecutive 529 overloaded errors.
     #[arg(long, env = "ORANGEAGENT_FALLBACK_MODEL")]
     pub fallback_model: Option<String>,
+
+    #[command(flatten)]
+    pub routing: RoleRoutingArgs,
 
     /// LLM wire protocol family (`openai-chat`, `openai-responses`, `anthropic`, `gemini`).
     #[arg(long, value_enum, env = "ORANGEAGENT_PROVIDER", default_value_t = ProviderArg::OpenaiChat)]
@@ -179,6 +226,9 @@ pub struct RunArgs {
     #[arg(long, env = "ORANGEAGENT_FALLBACK_MODEL")]
     pub fallback_model: Option<String>,
 
+    #[command(flatten)]
+    pub routing: RoleRoutingArgs,
+
     /// LLM wire protocol family (`openai-chat`, `openai-responses`, `anthropic`, `gemini`).
     #[arg(long, value_enum, env = "ORANGEAGENT_PROVIDER", default_value_t = ProviderArg::OpenaiChat)]
     pub provider: ProviderArg,
@@ -249,6 +299,9 @@ pub struct ServeArgs {
     /// Optional fallback model switched to automatically after consecutive 529 overloaded errors.
     #[arg(long, env = "ORANGEAGENT_FALLBACK_MODEL")]
     pub fallback_model: Option<String>,
+
+    #[command(flatten)]
+    pub routing: RoleRoutingArgs,
 
     /// LLM wire protocol family (`openai-chat`, `openai-responses`, `anthropic`, `gemini`).
     #[arg(long, value_enum, env = "ORANGEAGENT_PROVIDER", default_value_t = ProviderArg::OpenaiChat)]
@@ -359,6 +412,9 @@ pub struct AcpArgs {
     /// Optional fallback model switched to automatically after consecutive 529 overloaded errors.
     #[arg(long, env = "ORANGEAGENT_FALLBACK_MODEL")]
     pub fallback_model: Option<String>,
+
+    #[command(flatten)]
+    pub routing: RoleRoutingArgs,
 
     /// LLM wire protocol family (`openai-chat`, `openai-responses`, `anthropic`, `gemini`).
     #[arg(long, value_enum, env = "ORANGEAGENT_PROVIDER", default_value_t = ProviderArg::OpenaiChat)]

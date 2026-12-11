@@ -197,17 +197,36 @@ where
         args.vcr_strict_hash,
         &ProviderBuildOptions::from_tuning(&args.tuning, Some(prompt_cache_key)),
     )?;
+    let role_routing = build_role_routing_bundle(
+        args.provider,
+        &args.model,
+        args.explore_model.as_deref(),
+        args.fallback_model.as_deref(),
+        &args.routing,
+        args.base_url.as_deref(),
+        args.api_key.as_deref(),
+        args.vcr_replay.as_deref(),
+        args.vcr_strict_hash,
+        &ProviderBuildOptions::from_tuning(&args.tuning, None),
+    )?;
 
     let steer = SteerQueue::new();
     let os_sandbox = init_optional_os_sandbox(workspace.root(), &data_dir);
-    let context_gov = build_context_governance(Arc::clone(&provider), &args.model, &data_dir)
-        .with_on_compaction(Arc::new({
-            let ws = workspace.clone();
-            move || ws.read_tracker().clear_ranges()
-        }));
+    let context_gov = build_context_governance_with_compactor(
+        Arc::clone(&provider),
+        &args.model,
+        role_routing.compactor_provider.as_ref().map(Arc::clone),
+        role_routing.compactor_model.as_deref(),
+        &data_dir,
+    )
+    .with_on_compaction(Arc::new({
+        let ws = workspace.clone();
+        move || ws.read_tracker().clear_ranges()
+    }));
     let todo_tracker = orangeagent_harness::TodoTracker::new();
     let bg_cancel = cancel.child_token();
     let wt_manager = Arc::new(WorktreeManager::with_defaults(workspace.root()));
+    let _ = wt_manager.prune_stale_on_startup().await;
     let mut registry = ToolRegistry::new();
     orangeagent_harness::register_core_tools_with_session_runtime(
         &mut registry,
@@ -239,9 +258,8 @@ where
 
     let fork_snapshot = orangeagent_core::ForkSnapshotHandle::new();
     let subagent = build_run_subagent(
-        args.provider.family(),
-        &args.model,
-        args.explore_model.as_deref(),
+        role_routing.profile.clone(),
+        role_routing.explore_provider.clone(),
         &workspace,
         &provider,
         &steer,
@@ -249,7 +267,7 @@ where
         external_hooks.clone(),
         fork_snapshot.clone(),
         os_sandbox,
-        wt_manager,
+        Arc::clone(&wt_manager),
     );
     let ask_user = AskUserTool::new(AskUserBroker::non_interactive(
         "orangeagent run is non-interactive",
@@ -286,6 +304,7 @@ where
     }));
     config.max_iterations = args.max_iterations.max(1);
     config.fallback_model = args.fallback_model.clone();
+    config.model_profile = Some(role_routing.profile.clone());
 
     let mut hooks = CompositeHook::new();
     if let Some(ext) = external_hooks {
@@ -313,9 +332,12 @@ where
         ),
         cancel.clone(),
     )));
-    let agent = AgentLoop::new(provider, registry, hooks, config)
+    let mut agent = AgentLoop::new(provider, registry, hooks, config)
         .with_context_governance(context_gov.clone())
         .with_fork_snapshot(fork_snapshot);
+    for fb_provider in role_routing.fallback_providers {
+        agent = agent.with_fallback_provider(fb_provider);
+    }
 
     let mode = if args.json {
         OutputMode::JsonLines
@@ -336,6 +358,7 @@ where
         )
         .await;
     bg_cancel.cancel();
+    let _ = wt_manager.cleanup_all().await;
     if let Some(mgr) = mcp_manager {
         mgr.close_all().await;
     }
@@ -440,9 +463,8 @@ pub(crate) fn build_optional_lsp_manager(
 
 #[allow(clippy::too_many_arguments)]
 fn build_run_subagent(
-    family: ProviderFamily,
-    model: &str,
-    explore_model: Option<&str>,
+    profile: RoleModelProfile,
+    explore_provider: Option<Arc<dyn LlmProvider>>,
     workspace: &WorkspaceContext,
     provider: &Arc<dyn LlmProvider>,
     steer: &SteerQueue,
@@ -452,13 +474,15 @@ fn build_run_subagent(
     os_sandbox: Option<Arc<orangeagent_sandbox::OsSandbox>>,
     wt_manager: Arc<WorktreeManager>,
 ) -> SubagentTool {
-    let profile = build_role_model_profile(family, model, explore_model);
     let bg_sink = Arc::new(ChannelSubagentSink::new(2, Some(steer.clone()), None));
     let mut sub_cfg = SubagentRuntimeConfig::new(workspace.clone(), Arc::clone(provider), profile)
         .with_worktree_manager(wt_manager)
         .with_background_sink(bg_sink)
         .with_background_cancel(bg_cancel)
         .with_fork_snapshot(fork_snapshot);
+    if let Some(exp_provider) = explore_provider {
+        sub_cfg = sub_cfg.with_explore_provider(exp_provider);
+    }
     if let Some(sb) = os_sandbox {
         sub_cfg = sub_cfg.with_sandbox(sb);
     }
@@ -483,6 +507,181 @@ fn build_run_subagent(
     SubagentTool::new(sub_cfg)
 }
 
+#[derive(Clone)]
+pub(crate) struct RoleRoutingBundle {
+    pub profile: RoleModelProfile,
+    pub explore_provider: Option<Arc<dyn LlmProvider>>,
+    pub compactor_provider: Option<Arc<dyn LlmProvider>>,
+    pub compactor_model: Option<String>,
+    pub fallback_providers: Vec<Arc<dyn LlmProvider>>,
+}
+
+fn parse_model_spec(spec: &str, default_provider: ProviderArg) -> Option<(ProviderArg, String)> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((prefix, rest)) = trimmed.split_once(':') {
+        let model = rest.trim();
+        if !model.is_empty() {
+            let parsed_provider = match prefix.trim().to_ascii_lowercase().as_str() {
+                "openai" | "openai-chat" | "openai_chat" => Some(ProviderArg::OpenaiChat),
+                "openai-responses" | "openai_responses" | "responses" => {
+                    Some(ProviderArg::OpenaiResponses)
+                }
+                "anthropic" | "claude" => Some(ProviderArg::Anthropic),
+                "gemini" | "google" => Some(ProviderArg::Gemini),
+                _ => None,
+            };
+            if let Some(p) = parsed_provider {
+                return Some((p, model.to_owned()));
+            }
+        }
+    }
+    Some((default_provider, trimmed.to_owned()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_optional_role_provider(
+    role_provider: ProviderArg,
+    role_base_url: Option<&str>,
+    role_api_key: Option<&str>,
+    main_base_url: Option<&str>,
+    main_api_key: Option<&str>,
+    has_provider_override: bool,
+    vcr_replay: Option<&Path>,
+    vcr_strict_hash: bool,
+    base_options: &ProviderBuildOptions,
+) -> Result<Option<Arc<dyn LlmProvider>>, String> {
+    let has_override = has_provider_override
+        || role_base_url.is_some_and(|s| !s.trim().is_empty())
+        || role_api_key.is_some_and(|s| !s.trim().is_empty());
+    if !has_override || vcr_replay.is_some() {
+        return Ok(None);
+    }
+    build_provider_with_options(
+        role_provider,
+        role_base_url.or(main_base_url),
+        role_api_key.or(main_api_key),
+        None,
+        None,
+        vcr_strict_hash,
+        base_options,
+    )
+    .map(Some)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_role_routing_bundle(
+    main_provider: ProviderArg,
+    main_model: &str,
+    explore_model: Option<&str>,
+    fallback_model: Option<&str>,
+    routing: &crate::cli::RoleRoutingArgs,
+    main_base_url: Option<&str>,
+    main_api_key: Option<&str>,
+    vcr_replay: Option<&Path>,
+    vcr_strict_hash: bool,
+    base_options: &ProviderBuildOptions,
+) -> Result<RoleRoutingBundle, String> {
+    let main_family = main_provider.family();
+    let main = ModelTarget::new(main_family, main_model);
+
+    let explore_provider_arg = routing.explore_provider.unwrap_or(main_provider);
+    let explore_subagent = explore_model
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(|m| ModelTarget::new(explore_provider_arg.family(), m));
+    let explore_provider = build_optional_role_provider(
+        explore_provider_arg,
+        routing.explore_base_url.as_deref(),
+        routing.explore_api_key.as_deref(),
+        main_base_url,
+        main_api_key,
+        routing.explore_provider.is_some(),
+        vcr_replay,
+        vcr_strict_hash,
+        base_options,
+    )?;
+
+    let compactor_provider_arg = routing.compactor_provider.unwrap_or(main_provider);
+    let compactor_model = routing
+        .compactor_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(ToOwned::to_owned);
+    let compactor_target = compactor_model
+        .as_ref()
+        .map(|m| ModelTarget::new(compactor_provider_arg.family(), m));
+    let compactor_provider = build_optional_role_provider(
+        compactor_provider_arg,
+        routing.compactor_base_url.as_deref(),
+        routing.compactor_api_key.as_deref(),
+        main_base_url,
+        main_api_key,
+        routing.compactor_provider.is_some(),
+        vcr_replay,
+        vcr_strict_hash,
+        base_options,
+    )?;
+
+    let fallback_default_provider = routing.fallback_provider.unwrap_or(main_provider);
+    let mut fallbacks = Vec::new();
+    let mut fallback_providers = Vec::new();
+    let mut built_endpoints: Vec<(ProviderFamily, bool)> = vec![(main_family, false)];
+    if let Some(raw_fb) = fallback_model {
+        for part in raw_fb.split(',') {
+            if let Some((fb_provider_arg, fb_model)) =
+                parse_model_spec(part, fallback_default_provider)
+            {
+                let fb_family = fb_provider_arg.family();
+                fallbacks.push(ModelTarget::new(fb_family, fb_model));
+                let has_endpoint_override = routing
+                    .fallback_base_url
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || routing
+                        .fallback_api_key
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty());
+                let needs_separate_provider = fb_family != main_family || has_endpoint_override;
+                let endpoint_key = (fb_family, has_endpoint_override);
+                if needs_separate_provider
+                    && vcr_replay.is_none()
+                    && !built_endpoints.contains(&endpoint_key)
+                {
+                    let fb_prov = build_provider_with_options(
+                        fb_provider_arg,
+                        routing.fallback_base_url.as_deref().or(main_base_url),
+                        routing.fallback_api_key.as_deref().or(main_api_key),
+                        None,
+                        None,
+                        vcr_strict_hash,
+                        base_options,
+                    )?;
+                    built_endpoints.push(endpoint_key);
+                    fallback_providers.push(fb_prov);
+                }
+            }
+        }
+    }
+
+    Ok(RoleRoutingBundle {
+        profile: RoleModelProfile {
+            main,
+            explore_subagent,
+            compactor: compactor_target,
+            fallbacks,
+        },
+        explore_provider,
+        compactor_provider,
+        compactor_model,
+        fallback_providers,
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn build_role_model_profile(
     family: ProviderFamily,
     main_model: &str,
@@ -672,9 +871,11 @@ pub(crate) fn open_session_store(
         .map_err(|err| format!("failed to open session `{}`: {err}", path.display()))
 }
 
-pub(crate) fn build_context_governance(
+pub(crate) fn build_context_governance_with_compactor(
     provider: Arc<dyn LlmProvider>,
     model: &str,
+    compactor_provider: Option<Arc<dyn LlmProvider>>,
+    compactor_model: Option<&str>,
     data_dir: &Path,
 ) -> ContextGovernance {
     let context_window = PricingCatalog::builtin()
@@ -684,7 +885,12 @@ pub(crate) fn build_context_governance(
         context_window,
         ..CompactionConfig::default()
     };
-    let summarizer = Arc::new(ResilientCompactionSummarizer::new(provider, model));
+    let summary_provider = compactor_provider.unwrap_or(provider);
+    let summary_model = compactor_model.unwrap_or(model);
+    let summarizer = Arc::new(ResilientCompactionSummarizer::new(
+        summary_provider,
+        summary_model,
+    ));
     ContextGovernance::new(
         compaction,
         SpillConfig::default(),
@@ -907,6 +1113,7 @@ mod tests {
             model: "test-model".into(),
             explore_model: None,
             fallback_model: None,
+            routing: crate::cli::RoleRoutingArgs::default(),
             provider: ProviderArg::OpenaiChat,
             base_url: Some("http://localhost:0/v1".into()),
             api_key: None,
@@ -1754,5 +1961,75 @@ mod tests {
         )
         .expect("gemini provider builds with thinking budget");
         assert_eq!(gemini.family(), ProviderFamily::Gemini);
+    }
+
+    #[test]
+    fn role_routing_bundle_wires_explore_compactor_and_cross_provider_fallbacks() {
+        let routing = crate::cli::RoleRoutingArgs {
+            explore_provider: Some(ProviderArg::Gemini),
+            explore_base_url: Some("http://localhost:0/v1beta".into()),
+            explore_api_key: Some("exp-key".into()),
+            compactor_provider: Some(ProviderArg::Anthropic),
+            compactor_model: Some("claude-haiku-4-5".into()),
+            compactor_base_url: Some("http://localhost:0".into()),
+            compactor_api_key: Some("cmp-key".into()),
+            fallback_provider: Some(ProviderArg::OpenaiResponses),
+            fallback_base_url: Some("http://localhost:0/v1".into()),
+            fallback_api_key: Some("fb-key".into()),
+        };
+
+        let bundle = build_role_routing_bundle(
+            ProviderArg::OpenaiChat,
+            "gpt-4o",
+            Some("gemini-2.5-flash"),
+            Some("gpt-4o-mini,gemini:gemini-2.5-pro"),
+            &routing,
+            Some("http://localhost:0/v1"),
+            Some("main-key"),
+            None,
+            false,
+            &ProviderBuildOptions::default(),
+        )
+        .expect("build routing bundle");
+
+        assert_eq!(bundle.profile.main.family, ProviderFamily::OpenAiChat);
+        assert_eq!(bundle.profile.main.model, "gpt-4o");
+        let exp_target = bundle.profile.explore_subagent.expect("explore target");
+        assert_eq!(exp_target.family, ProviderFamily::Gemini);
+        assert_eq!(exp_target.model, "gemini-2.5-flash");
+        assert_eq!(
+            bundle.explore_provider.expect("explore provider").family(),
+            ProviderFamily::Gemini
+        );
+
+        let cmp_target = bundle.profile.compactor.expect("compactor target");
+        assert_eq!(cmp_target.family, ProviderFamily::Anthropic);
+        assert_eq!(cmp_target.model, "claude-haiku-4-5");
+        assert_eq!(bundle.compactor_model.as_deref(), Some("claude-haiku-4-5"));
+        assert_eq!(
+            bundle
+                .compactor_provider
+                .expect("compactor provider")
+                .family(),
+            ProviderFamily::Anthropic
+        );
+
+        assert_eq!(bundle.profile.fallbacks.len(), 2);
+        assert_eq!(
+            bundle.profile.fallbacks[0].family,
+            ProviderFamily::OpenAiResponses
+        );
+        assert_eq!(bundle.profile.fallbacks[0].model, "gpt-4o-mini");
+        assert_eq!(bundle.profile.fallbacks[1].family, ProviderFamily::Gemini);
+        assert_eq!(bundle.profile.fallbacks[1].model, "gemini-2.5-pro");
+        assert_eq!(bundle.fallback_providers.len(), 2);
+        assert_eq!(
+            bundle.fallback_providers[0].family(),
+            ProviderFamily::OpenAiResponses
+        );
+        assert_eq!(
+            bundle.fallback_providers[1].family(),
+            ProviderFamily::Gemini
+        );
     }
 }

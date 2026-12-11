@@ -149,6 +149,35 @@ impl SpineScheduler {
         before.saturating_sub(guard.len())
     }
 
+    /// Spawn a background periodic lane reaper that sweeps idle lanes every half-TTL
+    /// (clamped to `1s..=60s`) until `cancel` is triggered.
+    pub fn spawn_lane_reaper(&self, cancel: CancellationToken) -> tokio::task::JoinHandle<()> {
+        let interval_dur =
+            (self.shared.idle_ttl / 2).clamp(Duration::from_secs(1), Duration::from_secs(60));
+        self.spawn_lane_reaper_with_interval(interval_dur, cancel)
+    }
+
+    /// Spawn a background periodic lane reaper with an explicit sweep interval.
+    pub fn spawn_lane_reaper_with_interval(
+        &self,
+        interval_dur: Duration,
+        cancel: CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        let scheduler = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(interval_dur);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    () = cancel.cancelled() => break,
+                    _ = interval.tick() => {
+                        let _ = scheduler.reap_idle_lanes();
+                    }
+                }
+            }
+        })
+    }
+
     pub fn active_lane_count(&self) -> usize {
         self.lock_lanes().len()
     }
@@ -631,6 +660,39 @@ mod tests {
         let reaped = sched.reap_idle_lanes();
         assert_eq!(reaped, 1);
         assert_eq!(sched.active_lane_count(), 0);
+        let _ = sched.shutdown(None).await;
+    }
+
+    #[tokio::test]
+    async fn background_lane_reaper_sweeps_periodically_and_stops_on_cancel() {
+        let exec = Arc::new(ScriptedExecutor::new(Duration::ZERO));
+        let sched = SpineScheduler::new(
+            exec,
+            SchedulerConfig {
+                pools: PoolConfig::default(),
+                lane_idle_ttl: Duration::from_millis(15),
+                shutdown_grace: Duration::from_secs(1),
+            },
+        );
+        let cancel = CancellationToken::new();
+        let reaper =
+            sched.spawn_lane_reaper_with_interval(Duration::from_millis(10), cancel.clone());
+
+        let h = sched
+            .submit(TurnRequest::user("periodic-lane", "ping"))
+            .expect("submit");
+        let _ = h.wait().await.expect("ok");
+        assert_eq!(sched.active_lane_count(), 1);
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            sched.active_lane_count(),
+            0,
+            "periodic reaper must sweep expired lane without manual reap call"
+        );
+
+        cancel.cancel();
+        reaper.await.expect("reaper exits cleanly on cancel");
         let _ = sched.shutdown(None).await;
     }
 }

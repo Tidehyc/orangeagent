@@ -460,6 +460,44 @@ impl WorktreeManager {
         removed_count
     }
 
+    /// Best-effort startup sweep pruning stale git worktree registrations and removing
+    /// clean orphaned directories left under `worktree_base_dir` from crashed sessions.
+    /// Never removes directories that contain uncommitted changes.
+    pub async fn prune_stale_on_startup(&self) -> usize {
+        let _ = self
+            .run_git(&self.repo_root, "worktree prune", &["worktree", "prune"])
+            .await;
+
+        let Ok(entries) = std::fs::read_dir(&self.config.worktree_base_dir) else {
+            return 0;
+        };
+        let active_paths: std::collections::HashSet<PathBuf> = self
+            .tracked_worktrees()
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect();
+        let mut cleaned = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() || active_paths.contains(&path) {
+                continue;
+            }
+            let status = self
+                .run_git(&path, "status porcelain", &["status", "--porcelain"])
+                .await;
+            let is_clean_git_dir = matches!(status, Ok(ref out) if out.trim().is_empty());
+            if is_clean_git_dir
+                && self
+                    .remove_worktree_path(&path.to_string_lossy(), &path)
+                    .await
+                    .is_ok()
+            {
+                cleaned += 1;
+            }
+        }
+        cleaned
+    }
+
     async fn remove_worktree_path(&self, id: &str, path: &Path) -> Result<(), WorktreeError> {
         let _guard = self.git_meta_lock.lock().await;
         let path_str = path.to_string_lossy().into_owned();
@@ -779,5 +817,50 @@ mod tests {
         assert!(!clean_summary.is_dirty);
         assert!(clean_summary.removed);
         assert!(!clean_lease.path.exists());
+    }
+
+    #[tokio::test]
+    async fn prune_stale_on_startup_removes_clean_leftovers_and_keeps_dirty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        let wt_base = dir.path().join("wt-base");
+        init_committed_repo(&repo).await;
+
+        let cfg = WorktreeConfig::default_for_workspace(&repo).with_base_dir(&wt_base);
+        let clean_path = {
+            let crashed_mgr = WorktreeManager::new(&repo, cfg.clone());
+            let clean_lease = crashed_mgr
+                .create(Some("stale-clean"))
+                .await
+                .expect("create clean");
+            clean_lease.path
+        };
+        let dirty_path = {
+            let crashed_mgr = WorktreeManager::new(&repo, cfg.clone());
+            let dirty_lease = crashed_mgr
+                .create(Some("stale-dirty"))
+                .await
+                .expect("create dirty");
+            std::fs::write(dirty_lease.path.join("wip.txt"), "unsaved").expect("write dirty");
+            dirty_lease.path
+        };
+
+        assert!(clean_path.exists());
+        assert!(dirty_path.exists());
+
+        let startup_mgr = WorktreeManager::new(&repo, cfg);
+        let removed = startup_mgr.prune_stale_on_startup().await;
+        assert!(
+            removed >= 1,
+            "expected clean stale worktree directory removed"
+        );
+        assert!(
+            !clean_path.exists(),
+            "clean stale directory should be pruned"
+        );
+        assert!(
+            dirty_path.exists(),
+            "dirty stale directory must be preserved"
+        );
     }
 }
