@@ -39,6 +39,14 @@ pub enum AgentEvent {
         attempt: usize,
         reason: String,
     },
+    /// Static prefix (system prompt / tool definitions) changed mid-session;
+    /// provider prompt cache will miss from the changed boundary.
+    PrefixDrifted {
+        expected_hash: String,
+        actual_hash: String,
+        system_changed: bool,
+        tools_changed: bool,
+    },
     TurnFinished {
         outcome: TurnOutcome,
     },

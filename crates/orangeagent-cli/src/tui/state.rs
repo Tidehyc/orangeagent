@@ -550,6 +550,22 @@ impl TuiState {
                     ),
                 ]));
             }
+            AgentEvent::PrefixDrifted {
+                system_changed,
+                tools_changed,
+                ..
+            } => {
+                self.flush_markdown_to_scrollback();
+                self.pending_scrollback.push(Line::from(vec![
+                    Span::styled("⚠ ".to_owned(), self.theme.warning_style()),
+                    Span::styled(
+                        format!(
+                            "[prefix-drift] static prefix changed (system_changed={system_changed}, tools_changed={tools_changed}); prompt cache will miss"
+                        ),
+                        self.theme.warning_style(),
+                    ),
+                ]));
+            }
             AgentEvent::TurnFinished { outcome } => self.handle_turn_finished(&outcome),
         }
     }

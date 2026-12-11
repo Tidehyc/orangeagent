@@ -102,6 +102,18 @@ fn render_human_event<WOut: Write, WErr: Write>(
             writeln!(stderr, "[recovery #{attempt}] {reason}")?;
             stderr.flush()?;
         }
+        AgentEvent::PrefixDrifted {
+            system_changed,
+            tools_changed,
+            ..
+        } => {
+            close_open_streams(stdout, stderr, text_started, thinking_open)?;
+            writeln!(
+                stderr,
+                "[prefix-drift] static prefix changed (system_changed={system_changed}, tools_changed={tools_changed}); prompt cache will miss"
+            )?;
+            stderr.flush()?;
+        }
         AgentEvent::TurnFinished { outcome } => {
             close_open_streams(stdout, stderr, text_started, thinking_open)?;
             render_outcome_footer(outcome, stderr)?;

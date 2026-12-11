@@ -12,8 +12,8 @@ use orangeagent_ai::{
     sanitize_for_provider,
 };
 use orangeagent_context::{
-    CompactionConfig, CompactionRecord, CompactionSummarizer, ContextAssembler, SpillConfig,
-    TurnToolOutputItem, truncate_head_for_ptl_retry,
+    CompactionConfig, CompactionRecord, CompactionSummarizer, ContextAssembler, PrefixCheck,
+    SpillConfig, TurnToolOutputItem, truncate_head_for_ptl_retry,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
@@ -228,6 +228,8 @@ pub struct ContextGovernance {
     summarizer: Arc<dyn CompactionSummarizer>,
     spill_artifacts_dir: Option<PathBuf>,
     last_compaction: Arc<Mutex<Option<CompactionRecord>>>,
+    /// Combined hash of the last reported prefix drift (dedupe per drift).
+    last_drift_hash: Arc<Mutex<Option<String>>>,
     trigger: CompactionTrigger,
     on_compaction: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -244,8 +246,36 @@ impl ContextGovernance {
             summarizer,
             spill_artifacts_dir,
             last_compaction: Arc::new(Mutex::new(None)),
+            last_drift_hash: Arc::new(Mutex::new(None)),
             trigger: CompactionTrigger::new(),
             on_compaction: None,
+        }
+    }
+
+    fn emit_prefix_drift_if_needed(&self, check: &PrefixCheck, events: Option<&EventSink>) {
+        if let PrefixCheck::Drifted {
+            expected,
+            actual,
+            system_changed,
+            tools_changed,
+        } = check
+        {
+            let mut last = self
+                .last_drift_hash
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if last.as_deref() != Some(actual.combined_hash.as_str()) {
+                *last = Some(actual.combined_hash.clone());
+                emit(
+                    events,
+                    AgentEvent::PrefixDrifted {
+                        expected_hash: expected.combined_hash.clone(),
+                        actual_hash: actual.combined_hash.clone(),
+                        system_changed: *system_changed,
+                        tools_changed: *tools_changed,
+                    },
+                );
+            }
         }
     }
 
@@ -326,9 +356,12 @@ impl ContextGovernance {
         system: Option<&str>,
         tools: &[ToolDefinition],
         messages: &mut Vec<Message>,
+        events: Option<&EventSink>,
     ) -> Option<CompactionRecord> {
         let mut guard = self.assembler.lock().await;
         let assembled = guard.micro_compact_now(system, tools, messages).ok()?;
+        drop(guard);
+        self.emit_prefix_drift_if_needed(&assembled.prefix_check, events);
         let record = assembled.compaction_record?;
         *messages = assembled.messages;
         self.notify_compaction();
@@ -348,6 +381,7 @@ impl ContextGovernance {
         last_input_tokens: Option<u64>,
         force_compact: bool,
         cancel: CancellationToken,
+        events: Option<&EventSink>,
     ) -> Option<CompactionRecord> {
         let mut guard = self.assembler.lock().await;
         let assembled = guard
@@ -362,6 +396,9 @@ impl ContextGovernance {
             )
             .await
             .ok()?;
+        drop(guard);
+
+        self.emit_prefix_drift_if_needed(&assembled.prefix_check, events);
 
         let record = assembled.compaction_record?;
         *messages = assembled.messages;
@@ -829,6 +866,7 @@ impl AgentLoop {
                     None,
                     true,
                     cancel.clone(),
+                    events,
                 )
                 .await
         {
@@ -1000,7 +1038,7 @@ impl AgentLoop {
                 ..
             }) = requested
             {
-                gov.micro_compact_now(self.config.system.as_deref(), &tools, messages)
+                gov.micro_compact_now(self.config.system.as_deref(), &tools, messages, events)
                     .await
             } else {
                 let force_compaction =
@@ -1012,6 +1050,7 @@ impl AgentLoop {
                     last_input,
                     force_compaction,
                     cancel.clone(),
+                    events,
                 )
                 .await
             };
@@ -4966,5 +5005,65 @@ mod tests {
             orangeagent_context::validate_tool_call_closure(&messages),
             Ok(())
         );
+    }
+
+    #[tokio::test]
+    async fn prefix_drift_emits_event_once_per_drift() {
+        use orangeagent_context::DeterministicFallbackSummarizer;
+
+        let gov = ContextGovernance::new(
+            CompactionConfig::default(),
+            SpillConfig::default(),
+            Arc::new(DeterministicFallbackSummarizer),
+            None,
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
+
+        let run_with_system = |system: &str, gov: ContextGovernance, tx: EventSink| {
+            let provider = replay_provider(vec![vec![
+                StreamEvent::TextDelta {
+                    text: "done".into(),
+                },
+                StreamEvent::Done {
+                    reason: FinishReason::Stop,
+                },
+            ]]);
+            let mut config = LoopConfig::new("deepseek-chat");
+            config.system = Some(system.to_owned());
+            let agent = AgentLoop::new(provider, ToolRegistry::new(), CompositeHook::new(), config)
+                .with_context_governance(gov);
+            async move {
+                let mut messages = vec![Message::user("hi")];
+                agent
+                    .run_turn(
+                        "turn_drift",
+                        &mut messages,
+                        &SteerQueue::new(),
+                        Some(&tx),
+                        CancellationToken::new(),
+                    )
+                    .await
+            }
+        };
+
+        // First turn pins the prefix; second turn changes the system prompt.
+        run_with_system("system v1", gov.clone(), tx.clone()).await;
+        run_with_system("system v2", gov.clone(), tx.clone()).await;
+        // Same drifted prefix again: must not re-emit.
+        run_with_system("system v2", gov.clone(), tx.clone()).await;
+        drop(tx);
+
+        let mut drifts = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            if let AgentEvent::PrefixDrifted {
+                system_changed,
+                tools_changed,
+                ..
+            } = ev
+            {
+                drifts.push((system_changed, tools_changed));
+            }
+        }
+        assert_eq!(drifts, vec![(true, false)]);
     }
 }
