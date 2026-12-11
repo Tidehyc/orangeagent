@@ -2251,5 +2251,30 @@ mod tests {
         .err()
         .expect("compactor_provider without compactor_model must error");
         assert!(cmp_err.contains("--compactor-model"));
+
+        if std::env::var_os("GEMINI_API_KEY").is_none() {
+            let cross_without_key = crate::cli::RoleRoutingArgs {
+                explore_provider: Some(ProviderArg::Gemini),
+                ..crate::cli::RoleRoutingArgs::default()
+            };
+            let key_err = build_role_routing_bundle(
+                ProviderArg::OpenaiChat,
+                "gpt-4o",
+                Some("gemini-2.5-flash"),
+                None,
+                &cross_without_key,
+                Some("http://localhost:0/v1"),
+                Some("openai-only-secret"),
+                None,
+                false,
+                &ProviderBuildOptions::default(),
+            )
+            .err()
+            .expect("cross-provider explore must not inherit main OpenAI api_key");
+            assert!(
+                key_err.contains("GEMINI_API_KEY"),
+                "unexpected error when cross-provider key is omitted: {key_err}"
+            );
+        }
     }
 }

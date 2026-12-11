@@ -344,15 +344,6 @@ impl WorktreeManager {
         let id = format_worktree_id(seq, label);
         let wt_path = self.config.worktree_base_dir.join(&id);
         let wt_path_str = wt_path.to_string_lossy().into_owned();
-
-        self.run_git(
-            &toplevel,
-            "worktree add",
-            &["worktree", "add", "--detach", &wt_path_str, &base_head],
-        )
-        .await?;
-
-        let canonical_wt = std::fs::canonicalize(&wt_path).unwrap_or(wt_path);
         let lock_path = self.config.worktree_base_dir.join(format!(".{id}.lock"));
         if let Ok(lock_file) = std::fs::OpenOptions::new()
             .create(true)
@@ -367,6 +358,24 @@ impl WorktreeManager {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(id.clone(), lock_file);
         }
+
+        if let Err(err) = self
+            .run_git(
+                &toplevel,
+                "worktree add",
+                &["worktree", "add", "--detach", &wt_path_str, &base_head],
+            )
+            .await
+        {
+            self.lease_locks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&id);
+            let _ = std::fs::remove_file(&lock_path);
+            return Err(err);
+        }
+
+        let canonical_wt = std::fs::canonicalize(&wt_path).unwrap_or(wt_path);
         self.active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
