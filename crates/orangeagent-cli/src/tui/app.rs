@@ -47,8 +47,8 @@ use crate::runner::{
     DEFAULT_SYSTEM_PROMPT, DynamicSystemContext, ProviderBuildOptions,
     build_context_governance_with_compactor, build_optional_lsp_manager,
     build_provider_with_options, build_role_routing_bundle, compose_runtime_system_prompt,
-    connect_optional_mcp, detect_session_resume_drift, init_optional_os_sandbox, make_turn_id,
-    open_optional_memory_index, outcome_usage,
+    connect_optional_mcp, detect_session_resume_drift, init_optional_os_sandbox,
+    load_layered_pricing_catalog, make_turn_id, open_optional_memory_index, outcome_usage,
 };
 use crate::subagent_bridge::TuiSubagentSink;
 use crate::tui::state::{TuiAction, TuiState};
@@ -141,7 +141,8 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
     let bg_subagent_cancel = CancellationToken::new();
     let steer = Arc::new(SteerQueue::new());
 
-    let os_sandbox = init_optional_os_sandbox(workspace.root(), &data_dir);
+    let pricing = load_layered_pricing_catalog(&data_dir);
+    let os_sandbox = init_optional_os_sandbox(workspace.root(), &data_dir, args.sandbox);
     let memory_index = open_optional_memory_index(&data_dir);
     let dynamic_ctx = DynamicSystemContext::from_runtime(
         workspace.root(),
@@ -170,6 +171,7 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
         workspace.root().display().to_string(),
         session_label.clone(),
     );
+    state.set_pricing(pricing.clone());
     state.set_active_leaf(time_machine.active_leaf_id().map(ToOwned::to_owned));
     state.set_shadow_git_enabled(time_machine.has_shadow_git());
 
@@ -193,6 +195,7 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
         &args.model,
         routing_bundle.compactor_provider,
         routing_bundle.compactor_model.as_deref(),
+        &pricing,
         &data_dir,
     )
     .with_on_compaction(Arc::new({
@@ -221,6 +224,8 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
             bg_bash_tx,
             todo_tracker,
             context_governance,
+            pricing,
+            sandbox_profile: args.sandbox.guard_profile(),
             os_sandbox,
             memory_index,
             external_hooks,
@@ -316,6 +321,8 @@ struct EventLoopCtx {
     bg_bash_tx: mpsc::UnboundedSender<String>,
     todo_tracker: orangeagent_harness::TodoTracker,
     context_governance: orangeagent_core::ContextGovernance,
+    pricing: PricingCatalog,
+    sandbox_profile: orangeagent_sandbox::SandboxProfile,
     os_sandbox: Option<Arc<OsSandbox>>,
     memory_index: Option<Arc<SqliteSessionIndex>>,
     external_hooks: Option<Arc<ExternalHooksRunner>>,
@@ -409,7 +416,7 @@ async fn run_event_loop(
                 }
                 finalize_turn_completion(join_res, state, messages, time_machine, &ctx.model).await?;
                 if let Some(index) = &ctx.memory_index {
-                    let _ = index.index_session(time_machine.store(), &PricingCatalog::builtin());
+                    let _ = index.index_session(time_machine.store(), &ctx.pricing);
                 }
                 let mem_store = orangeagent_spine::MemoryDirStore::for_workspace(ctx.workspace.root());
                 let mem_extractor = orangeagent_spine::PostTurnMemoryExtractor::new(mem_store.clone());
@@ -733,6 +740,7 @@ fn spawn_turn_task(
     let bg_bash_tx = ctx.bg_bash_tx.clone();
     let todo_tracker = ctx.todo_tracker.clone();
     let context_governance = ctx.context_governance.clone();
+    let sandbox_profile = ctx.sandbox_profile;
     let os_sandbox = ctx.os_sandbox.clone();
     let memory_index = ctx.memory_index.clone();
     let external_hooks = ctx.external_hooks.clone();
@@ -784,10 +792,11 @@ fn spawn_turn_task(
 
         let hook_session = session_id.clone();
         let hook_broker = broker.clone();
-        let hooks_factory = crate::subagent_bridge::build_approval_hooks_factory(
+        let hooks_factory = crate::subagent_bridge::build_approval_hooks_factory_with_profile(
             hook_session,
             hook_broker,
             external_hooks.clone(),
+            sandbox_profile,
         );
         let fork_snapshot = orangeagent_core::ForkSnapshotHandle::new();
 
@@ -823,12 +832,15 @@ fn spawn_turn_task(
         if let Some(lsp_mgr) = lsp_manager {
             hooks.push(Arc::new(LspDiagnosticsHook::new(lsp_mgr)));
         }
-        hooks.push(Arc::new(ApprovalGuardHook::new(
-            session_id,
-            workspace.root().to_path_buf(),
-            broker,
-            cancel.clone(),
-        )));
+        hooks.push(Arc::new(
+            ApprovalGuardHook::new(
+                session_id,
+                workspace.root().to_path_buf(),
+                broker,
+                cancel.clone(),
+            )
+            .with_sandbox_profile(sandbox_profile),
+        ));
 
         let mut config = LoopConfig::new(model);
         config.system = Some(system_prompt);
@@ -1297,6 +1309,7 @@ mod tests {
             "claude-sonnet-4-6",
             None,
             None,
+            &PricingCatalog::builtin(),
             &data_dir,
         );
         let ctx = EventLoopCtx {
@@ -1313,6 +1326,8 @@ mod tests {
             bg_bash_tx,
             todo_tracker: orangeagent_harness::TodoTracker::new(),
             context_governance,
+            pricing: PricingCatalog::builtin(),
+            sandbox_profile: orangeagent_sandbox::SandboxProfile::WorkspaceOffline,
             os_sandbox: None,
             memory_index: None,
             external_hooks: None,

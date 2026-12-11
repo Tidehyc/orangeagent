@@ -4,13 +4,16 @@ use std::time::{Duration, Instant};
 use futures::StreamExt as _;
 use orangeagent_ai::{Message, ProviderRequest, StreamEvent};
 use orangeagent_harness::{WorkspaceContext, WorkspaceExtensions};
-use orangeagent_sandbox::{OsSandbox, SandboxPolicy};
+use orangeagent_sandbox::OsSandbox;
 use orangeagent_spine::SqliteSessionIndex;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::cli::DoctorArgs;
-use crate::runner::build_provider_from_params;
+use crate::cli::{DoctorArgs, SandboxProfileArg};
+use crate::runner::{
+    build_provider_from_params, load_layered_pricing_catalog, models_dev_cache_path,
+    pricing_overrides_path, refresh_pricing_cache,
+};
 use crate::tui::time_machine::default_data_dir;
 
 const LLM_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -69,9 +72,10 @@ pub async fn run_doctor(args: &DoctorArgs, cancel: CancellationToken) -> DoctorR
 
     checks.push(check_data_dir(&data_dir));
     checks.push(check_sqlite_index(&data_dir));
+    checks.push(check_pricing(&data_dir, args.refresh_pricing, &args.pricing_url).await);
 
     if let Some(ws) = &ws_ctx {
-        checks.push(check_sandbox(ws.root()).await);
+        checks.push(check_sandbox(ws.root(), args.sandbox).await);
         let extensions = WorkspaceExtensions::discover(ws.root(), Some(&data_dir));
         checks.push(DoctorCheck {
             name: "extensions".to_owned(),
@@ -142,16 +146,58 @@ fn check_sqlite_index(data_dir: &std::path::Path) -> DoctorCheck {
     }
 }
 
-async fn check_sandbox(workspace_root: &std::path::Path) -> DoctorCheck {
+async fn check_pricing(data_dir: &std::path::Path, refresh: bool, url: &str) -> DoctorCheck {
+    if refresh {
+        let started = Instant::now();
+        return match refresh_pricing_cache(data_dir, url).await {
+            Ok((catalog, cache_path)) => DoctorCheck {
+                name: "pricing".to_owned(),
+                status: CheckStatus::Ok,
+                detail: format!(
+                    "refreshed {} models from `{url}` into `{}`",
+                    catalog.len(),
+                    cache_path.display()
+                ),
+                latency_ms: Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
+            },
+            Err(err) => DoctorCheck {
+                name: "pricing".to_owned(),
+                status: CheckStatus::Fail,
+                detail: err,
+                latency_ms: Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
+            },
+        };
+    }
+
+    let catalog = load_layered_pricing_catalog(data_dir);
+    let cache_exists = models_dev_cache_path(data_dir).is_file();
+    let overrides_exists = pricing_overrides_path(data_dir).is_file();
+    DoctorCheck {
+        name: "pricing".to_owned(),
+        status: CheckStatus::Ok,
+        detail: format!(
+            "loaded {} models (cached_models_dev={}, overrides={})",
+            catalog.len(),
+            cache_exists,
+            overrides_exists
+        ),
+        latency_ms: None,
+    }
+}
+
+async fn check_sandbox(
+    workspace_root: &std::path::Path,
+    profile: SandboxProfileArg,
+) -> DoctorCheck {
     let started = Instant::now();
-    let policy = SandboxPolicy::workspace_offline(workspace_root);
+    let policy = profile.into_policy(workspace_root);
     let sandbox = match OsSandbox::new(&policy) {
         Ok(sb) => sb,
         Err(err) => {
             return DoctorCheck {
                 name: "sandbox".to_owned(),
                 status: CheckStatus::Warn,
-                detail: format!("sandbox init unavailable: {err}"),
+                detail: format!("sandbox init unavailable (profile={profile:?}): {err}"),
                 latency_ms: Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
             };
         }
@@ -162,7 +208,7 @@ async fn check_sandbox(workspace_root: &std::path::Path) -> DoctorCheck {
             name: "sandbox".to_owned(),
             status: CheckStatus::Ok,
             detail: format!(
-                "backend={:?}, write_outside_blocked={}, network_blocked={}, pdeathsig={}",
+                "profile={profile:?}, backend={:?}, write_outside_blocked={}, network_blocked={}, pdeathsig={}",
                 report.backend,
                 report.write_outside_blocked,
                 report.network_blocked,
@@ -173,7 +219,7 @@ async fn check_sandbox(workspace_root: &std::path::Path) -> DoctorCheck {
         Err(err) => DoctorCheck {
             name: "sandbox".to_owned(),
             status: CheckStatus::Warn,
-            detail: format!("sandbox probe warning: {err}"),
+            detail: format!("sandbox probe warning (profile={profile:?}): {err}"),
             latency_ms: Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
         },
     }
@@ -299,6 +345,9 @@ mod tests {
             api_key: None,
             data_dir: Some(data.path().to_path_buf()),
             probe: false,
+            sandbox: SandboxProfileArg::default(),
+            refresh_pricing: false,
+            pricing_url: orangeagent_ai::MODELS_DEV_API_URL.to_owned(),
             json: false,
             vcr_replay: None,
             vcr_strict_hash: false,
@@ -345,6 +394,9 @@ mod tests {
             api_key: None,
             data_dir: Some(data.path().to_path_buf()),
             probe: true,
+            sandbox: SandboxProfileArg::default(),
+            refresh_pricing: false,
+            pricing_url: orangeagent_ai::MODELS_DEV_API_URL.to_owned(),
             json: true,
             vcr_replay: Some(cassette_path),
             vcr_strict_hash: false,
@@ -361,5 +413,69 @@ mod tests {
         assert!(probe_check.latency_ms.is_some());
         let formatted = format_doctor_report(&report, true);
         assert!(formatted.contains("llm_probe"));
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_sandbox_profile_and_refreshes_pricing_cache() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let ws = tempfile::tempdir().expect("ws");
+        let data = tempfile::tempdir().expect("data");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock pricing server");
+        let addr = listener.local_addr().expect("local addr");
+
+        let body = r#"{"openai":{"npm":"@ai-sdk/openai","models":{"fresh-mock-model":{"limit":{"context":192000,"output":8192},"cost":{"input":2.0,"output":6.0},"tool_call":true,"reasoning":false}}}}"#;
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let args = DoctorArgs {
+            workspace: ws.path().to_path_buf(),
+            model: "gpt-4o-mini".to_owned(),
+            provider: ProviderArg::OpenaiChat,
+            base_url: None,
+            api_key: None,
+            data_dir: Some(data.path().to_path_buf()),
+            probe: false,
+            sandbox: SandboxProfileArg::ReadOnly,
+            refresh_pricing: true,
+            pricing_url: format!("http://{addr}/api.json"),
+            json: false,
+            vcr_replay: None,
+            vcr_strict_hash: false,
+        };
+
+        let report = run_doctor(&args, CancellationToken::new()).await;
+        server.await.expect("mock pricing server");
+        assert!(report.ok, "doctor refresh report failed: {report:?}");
+
+        let pricing_check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "pricing")
+            .expect("pricing check present");
+        assert_eq!(pricing_check.status, CheckStatus::Ok);
+        assert!(pricing_check.detail.contains("refreshed"));
+
+        let sandbox_check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "sandbox")
+            .expect("sandbox check present");
+        assert!(sandbox_check.detail.contains("ReadOnly"));
+
+        let layered = load_layered_pricing_catalog(data.path());
+        assert_eq!(layered.context_window("fresh-mock-model"), Some(192_000));
     }
 }

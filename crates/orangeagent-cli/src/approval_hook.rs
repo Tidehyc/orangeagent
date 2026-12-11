@@ -17,6 +17,7 @@ pub struct ApprovalGuardHook {
     guard: CommandGuard,
     broker: ApprovalBroker,
     cancel: CancellationToken,
+    sandbox_profile: SandboxProfile,
 }
 
 impl ApprovalGuardHook {
@@ -35,7 +36,15 @@ impl ApprovalGuardHook {
             guard,
             broker,
             cancel,
+            sandbox_profile: SandboxProfile::WorkspaceOffline,
         }
+    }
+
+    /// Override the [`SandboxProfile`] passed to `CommandGuard` for shell command checks.
+    #[must_use]
+    pub const fn with_sandbox_profile(mut self, profile: SandboxProfile) -> Self {
+        self.sandbox_profile = profile;
+        self
     }
 
     /// Expose the underlying [`CommandGuard`] (for tests or inspection).
@@ -70,7 +79,7 @@ impl ApprovalGuardHook {
                     OperationRequest::ShellCommand {
                         command: command.to_owned(),
                         workdir,
-                        profile: SandboxProfile::WorkspaceOffline,
+                        profile: self.sandbox_profile,
                     },
                     summary,
                     detail,
@@ -283,6 +292,27 @@ mod tests {
             chain.dispatch(&risky).await,
             HookDecision::Deny("command guard blocks dangerous rm".into())
         );
+        driver.await.expect("join");
+    }
+
+    #[tokio::test]
+    async fn dependency_install_profile_prompts_for_shell_commands() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (broker, mut rx) = ApprovalBroker::channel();
+        let hook = ApprovalGuardHook::new("s1", dir.path(), broker, CancellationToken::new())
+            .with_sandbox_profile(SandboxProfile::DependencyInstall);
+
+        let driver = tokio::spawn(async move {
+            let prompt = rx
+                .recv()
+                .await
+                .expect("DependencyInstall profile must escalate shell command");
+            assert_eq!(prompt.request.rule_key, "profile:dependency_install");
+            prompt.respond(ApprovalDecision::ApproveOnce).expect("ok");
+        });
+
+        let bash_ev = tool_event("bash", json!({ "command": "echo hello" }));
+        assert_eq!(hook.on_event(&bash_ev).await, HookDecision::PassThrough);
         driver.await.expect("join");
     }
 }

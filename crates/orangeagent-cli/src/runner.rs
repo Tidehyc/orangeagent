@@ -6,9 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use orangeagent_ai::{
     AnthropicConfig, AnthropicProvider, CacheTtl, GeminiConfig, GeminiProvider, LlmProvider,
-    Message, ModelTarget, OpenAiChatConfig, OpenAiChatProvider, OpenAiResponsesConfig,
-    OpenAiResponsesProvider, PricingCatalog, ProviderFamily, Role, RoleModelProfile, TokenUsage,
-    VcrProvider,
+    Message, ModelPricing, ModelTarget, OpenAiChatConfig, OpenAiChatProvider,
+    OpenAiResponsesConfig, OpenAiResponsesProvider, PricingCatalog, ProviderFamily, Role,
+    RoleModelProfile, TokenUsage, VcrProvider,
 };
 use orangeagent_context::{
     CompactionConfig, CompactionRecord, ResilientCompactionSummarizer, SpillConfig,
@@ -23,7 +23,7 @@ use orangeagent_harness::{
     SubagentTool, WorkspaceContext, WorkspaceExtensions, WorktreeManager, register_agent_tools,
     register_mcp_tools,
 };
-use orangeagent_sandbox::{ApprovalBroker, OsSandbox, SandboxPolicy};
+use orangeagent_sandbox::{ApprovalBroker, OsSandbox, SandboxProfile};
 use orangeagent_spine::{
     EntryKind, JsonlSessionStore, MemorySearchTool, SqliteSessionIndex, TaskGraphTool, TaskStore,
 };
@@ -31,7 +31,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::approval_hook::ApprovalGuardHook;
-use crate::cli::{ProviderArg, RunArgs};
+use crate::cli::{ProviderArg, RunArgs, SandboxProfileArg};
 use crate::render::{OutputMode, render_event_stream};
 
 /// Static, cache-friendly default system prompt.
@@ -211,12 +211,14 @@ where
     )?;
 
     let steer = SteerQueue::new();
-    let os_sandbox = init_optional_os_sandbox(workspace.root(), &data_dir);
+    let pricing = load_layered_pricing_catalog(&data_dir);
+    let os_sandbox = init_optional_os_sandbox(workspace.root(), &data_dir, args.sandbox);
     let context_gov = build_context_governance_with_compactor(
         Arc::clone(&provider),
         &args.model,
         role_routing.compactor_provider.as_ref().map(Arc::clone),
         role_routing.compactor_model.as_deref(),
+        &pricing,
         &data_dir,
     )
     .with_on_compaction(Arc::new({
@@ -267,6 +269,7 @@ where
         external_hooks.clone(),
         fork_snapshot.clone(),
         os_sandbox,
+        args.sandbox.guard_profile(),
         Arc::clone(&wt_manager),
     );
     let ask_user = AskUserTool::new(AskUserBroker::non_interactive(
@@ -324,14 +327,17 @@ where
         .session
         .as_deref()
         .map_or_else(|| "headless-run".to_owned(), default_session_id);
-    hooks.push(Arc::new(ApprovalGuardHook::new(
-        approval_session,
-        workspace.root().to_path_buf(),
-        ApprovalBroker::auto_deny(
-            "orangeagent run is non-interactive; approval-required operations are denied",
-        ),
-        cancel.clone(),
-    )));
+    hooks.push(Arc::new(
+        ApprovalGuardHook::new(
+            approval_session,
+            workspace.root().to_path_buf(),
+            ApprovalBroker::auto_deny(
+                "orangeagent run is non-interactive; approval-required operations are denied",
+            ),
+            cancel.clone(),
+        )
+        .with_sandbox_profile(args.sandbox.guard_profile()),
+    ));
     let mut agent = AgentLoop::new(provider, registry, hooks, config)
         .with_context_governance(context_gov.clone())
         .with_fork_snapshot(fork_snapshot);
@@ -387,7 +393,7 @@ where
                 assistant_sha.as_deref(),
             )?;
             if let Some(index) = &memory_index {
-                let _ = index.index_session(store, &PricingCatalog::builtin());
+                let _ = index.index_session(store, &pricing);
             }
             count
         }
@@ -472,6 +478,7 @@ fn build_run_subagent(
     external_hooks: Option<Arc<orangeagent_harness::ExternalHooksRunner>>,
     fork_snapshot: orangeagent_core::ForkSnapshotHandle,
     os_sandbox: Option<Arc<orangeagent_sandbox::OsSandbox>>,
+    sandbox_profile: SandboxProfile,
     wt_manager: Arc<WorktreeManager>,
 ) -> SubagentTool {
     let bg_sink = Arc::new(ChannelSubagentSink::new(2, Some(steer.clone()), None));
@@ -493,14 +500,17 @@ fn build_run_subagent(
         if let Some(ext) = &external_hooks {
             ch.push(Arc::clone(ext) as Arc<dyn orangeagent_core::AgentHook>);
         }
-        ch.push(Arc::new(ApprovalGuardHook::new(
-            "headless-subagent",
-            ws_root.to_path_buf(),
-            ApprovalBroker::auto_deny(
-                "orangeagent run is non-interactive; approval-required operations are denied",
-            ),
-            child_cancel,
-        )));
+        ch.push(Arc::new(
+            ApprovalGuardHook::new(
+                "headless-subagent",
+                ws_root.to_path_buf(),
+                ApprovalBroker::auto_deny(
+                    "orangeagent run is non-interactive; approval-required operations are denied",
+                ),
+                child_cancel,
+            )
+            .with_sandbox_profile(sandbox_profile),
+        ));
         ch
     });
     sub_cfg = sub_cfg.with_write_hooks_factory(factory);
@@ -871,16 +881,63 @@ pub(crate) fn open_session_store(
         .map_err(|err| format!("failed to open session `{}`: {err}", path.display()))
 }
 
+pub(crate) fn models_dev_cache_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("models.dev.json")
+}
+
+pub(crate) fn pricing_overrides_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("pricing_overrides.json")
+}
+
+/// Assemble the layered pricing catalog strictly from local state (zero network I/O):
+/// embedded baseline snapshot -> `<data_dir>/models.dev.json` -> `<data_dir>/pricing_overrides.json`.
+pub(crate) fn load_layered_pricing_catalog(data_dir: &Path) -> PricingCatalog {
+    let cached = std::fs::read_to_string(models_dev_cache_path(data_dir)).ok();
+    let overrides: Vec<ModelPricing> = std::fs::read_to_string(pricing_overrides_path(data_dir))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<ModelPricing>>(&raw).ok())
+        .unwrap_or_default();
+    PricingCatalog::layered(cached.as_deref(), overrides)
+}
+
+/// Explicitly fetch `models.dev/api.json` from `url`, persist `<data_dir>/models.dev.json`,
+/// and return the refreshed layered catalog plus its cache path.
+pub(crate) async fn refresh_pricing_cache(
+    data_dir: &Path,
+    url: &str,
+) -> Result<(PricingCatalog, PathBuf), String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|err| format!("failed to construct HTTP client: {err}"))?;
+    let (_fetched, raw_json) = PricingCatalog::fetch_models_dev(&client, url)
+        .await
+        .map_err(|err| format!("failed to fetch pricing catalog from `{url}`: {err}"))?;
+    std::fs::create_dir_all(data_dir)
+        .map_err(|err| format!("failed to create `{}`: {err}", data_dir.display()))?;
+    let cache_path = models_dev_cache_path(data_dir);
+    let tmp_path = data_dir.join(format!("models.dev.json.tmp-{}", std::process::id()));
+    std::fs::write(&tmp_path, &raw_json)
+        .map_err(|err| format!("failed to write `{}`: {err}", tmp_path.display()))?;
+    if let Err(err) = std::fs::rename(&tmp_path, &cache_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to replace `{}`: {err}",
+            cache_path.display()
+        ));
+    }
+    Ok((load_layered_pricing_catalog(data_dir), cache_path))
+}
+
 pub(crate) fn build_context_governance_with_compactor(
     provider: Arc<dyn LlmProvider>,
     model: &str,
     compactor_provider: Option<Arc<dyn LlmProvider>>,
     compactor_model: Option<&str>,
+    pricing: &PricingCatalog,
     data_dir: &Path,
 ) -> ContextGovernance {
-    let context_window = PricingCatalog::builtin()
-        .context_window(model)
-        .unwrap_or(128_000);
+    let context_window = pricing.context_window(model).unwrap_or(128_000);
     let compaction = CompactionConfig {
         context_window,
         ..CompactionConfig::default()
@@ -902,8 +959,10 @@ pub(crate) fn build_context_governance_with_compactor(
 pub(crate) fn init_optional_os_sandbox(
     workspace_root: &Path,
     data_dir: &Path,
+    profile: SandboxProfileArg,
 ) -> Option<Arc<OsSandbox>> {
-    let policy = SandboxPolicy::workspace_offline(workspace_root)
+    let policy = profile
+        .into_policy(workspace_root)
         .with_scratch_dir(data_dir.join("sandbox-scratch"));
     OsSandbox::new(&policy).ok().map(Arc::new)
 }
@@ -1119,6 +1178,7 @@ mod tests {
             api_key: None,
             tuning: crate::cli::ProviderTuningArgs::default(),
             lsp: false,
+            sandbox: crate::cli::SandboxProfileArg::default(),
             system: None,
             max_iterations: 20,
             session: None,
@@ -2030,6 +2090,61 @@ mod tests {
         assert_eq!(
             bundle.fallback_providers[1].family(),
             ProviderFamily::Gemini
+        );
+    }
+
+    #[test]
+    fn layered_pricing_catalog_merges_models_dev_cache_and_overrides() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let models_dev_json = r#"{
+            "openai": {
+                "npm": "@ai-sdk/openai",
+                "models": {
+                    "custom-cached-model": {
+                        "limit": { "context": 256000, "output": 16384 },
+                        "cost": { "input": 1.25, "output": 5.0 },
+                        "tool_call": true,
+                        "reasoning": false
+                    }
+                }
+            }
+        }"#;
+        std::fs::write(models_dev_cache_path(dir.path()), models_dev_json)
+            .expect("write models.dev.json");
+
+        let overrides = vec![ModelPricing {
+            provider_id: "openai".into(),
+            model: "custom-cached-model".into(),
+            family: ProviderFamily::OpenAiChat,
+            context_window: 512_000,
+            max_output_tokens: 32_768,
+            input_per_million_usd: 9.9,
+            output_per_million_usd: 19.9,
+            cache_read_per_million_usd: 0.0,
+            cache_write_per_million_usd: 0.0,
+            supports_tool_call: true,
+            supports_reasoning: true,
+        }];
+        std::fs::write(
+            pricing_overrides_path(dir.path()),
+            serde_json::to_string_pretty(&overrides).expect("serialize overrides"),
+        )
+        .expect("write pricing_overrides.json");
+
+        let catalog = load_layered_pricing_catalog(dir.path());
+        let resolved = catalog
+            .lookup("custom-cached-model")
+            .expect("cached + overridden model must resolve");
+        assert_eq!(resolved.context_window, 512_000);
+        assert!((resolved.input_per_million_usd - 9.9).abs() < f64::EPSILON);
+
+        assert_eq!(
+            SandboxProfileArg::ReadOnly.guard_profile(),
+            orangeagent_sandbox::SandboxProfile::ReadOnly
+        );
+        assert_eq!(
+            SandboxProfileArg::DependencyInstall.guard_profile(),
+            orangeagent_sandbox::SandboxProfile::DependencyInstall
         );
     }
 }

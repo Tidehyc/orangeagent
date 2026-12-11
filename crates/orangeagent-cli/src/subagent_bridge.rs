@@ -5,7 +5,7 @@ use orangeagent_core::{AgentHook, CompositeHook};
 use orangeagent_harness::{
     BackgroundSubagentReport, BackgroundSubagentSink, ExternalHooksRunner, SubagentHooksFactory,
 };
-use orangeagent_sandbox::ApprovalBroker;
+use orangeagent_sandbox::{ApprovalBroker, SandboxProfile};
 use orangeagent_spine::{BusyPolicy, Origin, OriginPools, SpineScheduler, TurnRequest};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -15,10 +15,25 @@ use crate::approval_hook::ApprovalGuardHook;
 /// Build a [`SubagentHooksFactory`] that bubbles child write/exec approval requests
 /// (`write`, `edit`, `bash`) to the parent session's [`ApprovalBroker`], alongside any
 /// configured [`ExternalHooksRunner`].
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_approval_hooks_factory(
     session_id: impl Into<String>,
     approval_broker: ApprovalBroker,
     external_hooks: Option<Arc<ExternalHooksRunner>>,
+) -> SubagentHooksFactory {
+    build_approval_hooks_factory_with_profile(
+        session_id,
+        approval_broker,
+        external_hooks,
+        SandboxProfile::WorkspaceOffline,
+    )
+}
+
+pub fn build_approval_hooks_factory_with_profile(
+    session_id: impl Into<String>,
+    approval_broker: ApprovalBroker,
+    external_hooks: Option<Arc<ExternalHooksRunner>>,
+    sandbox_profile: SandboxProfile,
 ) -> SubagentHooksFactory {
     let session_id = session_id.into();
     Arc::new(move |ws_root, child_cancel| {
@@ -26,12 +41,15 @@ pub fn build_approval_hooks_factory(
         if let Some(ext) = &external_hooks {
             sub_hooks.push(Arc::clone(ext) as Arc<dyn AgentHook>);
         }
-        sub_hooks.push(Arc::new(ApprovalGuardHook::new(
-            session_id.clone(),
-            ws_root.to_path_buf(),
-            approval_broker.clone(),
-            child_cancel,
-        )));
+        sub_hooks.push(Arc::new(
+            ApprovalGuardHook::new(
+                session_id.clone(),
+                ws_root.to_path_buf(),
+                approval_broker.clone(),
+                child_cancel,
+            )
+            .with_sandbox_profile(sandbox_profile),
+        ));
         sub_hooks
     })
 }

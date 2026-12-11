@@ -222,6 +222,11 @@ impl TuiState {
         }
     }
 
+    /// Replace the pricing catalog used for session cost attribution.
+    pub fn set_pricing(&mut self, pricing: PricingCatalog) {
+        self.pricing = pricing;
+    }
+
     /// Advance the Braille spinner frame while a turn is actively streaming.
     pub fn on_tick(&mut self) {
         if self.is_streaming() {

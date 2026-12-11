@@ -30,13 +30,16 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::approval_hook::ApprovalGuardHook;
-use crate::cli::{AcpArgs, ProviderArg, ProviderTuningArgs, RoleRoutingArgs, ServeArgs};
+use crate::cli::{
+    AcpArgs, ProviderArg, ProviderTuningArgs, RoleRoutingArgs, SandboxProfileArg, ServeArgs,
+};
 use crate::runner::{
     DEFAULT_SYSTEM_PROMPT, DynamicSystemContext, ProviderBuildOptions,
     build_context_governance_with_compactor, build_optional_lsp_manager, build_role_routing_bundle,
     capture_post_turn_checkpoint, compose_runtime_system_prompt, connect_optional_mcp,
     detect_drift_for_sha, init_optional_os_sandbox, latest_checkpoint_sha,
-    open_optional_memory_index, open_session_store, outcome_usage, persist_turn_with_compaction,
+    load_layered_pricing_catalog, open_optional_memory_index, open_session_store, outcome_usage,
+    persist_turn_with_compaction,
 };
 use crate::tui::time_machine::default_data_dir;
 
@@ -73,6 +76,7 @@ impl ManagedSession {
             &runtime.model,
             runtime.compactor_provider.clone(),
             runtime.compactor_model.as_deref(),
+            &runtime.pricing,
             &runtime.data_dir,
         )
         .with_on_compaction(Arc::new({
@@ -183,6 +187,8 @@ struct DaemonRuntimeConfig {
     provider: Arc<dyn LlmProvider>,
     system_prompt: String,
     max_iterations: usize,
+    pricing: PricingCatalog,
+    sandbox_profile: orangeagent_sandbox::SandboxProfile,
     os_sandbox: Option<Arc<OsSandbox>>,
     memory_index: Option<Arc<SqliteSessionIndex>>,
     external_hooks: Option<Arc<ExternalHooksRunner>>,
@@ -314,10 +320,11 @@ impl TurnExecutor for DaemonTurnExecutor {
 
         let subagent_sink = Arc::new(ChannelSubagentSink::new(2, Some(ctx.steer.clone()), None));
         let bg_cancel = ctx.cancel.child_token();
-        let hooks_factory = crate::subagent_bridge::build_approval_hooks_factory(
+        let hooks_factory = crate::subagent_bridge::build_approval_hooks_factory_with_profile(
             session.session_id.clone(),
             session.approval_broker.clone(),
             self.runtime.external_hooks.clone(),
+            self.runtime.sandbox_profile,
         );
         let fork_snapshot = orangeagent_core::ForkSnapshotHandle::new();
         let mut sub_cfg = SubagentRuntimeConfig::new(
@@ -348,12 +355,15 @@ impl TurnExecutor for DaemonTurnExecutor {
             session.todo_tracker.clone(),
             ctx.steer.clone(),
         )));
-        hooks.push(Arc::new(ApprovalGuardHook::new(
-            session.session_id.clone(),
-            self.runtime.workspace.root(),
-            session.approval_broker.clone(),
-            ctx.cancel.clone(),
-        )));
+        hooks.push(Arc::new(
+            ApprovalGuardHook::new(
+                session.session_id.clone(),
+                self.runtime.workspace.root(),
+                session.approval_broker.clone(),
+                ctx.cancel.clone(),
+            )
+            .with_sandbox_profile(self.runtime.sandbox_profile),
+        ));
         if let Some(lsp) = &self.runtime.lsp_manager {
             hooks.push(Arc::new(LspDiagnosticsHook::new(Arc::clone(lsp))));
         }
@@ -429,7 +439,7 @@ impl TurnExecutor for DaemonTurnExecutor {
                 });
             }
             if let Some(index) = &self.runtime.memory_index {
-                let _ = index.index_session(&store, &PricingCatalog::builtin());
+                let _ = index.index_session(&store, &self.runtime.pricing);
             }
             store.active_leaf_id().map(ToOwned::to_owned)
         };
@@ -477,6 +487,7 @@ struct BackendInitParams<'a> {
     base_url: Option<&'a str>,
     api_key: Option<&'a str>,
     lsp: bool,
+    sandbox: SandboxProfileArg,
     system: Option<&'a str>,
     max_iterations: usize,
     data_dir: Option<&'a std::path::Path>,
@@ -510,6 +521,7 @@ impl CliDaemonBackend {
             base_url: args.base_url.as_deref(),
             api_key: args.api_key.as_deref(),
             lsp: args.lsp,
+            sandbox: args.sandbox,
             system: args.system.as_deref(),
             max_iterations: args.max_iterations,
             data_dir: args.data_dir.as_deref(),
@@ -534,6 +546,7 @@ impl CliDaemonBackend {
             base_url: args.base_url.as_deref(),
             api_key: args.api_key.as_deref(),
             lsp: args.lsp,
+            sandbox: args.sandbox,
             system: args.system.as_deref(),
             max_iterations: args.max_iterations,
             data_dir: args.data_dir.as_deref(),
@@ -579,7 +592,8 @@ impl CliDaemonBackend {
         )?;
         let lsp_manager = build_optional_lsp_manager(params.lsp, workspace.root());
         let mcp_manager = connect_optional_mcp(workspace.root(), &data_dir).await;
-        let os_sandbox = init_optional_os_sandbox(workspace.root(), &data_dir);
+        let pricing = load_layered_pricing_catalog(&data_dir);
+        let os_sandbox = init_optional_os_sandbox(workspace.root(), &data_dir, params.sandbox);
         let memory_index = open_optional_memory_index(&data_dir);
         let dynamic_ctx = DynamicSystemContext::from_runtime(
             workspace.root(),
@@ -612,6 +626,8 @@ impl CliDaemonBackend {
             provider,
             system_prompt,
             max_iterations: params.max_iterations.max(1),
+            pricing,
+            sandbox_profile: params.sandbox.guard_profile(),
             os_sandbox,
             memory_index,
             external_hooks,
@@ -1034,6 +1050,7 @@ mod tests {
             tuning: ProviderTuningArgs::default(),
             routing: RoleRoutingArgs::default(),
             lsp: false,
+            sandbox: SandboxProfileArg::default(),
             system: None,
             max_iterations: 4,
             data_dir: Some(data.path().to_path_buf()),
@@ -1160,6 +1177,7 @@ mod tests {
             tuning: ProviderTuningArgs::default(),
             routing: RoleRoutingArgs::default(),
             lsp: false,
+            sandbox: SandboxProfileArg::default(),
             system: None,
             max_iterations: 4,
             data_dir: Some(data.path().to_path_buf()),

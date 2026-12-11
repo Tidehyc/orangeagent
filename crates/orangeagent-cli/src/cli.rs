@@ -2,7 +2,41 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use orangeagent_ai::ProviderFamily;
+use orangeagent_ai::{MODELS_DEV_API_URL, ProviderFamily};
+use orangeagent_sandbox::{SandboxPolicy, SandboxProfile};
+
+/// OS sandbox & command-guard profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum SandboxProfileArg {
+    #[default]
+    WorkspaceOffline,
+    DependencyInstall,
+    ReadOnly,
+    DangerFullAccess,
+}
+
+impl SandboxProfileArg {
+    /// Convert to [`SandboxProfile`] for command-guard risk assessment.
+    #[must_use]
+    pub const fn guard_profile(self) -> SandboxProfile {
+        match self {
+            Self::WorkspaceOffline | Self::DangerFullAccess => SandboxProfile::WorkspaceOffline,
+            Self::DependencyInstall => SandboxProfile::DependencyInstall,
+            Self::ReadOnly => SandboxProfile::ReadOnly,
+        }
+    }
+
+    /// Build the [`SandboxPolicy`] for this profile.
+    #[must_use]
+    pub fn into_policy(self, workspace_root: impl Into<PathBuf>) -> SandboxPolicy {
+        match self {
+            Self::WorkspaceOffline => SandboxPolicy::workspace_offline(workspace_root),
+            Self::DependencyInstall => SandboxPolicy::dependency_install(workspace_root),
+            Self::ReadOnly => SandboxPolicy::read_only(workspace_root),
+            Self::DangerFullAccess => SandboxPolicy::danger_full_access(workspace_root),
+        }
+    }
+}
 
 /// Supported LLM wire protocol families.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
@@ -171,6 +205,10 @@ pub struct TuiArgs {
     #[arg(long, env = "ORANGEAGENT_LSP", default_value_t = false)]
     pub lsp: bool,
 
+    /// OS sandbox policy profile (`workspace-offline`, `dependency-install`, `read-only`, `danger-full-access`).
+    #[arg(long = "sandbox", value_enum, env = "ORANGEAGENT_SANDBOX", default_value_t = SandboxProfileArg::WorkspaceOffline)]
+    pub sandbox: SandboxProfileArg,
+
     /// Optional custom system prompt (overrides the static default prompt).
     #[arg(long)]
     pub system: Option<String>,
@@ -248,6 +286,10 @@ pub struct RunArgs {
     #[arg(long, env = "ORANGEAGENT_LSP", default_value_t = false)]
     pub lsp: bool,
 
+    /// OS sandbox policy profile (`workspace-offline`, `dependency-install`, `read-only`, `danger-full-access`).
+    #[arg(long = "sandbox", value_enum, env = "ORANGEAGENT_SANDBOX", default_value_t = SandboxProfileArg::WorkspaceOffline)]
+    pub sandbox: SandboxProfileArg,
+
     /// Optional custom system prompt (overrides the static default prompt).
     #[arg(long)]
     pub system: Option<String>,
@@ -321,6 +363,10 @@ pub struct ServeArgs {
     /// Enable optional post-write LSP diagnostics (`<=300ms` timeout).
     #[arg(long, env = "ORANGEAGENT_LSP", default_value_t = false)]
     pub lsp: bool,
+
+    /// OS sandbox policy profile (`workspace-offline`, `dependency-install`, `read-only`, `danger-full-access`).
+    #[arg(long = "sandbox", value_enum, env = "ORANGEAGENT_SANDBOX", default_value_t = SandboxProfileArg::WorkspaceOffline)]
+    pub sandbox: SandboxProfileArg,
 
     /// Optional custom system prompt (overrides the static default prompt).
     #[arg(long)]
@@ -435,6 +481,10 @@ pub struct AcpArgs {
     #[arg(long, env = "ORANGEAGENT_LSP", default_value_t = false)]
     pub lsp: bool,
 
+    /// OS sandbox policy profile (`workspace-offline`, `dependency-install`, `read-only`, `danger-full-access`).
+    #[arg(long = "sandbox", value_enum, env = "ORANGEAGENT_SANDBOX", default_value_t = SandboxProfileArg::WorkspaceOffline)]
+    pub sandbox: SandboxProfileArg,
+
     /// Optional custom system prompt (overrides the static default prompt).
     #[arg(long)]
     pub system: Option<String>,
@@ -462,6 +512,7 @@ pub struct AcpArgs {
 
 /// Arguments for `orangeagent doctor`.
 #[derive(Debug, Clone, Args)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct DoctorArgs {
     /// Workspace root directory to inspect.
     #[arg(short, long, default_value = ".")]
@@ -490,6 +541,18 @@ pub struct DoctorArgs {
     /// Send a minimal 1-token LLM streaming probe to verify provider connectivity.
     #[arg(long, default_value_t = false)]
     pub probe: bool,
+
+    /// OS sandbox policy profile to probe (`workspace-offline`, `dependency-install`, `read-only`, `danger-full-access`).
+    #[arg(long = "sandbox", value_enum, env = "ORANGEAGENT_SANDBOX", default_value_t = SandboxProfileArg::WorkspaceOffline)]
+    pub sandbox: SandboxProfileArg,
+
+    /// Explicitly fetch and cache the remote `models.dev` pricing catalog under `<data_dir>/models.dev.json`.
+    #[arg(long, default_value_t = false)]
+    pub refresh_pricing: bool,
+
+    /// Remote `models.dev` API URL used by `--refresh-pricing`.
+    #[arg(long, env = "ORANGEAGENT_PRICING_URL", default_value = MODELS_DEV_API_URL)]
+    pub pricing_url: String,
 
     /// Emit machine-readable JSON diagnostics.
     #[arg(long, default_value_t = false)]
