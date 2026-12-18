@@ -16,7 +16,8 @@ pub use compaction::{
     CompactionSummary, DEFAULT_CACHE_EXPIRY_SECS, DEFAULT_PROTECTED_TAIL_RATIO,
     DEFAULT_WATERMARK_RATIO, DeterministicFallbackSummarizer, LlmCompactionSummarizer,
     MAX_CONSECUTIVE_COMPACTION_FAILURES, ResilientCompactionSummarizer, compact_if_needed,
-    find_atomic_split_index, merge_deterministic_compaction_artifacts,
+    compact_if_needed_with_reserve, dehydrate_tail_group_for_ptl, find_atomic_split_index,
+    is_compaction_summary_message, merge_deterministic_compaction_artifacts,
     merge_deterministic_modified_files, micro_compact_if_cache_expired, micro_compact_messages,
     partition_atomic_groups, truncate_head_for_ptl_retry, validate_tool_call_closure,
 };
@@ -33,6 +34,7 @@ pub use spill::{
     enforce_turn_tool_result_budget, spill_tool_output,
 };
 pub use tokens::{
-    estimate_block_tokens, estimate_message_tokens, estimate_messages_tokens,
-    estimate_request_tokens, estimate_text_tokens, estimate_tools_tokens,
+    DEFAULT_OUTPUT_RESERVE_TOKENS, available_message_budget, estimate_block_tokens,
+    estimate_message_tokens, estimate_messages_tokens, estimate_request_tokens,
+    estimate_system_tokens, estimate_text_tokens, estimate_tools_tokens,
 };

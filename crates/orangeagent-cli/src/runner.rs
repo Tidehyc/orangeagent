@@ -1004,16 +1004,21 @@ pub(crate) fn build_context_governance_with_compactor(
     };
     let summary_provider = compactor_provider.unwrap_or(provider);
     let summary_model = compactor_model.unwrap_or(model);
-    let summarizer = Arc::new(ResilientCompactionSummarizer::new(
-        summary_provider,
-        summary_model,
-    ));
+    let compactor_window = pricing
+        .context_window(summary_model)
+        .filter(|&w| w > 0)
+        .unwrap_or(context_window);
+    let summarizer = Arc::new(
+        ResilientCompactionSummarizer::new(summary_provider, summary_model)
+            .with_context_window(compactor_window),
+    );
     ContextGovernance::new(
         compaction,
         SpillConfig::default(),
         summarizer,
         Some(data_dir.join("artifacts/spill")),
     )
+    .with_pricing_catalog(Arc::new(pricing.clone()))
 }
 
 pub(crate) fn init_optional_os_sandbox(

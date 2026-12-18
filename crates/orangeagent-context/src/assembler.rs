@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 use crate::ContextError;
 use crate::compaction::{
     CompactionConfig, CompactionOutcome, CompactionRecord, CompactionSummarizer, CompactionSummary,
-    DEFAULT_CACHE_EXPIRY_SECS, MAX_CONSECUTIVE_COMPACTION_FAILURES, compact_if_needed,
+    DEFAULT_CACHE_EXPIRY_SECS, MAX_CONSECUTIVE_COMPACTION_FAILURES, compact_if_needed_with_reserve,
     micro_compact_if_cache_expired, micro_compact_messages, validate_tool_call_closure,
 };
 use crate::prefix::{PrefixCheck, PrefixGuard};
@@ -15,7 +15,10 @@ use crate::spill::{
     DEFAULT_TURN_TOOL_BUDGET_BYTES, SpillConfig, SpillOutcome, TurnToolOutputItem,
     enforce_turn_tool_result_budget, spill_tool_output,
 };
-use crate::tokens::{estimate_messages_tokens, estimate_request_tokens};
+use crate::tokens::{
+    available_message_budget as compute_available_message_budget, estimate_messages_tokens,
+    estimate_request_tokens, estimate_system_tokens, estimate_tools_tokens,
+};
 
 /// Result of assembling a prompt request through all 3 cache-safe defense layers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +40,7 @@ pub struct ContextAssembler {
     cache_expiry: Duration,
     last_activity_at: Option<Instant>,
     consecutive_compaction_failures: usize,
+    output_reserve: u64,
 }
 
 impl ContextAssembler {
@@ -49,6 +53,7 @@ impl ContextAssembler {
             cache_expiry: Duration::from_secs(DEFAULT_CACHE_EXPIRY_SECS),
             last_activity_at: None,
             consecutive_compaction_failures: 0,
+            output_reserve: 0,
         }
     }
 
@@ -62,6 +67,35 @@ impl ContextAssembler {
     pub fn with_cache_expiry(mut self, expiry: Duration) -> Self {
         self.cache_expiry = expiry;
         self
+    }
+
+    #[must_use]
+    pub fn with_output_reserve(mut self, reserve: u64) -> Self {
+        self.output_reserve = reserve;
+        self
+    }
+
+    pub fn set_output_reserve(&mut self, reserve: u64) {
+        self.output_reserve = reserve;
+    }
+
+    pub fn output_reserve(&self) -> u64 {
+        self.output_reserve
+    }
+
+    pub fn set_context_window(&mut self, context_window: u64) {
+        if context_window > 0 {
+            self.compaction.context_window = context_window;
+        }
+    }
+
+    pub fn available_message_budget(&self, system: Option<&str>, tools: &[ToolDefinition]) -> u64 {
+        compute_available_message_budget(
+            self.compaction.context_window,
+            estimate_system_tokens(system),
+            estimate_tools_tokens(tools),
+            self.output_reserve,
+        )
     }
 
     pub fn compaction_config(&self) -> CompactionConfig {
@@ -204,7 +238,12 @@ impl ContextAssembler {
             tokens_after: effective_after,
             ..record
         };
-        let below_watermark = effective_after < self.compaction.high_watermark_tokens();
+        let trigger_watermark = self.compaction.high_watermark_tokens().min(
+            self.compaction
+                .context_window
+                .saturating_sub(self.output_reserve),
+        );
+        let below_watermark = effective_after < trigger_watermark;
         Some((micro, updated_record, below_watermark))
     }
 
@@ -261,7 +300,7 @@ impl ContextAssembler {
             });
         }
 
-        match compact_if_needed(
+        match compact_if_needed_with_reserve(
             input_slice,
             prefix_tokens,
             last_known_input_tokens,
@@ -269,6 +308,7 @@ impl ContextAssembler {
             &self.compaction,
             summarizer,
             cancel,
+            self.output_reserve,
         )
         .await
         {
@@ -573,5 +613,30 @@ mod tests {
         assert!(r3.compaction_record.is_some());
         assert_eq!(failing.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(validate_tool_call_closure(&r3.messages), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn assembler_updates_context_window_and_output_reserve_dynamically() {
+        let mut assembler = ContextAssembler::new(
+            CompactionConfig {
+                context_window: 100_000,
+                watermark_ratio: 0.75,
+                protected_tail_ratio: 0.20,
+                min_protected_groups: 1,
+            },
+            SpillConfig::default(),
+        )
+        .with_output_reserve(4_096);
+
+        let system = Some("You are OrangeAgent.");
+        let initial_budget = assembler.available_message_budget(system, &[]);
+        assert!(initial_budget < 100_000 - 4_096);
+
+        assembler.set_context_window(8_000);
+        assembler.set_output_reserve(2_000);
+        assert_eq!(assembler.compaction_config().context_window, 8_000);
+        assert_eq!(assembler.output_reserve(), 2_000);
+        let tightened = assembler.available_message_budget(system, &[]);
+        assert!(tightened < 6_000);
     }
 }

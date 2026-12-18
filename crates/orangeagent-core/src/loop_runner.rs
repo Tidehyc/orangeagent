@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use std::time::Duration;
@@ -7,13 +7,15 @@ use std::time::Duration;
 use futures::StreamExt;
 use futures::future::join_all;
 use orangeagent_ai::{
-    AiError, ContentBlock, FinishReason, LlmProvider, Message, ModelTarget, ProviderFamily,
-    ProviderRequest, RoleModelProfile, StreamEvent, TokenUsage, ToolDefinition,
+    AiError, ContentBlock, FinishReason, LlmProvider, Message, ModelTarget, PricingCatalog,
+    ProviderFamily, ProviderRequest, RoleModelProfile, StreamEvent, TokenUsage, ToolDefinition,
     sanitize_for_provider,
 };
 use orangeagent_context::{
-    CompactionConfig, CompactionRecord, CompactionSummarizer, ContextAssembler, PrefixCheck,
-    SpillConfig, TurnToolOutputItem, truncate_head_for_ptl_retry,
+    CompactionConfig, CompactionRecord, CompactionSummarizer, ContextAssembler, ContextError,
+    DEFAULT_OUTPUT_RESERVE_TOKENS, PrefixCheck, SpillConfig, TurnToolOutputItem,
+    dehydrate_tail_group_for_ptl, estimate_messages_tokens, estimate_system_tokens,
+    estimate_tools_tokens, truncate_head_for_ptl_retry,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
@@ -227,6 +229,8 @@ pub struct ContextGovernance {
     assembler: Arc<AsyncMutex<ContextAssembler>>,
     summarizer: Arc<dyn CompactionSummarizer>,
     spill_artifacts_dir: Option<PathBuf>,
+    pricing_catalog: Option<Arc<PricingCatalog>>,
+    initial_context_window: u64,
     last_compaction: Arc<Mutex<Option<CompactionRecord>>>,
     /// Combined hash of the last reported prefix drift (dedupe per drift).
     last_drift_hash: Arc<Mutex<Option<String>>>,
@@ -241,15 +245,76 @@ impl ContextGovernance {
         summarizer: Arc<dyn CompactionSummarizer>,
         spill_artifacts_dir: Option<PathBuf>,
     ) -> Self {
+        let initial_context_window = compaction.context_window;
         Self {
             assembler: Arc::new(AsyncMutex::new(ContextAssembler::new(compaction, spill))),
             summarizer,
             spill_artifacts_dir,
+            pricing_catalog: None,
+            initial_context_window,
             last_compaction: Arc::new(Mutex::new(None)),
             last_drift_hash: Arc::new(Mutex::new(None)),
             trigger: CompactionTrigger::new(),
             on_compaction: None,
         }
+    }
+
+    /// Attach a [`PricingCatalog`] so [`ContextGovernance::sync_route_budget`] can
+    /// dynamically tighten `context_window` when switching to a fallback model.
+    #[must_use]
+    pub fn with_pricing_catalog(mut self, catalog: Arc<PricingCatalog>) -> Self {
+        self.pricing_catalog = Some(catalog);
+        self
+    }
+
+    /// Return the currently configured active context window in tokens.
+    pub async fn context_window(&self) -> u64 {
+        self.assembler
+            .lock()
+            .await
+            .compaction_config()
+            .context_window
+    }
+
+    /// Synchronize the active model's context window (if known in `pricing_catalog`) and
+    /// output token reserve (`max_tokens` or `DEFAULT_OUTPUT_RESERVE_TOKENS.min(window / 4)`).
+    pub async fn sync_route_budget(&self, model: &str, max_tokens: Option<u32>) -> u64 {
+        let mut guard = self.assembler.lock().await;
+        if let Some(catalog) = &self.pricing_catalog {
+            let next_window = catalog
+                .context_window(model)
+                .filter(|&w| w > 0)
+                .unwrap_or(self.initial_context_window);
+            guard.set_context_window(next_window);
+        }
+        let window = guard.compaction_config().context_window;
+        let reserve =
+            max_tokens.map_or_else(|| DEFAULT_OUTPUT_RESERVE_TOKENS.min(window / 4), u64::from);
+        guard.set_output_reserve(reserve);
+        window
+    }
+
+    async fn clamp_route_max_tokens(&self, model: &str, max_tokens: Option<u32>) -> Option<u32> {
+        let mt = max_tokens?;
+        let guard = self.assembler.lock().await;
+        let fallback_window = guard.compaction_config().context_window;
+        drop(guard);
+        let pricing = self.pricing_catalog.as_ref().and_then(|c| c.lookup(model));
+        let window = pricing
+            .map(|p| p.context_window)
+            .filter(|&w| w > 0)
+            .unwrap_or(fallback_window);
+        let mut clamped = mt;
+        if let Some(p) = pricing
+            && p.max_output_tokens > 0
+        {
+            clamped = clamped.min(p.max_output_tokens);
+        }
+        if window > 0 && u64::from(clamped) >= window {
+            let safe_reserve = DEFAULT_OUTPUT_RESERVE_TOKENS.min(window / 4).max(1);
+            clamped = u32::try_from(safe_reserve).unwrap_or(clamped);
+        }
+        Some(clamped)
     }
 
     fn emit_prefix_drift_if_needed(&self, check: &PrefixCheck, events: Option<&EventSink>) {
@@ -304,9 +369,46 @@ impl ContextGovernance {
         }
     }
 
-    async fn ptl_target_tokens(&self) -> u64 {
+    async fn ptl_target_tokens(&self, system: Option<&str>, tools: &[ToolDefinition]) -> u64 {
         let guard = self.assembler.lock().await;
-        guard.compaction_config().high_watermark_tokens()
+        guard.available_message_budget(system, tools)
+    }
+
+    fn spill_artifacts_dir(&self) -> Option<&Path> {
+        self.spill_artifacts_dir.as_deref()
+    }
+
+    async fn check_unrecoverable_budget(
+        &self,
+        system: Option<&str>,
+        tools: &[ToolDefinition],
+        messages: &[Message],
+    ) -> Option<ContextError> {
+        let guard = self.assembler.lock().await;
+        let active_window = guard.compaction_config().context_window;
+        let output_reserve = guard.output_reserve();
+        drop(guard);
+
+        let system_tokens = estimate_system_tokens(system);
+        let tools_tokens = estimate_tools_tokens(tools);
+        let messages_tokens = estimate_messages_tokens(messages);
+        let available_input_tokens = active_window.saturating_sub(output_reserve);
+        let required_tokens = system_tokens
+            .saturating_add(tools_tokens)
+            .saturating_add(messages_tokens);
+        if required_tokens > available_input_tokens {
+            Some(ContextError::UnrecoverableBudget {
+                active_window,
+                output_reserve,
+                available_input_tokens,
+                required_tokens,
+                system_tokens,
+                tools_tokens,
+                messages_tokens,
+            })
+        } else {
+            None
+        }
     }
 
     /// Handle passed to [`CompactTool`] so the model can trigger compaction before the next turn.
@@ -773,6 +875,7 @@ impl AgentLoop {
         recovery.begin_model_call();
         let mut overflow_compactions = 0usize;
         let mut ptl_truncations = 0usize;
+        let mut ptl_dehydrations = 0usize;
 
         loop {
             if cancel.is_cancelled() {
@@ -835,6 +938,10 @@ impl AgentLoop {
                     {
                         model_turn.abort_pre_executed().await;
                         active_route.max_tokens = Some(escalated);
+                        if let Some(gov) = &self.context_governance {
+                            gov.sync_route_budget(&active_route.model, active_route.max_tokens)
+                                .await;
+                        }
                         continue;
                     }
                     if buffer_deltas {
@@ -866,12 +973,14 @@ impl AgentLoop {
                 }
                 Err(err) => {
                     self.recover_from_stream_error(
+                        turn_id,
                         err,
                         iterations,
                         messages,
                         &tools,
                         &mut overflow_compactions,
                         &mut ptl_truncations,
+                        &mut ptl_dehydrations,
                         active_route,
                         recovery,
                         total_usage,
@@ -884,16 +993,41 @@ impl AgentLoop {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn recover_from_overflow(
         &self,
+        turn_id: &str,
+        active_route: &ActiveModelRoute,
         messages: &mut Vec<Message>,
         tools: &[orangeagent_ai::ToolDefinition],
         overflow_compactions: &mut usize,
         ptl_truncations: &mut usize,
+        ptl_dehydrations: &mut usize,
         events: Option<&EventSink>,
         cancel: &CancellationToken,
-    ) -> bool {
+    ) -> OverflowRecovery {
+        if let Some(gov) = &self.context_governance {
+            gov.sync_route_budget(&active_route.model, active_route.max_tokens)
+                .await;
+        }
+        let ptl_target = match &self.context_governance {
+            Some(gov) => Some(
+                gov.ptl_target_tokens(self.config.system.as_deref(), tools)
+                    .await,
+            ),
+            None => None,
+        };
+        if ptl_target == Some(0)
+            && !messages.is_empty()
+            && let Some(gov) = &self.context_governance
+            && let Some(err) = gov
+                .check_unrecoverable_budget(self.config.system.as_deref(), tools, messages)
+                .await
+        {
+            return OverflowRecovery::Unrecoverable(err);
+        }
+
+        // L0/L1: forced compaction (Map-Reduce + post-compact shedding)
         if *overflow_compactions == 0
             && let Some(gov) = &self.context_governance
             && let Some(record) = gov
@@ -919,14 +1053,17 @@ impl AgentLoop {
                     ),
                 },
             );
-            return true;
+            if ptl_target.is_none_or(|b| estimate_messages_tokens(messages) <= b) {
+                return OverflowRecovery::Recovered;
+            }
         }
-        let ptl_target = match &self.context_governance {
-            Some(gov) => Some(gov.ptl_target_tokens().await),
-            None => None,
-        };
+        if cancel.is_cancelled() {
+            return OverflowRecovery::Exhausted;
+        }
+
+        // L2: summary-pinned head/middle truncation
         if *ptl_truncations < 3
-            && let Some(truncated) = truncate_head_for_ptl_retry(messages, 1, ptl_target)
+            && let Some(truncated) = truncate_head_for_ptl_retry(messages, 1, ptl_target, true)
         {
             *messages = truncated;
             if let Some(gov) = &self.context_governance {
@@ -937,23 +1074,70 @@ impl AgentLoop {
                 events,
                 AgentEvent::RecoveryTriggered {
                     attempt: *overflow_compactions + *ptl_truncations,
-                    reason: "PTL head truncation dropped oldest atomic group(s)".into(),
+                    reason: "PTL head truncation dropped oldest non-summary atomic group(s)".into(),
                 },
             );
-            return true;
+            if ptl_target.is_none_or(|b| estimate_messages_tokens(messages) <= b) {
+                return OverflowRecovery::Recovered;
+            }
         }
-        false
+
+        // L3: in-place tail atomic-group dehydration (largest ToolResult first, incl. read)
+        if *ptl_dehydrations < 2 {
+            let current = estimate_messages_tokens(messages);
+            let dehydrate_target = match ptl_target {
+                Some(b) if current > b => b,
+                _ => current / 2,
+            };
+            let spill_dir = self
+                .context_governance
+                .as_ref()
+                .and_then(ContextGovernance::spill_artifacts_dir);
+            if let Some((dehydrated, count)) =
+                dehydrate_tail_group_for_ptl(messages, dehydrate_target, spill_dir, turn_id)
+            {
+                *messages = dehydrated;
+                if let Some(gov) = &self.context_governance {
+                    gov.notify_compaction();
+                }
+                *ptl_dehydrations += 1;
+                emit(
+                    events,
+                    AgentEvent::RecoveryTriggered {
+                        attempt: *overflow_compactions + *ptl_truncations + *ptl_dehydrations,
+                        reason: format!(
+                            "PTL L3 dehydrated {count} oversized tool result(s) in tail group"
+                        ),
+                    },
+                );
+                if ptl_target.is_none_or(|b| estimate_messages_tokens(messages) <= b) {
+                    return OverflowRecovery::Recovered;
+                }
+            }
+        }
+
+        // L4: unrecoverable budget diagnostic fail-fast
+        if let Some(gov) = &self.context_governance
+            && let Some(err) = gov
+                .check_unrecoverable_budget(self.config.system.as_deref(), tools, messages)
+                .await
+        {
+            return OverflowRecovery::Unrecoverable(err);
+        }
+        OverflowRecovery::Exhausted
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn recover_from_stream_error(
         &self,
+        turn_id: &str,
         err: AiError,
         iterations: usize,
         messages: &mut Vec<Message>,
         tools: &[orangeagent_ai::ToolDefinition],
         overflow_compactions: &mut usize,
         ptl_truncations: &mut usize,
+        ptl_dehydrations: &mut usize,
         active_route: &mut ActiveModelRoute,
         recovery: &mut RecoveryState,
         total_usage: &TokenUsage,
@@ -963,21 +1147,26 @@ impl AgentLoop {
         let verdict = err.verdict();
 
         if verdict.should_compress {
-            if self
+            let fail_msg = match self
                 .recover_from_overflow(
+                    turn_id,
+                    active_route,
                     messages,
                     tools,
                     overflow_compactions,
                     ptl_truncations,
+                    ptl_dehydrations,
                     events,
                     cancel,
                 )
                 .await
             {
-                return Ok(());
-            }
+                OverflowRecovery::Recovered => return Ok(()),
+                OverflowRecovery::Unrecoverable(budget_err) => budget_err.to_string(),
+                OverflowRecovery::Exhausted => err.to_string(),
+            };
             return Err(TurnOutcome::Failed {
-                error: err.to_string(),
+                error: fail_msg,
                 iterations,
                 total_usage: *total_usage,
             });
@@ -996,6 +1185,7 @@ impl AgentLoop {
                 TransientDecision::SwitchToFallback => {
                     if let Some(target) = next_fallback {
                         let prev_model = active_route.model.clone();
+                        let had_explicit_max = target.max_tokens.is_some();
                         active_route.switch_to(target, recovery.is_max_tokens_escalated());
                         emit(
                             events,
@@ -1008,6 +1198,21 @@ impl AgentLoop {
                                 ),
                             },
                         );
+                        self.sync_governance_for_fallback(
+                            turn_id,
+                            iterations,
+                            messages,
+                            tools,
+                            overflow_compactions,
+                            ptl_truncations,
+                            ptl_dehydrations,
+                            active_route,
+                            had_explicit_max,
+                            total_usage,
+                            events,
+                            cancel,
+                        )
+                        .await?;
                         return Ok(());
                     }
                 }
@@ -1043,6 +1248,146 @@ impl AgentLoop {
     }
 
     #[allow(clippy::too_many_arguments)]
+    async fn sync_governance_for_fallback(
+        &self,
+        turn_id: &str,
+        iterations: usize,
+        messages: &mut Vec<Message>,
+        tools: &[orangeagent_ai::ToolDefinition],
+        overflow_compactions: &mut usize,
+        ptl_truncations: &mut usize,
+        ptl_dehydrations: &mut usize,
+        active_route: &mut ActiveModelRoute,
+        had_explicit_max: bool,
+        total_usage: &TokenUsage,
+        events: Option<&EventSink>,
+        cancel: &CancellationToken,
+    ) -> Result<(), TurnOutcome> {
+        let Some(gov) = &self.context_governance else {
+            return Ok(());
+        };
+        let prev_window = gov.context_window().await;
+        if !had_explicit_max {
+            active_route.max_tokens = gov
+                .clamp_route_max_tokens(&active_route.model, active_route.max_tokens)
+                .await;
+        }
+        let new_window = gov
+            .sync_route_budget(&active_route.model, active_route.max_tokens)
+            .await;
+        let target_budget = gov
+            .ptl_target_tokens(self.config.system.as_deref(), tools)
+            .await;
+        if target_budget == 0
+            && !messages.is_empty()
+            && let Some(err) = gov
+                .check_unrecoverable_budget(self.config.system.as_deref(), tools, messages)
+                .await
+        {
+            return Err(TurnOutcome::Failed {
+                error: err.to_string(),
+                iterations,
+                total_usage: *total_usage,
+            });
+        }
+        if estimate_messages_tokens(messages) > target_budget {
+            if new_window < prev_window {
+                *overflow_compactions = 0;
+            }
+            if let OverflowRecovery::Unrecoverable(err) = self
+                .recover_from_overflow(
+                    turn_id,
+                    active_route,
+                    messages,
+                    tools,
+                    overflow_compactions,
+                    ptl_truncations,
+                    ptl_dehydrations,
+                    events,
+                    cancel,
+                )
+                .await
+            {
+                return Err(TurnOutcome::Failed {
+                    error: err.to_string(),
+                    iterations,
+                    total_usage: *total_usage,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_governance_before_model(
+        &self,
+        iterations: usize,
+        messages: &mut Vec<Message>,
+        tools: &[orangeagent_ai::ToolDefinition],
+        active_route: &ActiveModelRoute,
+        total_usage: &TokenUsage,
+        events: Option<&EventSink>,
+        cancel: &CancellationToken,
+    ) -> Result<(), TurnOutcome> {
+        let Some(gov) = &self.context_governance else {
+            return Ok(());
+        };
+        gov.sync_route_budget(&active_route.model, active_route.max_tokens)
+            .await;
+        if gov
+            .ptl_target_tokens(self.config.system.as_deref(), tools)
+            .await
+            == 0
+            && !messages.is_empty()
+            && let Some(err) = gov
+                .check_unrecoverable_budget(self.config.system.as_deref(), tools, messages)
+                .await
+        {
+            return Err(TurnOutcome::Failed {
+                error: err.to_string(),
+                iterations,
+                total_usage: *total_usage,
+            });
+        }
+        let last_input = (total_usage.input_tokens > 0).then_some(total_usage.input_tokens);
+        let requested = gov.take_requested_compaction();
+        let compacted = if let Some(CompactionRequest {
+            mode: CompactionRequestMode::Micro,
+            ..
+        }) = requested
+        {
+            gov.micro_compact_now(self.config.system.as_deref(), tools, messages, events)
+                .await
+        } else {
+            let force_compaction =
+                requested.is_some() || self.config.force_compaction_at_iter == Some(iterations);
+            gov.maybe_compact(
+                self.config.system.as_deref(),
+                tools,
+                messages,
+                last_input,
+                force_compaction,
+                cancel.clone(),
+                events,
+            )
+            .await
+        };
+        if let Some(record) = compacted {
+            emit(
+                events,
+                AgentEvent::RecoveryTriggered {
+                    attempt: 1,
+                    reason: format!(
+                        "context compacted ({} -> {} est. tokens)",
+                        record.tokens_before, record.tokens_after
+                    ),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn invoke_model(
         &self,
         turn_id: &str,
@@ -1069,43 +1414,16 @@ impl AgentLoop {
         }
 
         let tools = self.registry.definitions();
-        if let Some(gov) = &self.context_governance {
-            let last_input = (total_usage.input_tokens > 0).then_some(total_usage.input_tokens);
-            let requested = gov.take_requested_compaction();
-            let compacted = if let Some(CompactionRequest {
-                mode: CompactionRequestMode::Micro,
-                ..
-            }) = requested
-            {
-                gov.micro_compact_now(self.config.system.as_deref(), &tools, messages, events)
-                    .await
-            } else {
-                let force_compaction =
-                    requested.is_some() || self.config.force_compaction_at_iter == Some(iterations);
-                gov.maybe_compact(
-                    self.config.system.as_deref(),
-                    &tools,
-                    messages,
-                    last_input,
-                    force_compaction,
-                    cancel.clone(),
-                    events,
-                )
-                .await
-            };
-            if let Some(record) = compacted {
-                emit(
-                    events,
-                    AgentEvent::RecoveryTriggered {
-                        attempt: 1,
-                        reason: format!(
-                            "context compacted ({} -> {} est. tokens)",
-                            record.tokens_before, record.tokens_after
-                        ),
-                    },
-                );
-            }
-        }
+        self.prepare_governance_before_model(
+            iterations,
+            messages,
+            &tools,
+            active_route,
+            total_usage,
+            events,
+            cancel,
+        )
+        .await?;
 
         let mut model_turn = self
             .run_model_with_recovery(
@@ -1591,6 +1909,12 @@ impl AgentLoop {
         );
         outcome
     }
+}
+
+enum OverflowRecovery {
+    Recovered,
+    Exhausted,
+    Unrecoverable(ContextError),
 }
 
 struct ActiveModelRoute {
@@ -5171,5 +5495,495 @@ mod tests {
             }
         }
         assert_eq!(drifts, vec![(true, false)]);
+    }
+
+    #[tokio::test]
+    async fn step41_fallback_to_smaller_window_model_tightens_governance_budget() {
+        use orangeagent_ai::ModelPricing;
+        use orangeagent_context::DeterministicFallbackSummarizer;
+
+        let provider = Arc::new(RecordingScriptedProvider::new(
+            ProviderFamily::Anthropic,
+            vec![
+                overloaded_529_error(),
+                overloaded_529_error(),
+                overloaded_529_error(),
+                Ok(vec![
+                    Ok(StreamEvent::TextDelta {
+                        text: "Handled by small fallback.".into(),
+                    }),
+                    Ok(StreamEvent::Done {
+                        reason: FinishReason::Stop,
+                    }),
+                ]),
+            ],
+        ));
+
+        let mut catalog = PricingCatalog::empty();
+        catalog.register(ModelPricing {
+            provider_id: "anthropic".into(),
+            model: "big-model".into(),
+            family: ProviderFamily::Anthropic,
+            context_window: 200_000,
+            max_output_tokens: 8_192,
+            input_per_million_usd: 3.0,
+            output_per_million_usd: 15.0,
+            cache_read_per_million_usd: 0.0,
+            cache_write_per_million_usd: 0.0,
+            supports_tool_call: true,
+            supports_reasoning: false,
+        });
+        catalog.register(ModelPricing {
+            provider_id: "openai".into(),
+            model: "small-fallback".into(),
+            family: ProviderFamily::Anthropic,
+            context_window: 2_000,
+            max_output_tokens: 512,
+            input_per_million_usd: 1.0,
+            output_per_million_usd: 2.0,
+            cache_read_per_million_usd: 0.0,
+            cache_write_per_million_usd: 0.0,
+            supports_tool_call: true,
+            supports_reasoning: false,
+        });
+
+        let gov = ContextGovernance::new(
+            CompactionConfig {
+                context_window: 200_000,
+                watermark_ratio: 0.75,
+                protected_tail_ratio: 0.25,
+                min_protected_groups: 1,
+            },
+            SpillConfig::default(),
+            Arc::new(DeterministicFallbackSummarizer),
+            None,
+        )
+        .with_pricing_catalog(Arc::new(catalog));
+
+        let cfg = LoopConfig::new("big-model")
+            .with_fallback_model("small-fallback")
+            .with_recovery(fast_recovery_config());
+        let agent = AgentLoop::new(
+            Arc::clone(&provider) as Arc<dyn LlmProvider>,
+            ToolRegistry::new(),
+            CompositeHook::new(),
+            cfg,
+        )
+        .with_context_governance(gov.clone());
+
+        let mut messages = Vec::new();
+        for i in 1..=12 {
+            messages.push(Message::user(format!("Turn {i}: inspect file_{i}.rs")));
+            messages.push(Message::assistant_text(format!("Reply {i} ").repeat(120)));
+        }
+        messages.push(Message::user("Final turn"));
+
+        let outcome = agent
+            .run_turn(
+                "turn_fallback_budget",
+                &mut messages,
+                &SteerQueue::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert!(matches!(
+            outcome,
+            TurnOutcome::Completed { ref final_text, .. } if final_text == "Handled by small fallback."
+        ));
+        assert_eq!(gov.context_window().await, 2_000);
+        assert!(gov.take_last_compaction().is_some());
+    }
+
+    #[tokio::test]
+    async fn step42_consecutive_overflow_preserves_leading_summary_and_constraints() {
+        use orangeagent_ai::VcrErrorKind;
+        use orangeagent_context::{DeterministicFallbackSummarizer, is_compaction_summary_message};
+
+        let interactions = vec![
+            VcrInteraction {
+                request_hash: "any".into(),
+                model: "deepseek-chat".into(),
+                initial_error: Some(VcrErrorKind::ContextOverflow {
+                    message: "prompt is too long (1)".into(),
+                }),
+                items: vec![],
+            },
+            VcrInteraction {
+                request_hash: "any".into(),
+                model: "deepseek-chat".into(),
+                initial_error: Some(VcrErrorKind::ContextOverflow {
+                    message: "prompt is too long (2)".into(),
+                }),
+                items: vec![],
+            },
+            VcrInteraction {
+                request_hash: "any".into(),
+                model: "deepseek-chat".into(),
+                initial_error: None,
+                items: vec![
+                    VcrItem::Event {
+                        event: StreamEvent::TextDelta {
+                            text: "Recovered with summary pinned.".into(),
+                        },
+                    },
+                    VcrItem::Event {
+                        event: StreamEvent::Done {
+                            reason: FinishReason::Stop,
+                        },
+                    },
+                ],
+            },
+        ];
+        let provider: Arc<dyn LlmProvider> = Arc::new(VcrProvider::from_interactions(
+            ProviderFamily::OpenAiChat,
+            interactions,
+            false,
+        ));
+
+        let gov = ContextGovernance::new(
+            CompactionConfig {
+                context_window: 1_200,
+                watermark_ratio: 0.75,
+                protected_tail_ratio: 0.25,
+                min_protected_groups: 1,
+            },
+            SpillConfig::default(),
+            Arc::new(DeterministicFallbackSummarizer),
+            None,
+        );
+
+        let agent = AgentLoop::new(
+            provider,
+            ToolRegistry::new(),
+            CompositeHook::new(),
+            LoopConfig::new("deepseek-chat"),
+        )
+        .with_context_governance(gov);
+
+        let mut messages = vec![Message::user("NEVER delete the production database")];
+        messages.push(Message::assistant_text("Understood. ".repeat(30)));
+        for i in 1..=6 {
+            messages.push(Message::user(format!("Step {i}: work on mod_{i}.rs")));
+            messages.push(Message::assistant_text(format!("Done {i} ").repeat(25)));
+        }
+
+        let outcome = agent
+            .run_turn(
+                "turn_pin_summary",
+                &mut messages,
+                &SteerQueue::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert!(matches!(
+            outcome,
+            TurnOutcome::Completed { ref final_text, .. } if final_text == "Recovered with summary pinned."
+        ));
+        assert!(is_compaction_summary_message(&messages[0]));
+        assert!(
+            messages[0]
+                .text_content()
+                .contains("NEVER delete the production database")
+        );
+        assert_eq!(
+            orangeagent_context::validate_tool_call_closure(&messages),
+            Ok(())
+        );
+    }
+
+    #[tokio::test]
+    async fn step42_overflow_with_single_300kb_read_group_recovers_via_l3_dehydration() {
+        use orangeagent_ai::VcrErrorKind;
+        use orangeagent_context::DeterministicFallbackSummarizer;
+
+        let spill_dir = std::env::temp_dir().join(format!("oa-step42-l3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&spill_dir);
+
+        let interactions = vec![
+            VcrInteraction {
+                request_hash: "any".into(),
+                model: "deepseek-chat".into(),
+                initial_error: Some(VcrErrorKind::ContextOverflow {
+                    message: "prompt is too long".into(),
+                }),
+                items: vec![],
+            },
+            VcrInteraction {
+                request_hash: "any".into(),
+                model: "deepseek-chat".into(),
+                initial_error: None,
+                items: vec![
+                    VcrItem::Event {
+                        event: StreamEvent::TextDelta {
+                            text: "Recovered via L3 dehydration.".into(),
+                        },
+                    },
+                    VcrItem::Event {
+                        event: StreamEvent::Done {
+                            reason: FinishReason::Stop,
+                        },
+                    },
+                ],
+            },
+        ];
+        let provider: Arc<dyn LlmProvider> = Arc::new(VcrProvider::from_interactions(
+            ProviderFamily::OpenAiChat,
+            interactions,
+            false,
+        ));
+
+        let gov = ContextGovernance::new(
+            CompactionConfig {
+                context_window: 100_000,
+                watermark_ratio: 0.75,
+                protected_tail_ratio: 0.25,
+                min_protected_groups: 1,
+            },
+            SpillConfig::default(),
+            Arc::new(DeterministicFallbackSummarizer),
+            Some(spill_dir.clone()),
+        );
+
+        let agent = AgentLoop::new(
+            provider,
+            ToolRegistry::new(),
+            CompositeHook::new(),
+            LoopConfig::new("deepseek-chat"),
+        )
+        .with_context_governance(gov);
+
+        let mut messages = vec![
+            Message::user("Read huge file"),
+            Message {
+                role: orangeagent_ai::Role::Assistant,
+                content: vec![ContentBlock::ToolCall {
+                    id: "call_big_read".into(),
+                    name: "read".into(),
+                    arguments: json!({ "path": "src/big.rs" }),
+                }],
+            },
+            Message::tool_result("call_big_read", "big_data_".repeat(35_000), false),
+        ];
+
+        let outcome = agent
+            .run_turn(
+                "turn_l3_single_group",
+                &mut messages,
+                &SteerQueue::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert!(matches!(
+            outcome,
+            TurnOutcome::Completed { ref final_text, .. } if final_text == "Recovered via L3 dehydration."
+        ));
+        assert_eq!(
+            orangeagent_context::validate_tool_call_closure(&messages),
+            Ok(())
+        );
+        let ContentBlock::ToolResult { content, .. } = &messages[2].content[0] else {
+            panic!("expected ToolResult");
+        };
+        assert!(content.len() < 10_000);
+        assert!(content.contains("[Full output saved to "));
+        let _ = std::fs::remove_dir_all(&spill_dir);
+    }
+
+    #[tokio::test]
+    async fn step42_unrecoverable_budget_fails_fast_with_diagnostic_breakdown() {
+        use orangeagent_ai::VcrErrorKind;
+        use orangeagent_context::DeterministicFallbackSummarizer;
+
+        // Case A: oversized system prompt fails fast before any API call.
+        let provider_a: Arc<dyn LlmProvider> = Arc::new(VcrProvider::from_interactions(
+            ProviderFamily::OpenAiChat,
+            vec![],
+            false,
+        ));
+        let gov_a = ContextGovernance::new(
+            CompactionConfig {
+                context_window: 500,
+                watermark_ratio: 0.75,
+                protected_tail_ratio: 0.25,
+                min_protected_groups: 1,
+            },
+            SpillConfig::default(),
+            Arc::new(DeterministicFallbackSummarizer),
+            None,
+        );
+        let mut cfg_a = LoopConfig::new("deepseek-chat");
+        cfg_a.system = Some("system_word ".repeat(600));
+        let agent_a = AgentLoop::new(provider_a, ToolRegistry::new(), CompositeHook::new(), cfg_a)
+            .with_context_governance(gov_a);
+
+        let mut msgs_a = vec![Message::user("hi")];
+        let outcome_a = agent_a
+            .run_turn(
+                "turn_l4_sys",
+                &mut msgs_a,
+                &SteerQueue::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+        let TurnOutcome::Failed { error: err_a, .. } = outcome_a else {
+            panic!("expected Failed for oversized system");
+        };
+        assert!(err_a.contains("context window unrecoverable"));
+        assert!(err_a.contains("system="));
+        assert!(err_a.contains("tools="));
+        assert!(err_a.contains("messages="));
+
+        // Case B: single huge user message (no tool results) fails fast after 1 ContextOverflow without retrying.
+        let provider_b: Arc<dyn LlmProvider> = Arc::new(VcrProvider::from_interactions(
+            ProviderFamily::OpenAiChat,
+            vec![VcrInteraction {
+                request_hash: "any".into(),
+                model: "deepseek-chat".into(),
+                initial_error: Some(VcrErrorKind::ContextOverflow {
+                    message: "prompt is too long".into(),
+                }),
+                items: vec![],
+            }],
+            false,
+        ));
+        let gov_b = ContextGovernance::new(
+            CompactionConfig {
+                context_window: 1_000,
+                watermark_ratio: 0.75,
+                protected_tail_ratio: 0.25,
+                min_protected_groups: 1,
+            },
+            SpillConfig::default(),
+            Arc::new(DeterministicFallbackSummarizer),
+            None,
+        );
+        let agent_b = AgentLoop::new(
+            provider_b,
+            ToolRegistry::new(),
+            CompositeHook::new(),
+            LoopConfig::new("deepseek-chat"),
+        )
+        .with_context_governance(gov_b);
+
+        let mut msgs_b = vec![Message::user("huge_user_prompt ".repeat(400))];
+        let outcome_b = agent_b
+            .run_turn(
+                "turn_l4_user",
+                &mut msgs_b,
+                &SteerQueue::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+        let TurnOutcome::Failed { error: err_b, .. } = outcome_b else {
+            panic!("expected Failed for unrecoverable user message");
+        };
+        assert!(err_b.contains("context window unrecoverable"));
+        assert!(err_b.contains("system="));
+        assert!(err_b.contains("tools="));
+        assert!(err_b.contains("messages="));
+    }
+
+    #[tokio::test]
+    async fn step41_fallback_clamps_unexplicit_large_max_tokens_and_avoids_false_l4() {
+        use orangeagent_ai::ModelPricing;
+        use orangeagent_context::DeterministicFallbackSummarizer;
+
+        let provider = Arc::new(RecordingScriptedProvider::new(
+            ProviderFamily::Anthropic,
+            vec![
+                overloaded_529_error(),
+                overloaded_529_error(),
+                overloaded_529_error(),
+                Ok(vec![
+                    Ok(StreamEvent::TextDelta {
+                        text: "Recovered with clamped max_tokens.".into(),
+                    }),
+                    Ok(StreamEvent::Done {
+                        reason: FinishReason::Stop,
+                    }),
+                ]),
+            ],
+        ));
+
+        let mut catalog = PricingCatalog::empty();
+        catalog.register(ModelPricing {
+            provider_id: "anthropic".into(),
+            model: "big-model".into(),
+            family: ProviderFamily::Anthropic,
+            context_window: 200_000,
+            max_output_tokens: 16_384,
+            input_per_million_usd: 3.0,
+            output_per_million_usd: 15.0,
+            cache_read_per_million_usd: 0.0,
+            cache_write_per_million_usd: 0.0,
+            supports_tool_call: true,
+            supports_reasoning: false,
+        });
+        catalog.register(ModelPricing {
+            provider_id: "anthropic".into(),
+            model: "small-fallback".into(),
+            family: ProviderFamily::Anthropic,
+            context_window: 8_192,
+            max_output_tokens: 2_048,
+            input_per_million_usd: 1.0,
+            output_per_million_usd: 2.0,
+            cache_read_per_million_usd: 0.0,
+            cache_write_per_million_usd: 0.0,
+            supports_tool_call: true,
+            supports_reasoning: false,
+        });
+
+        let gov = ContextGovernance::new(
+            CompactionConfig {
+                context_window: 200_000,
+                watermark_ratio: 0.75,
+                protected_tail_ratio: 0.25,
+                min_protected_groups: 1,
+            },
+            SpillConfig::default(),
+            Arc::new(DeterministicFallbackSummarizer),
+            None,
+        )
+        .with_pricing_catalog(Arc::new(catalog));
+
+        let mut cfg = LoopConfig::new("big-model")
+            .with_fallback_model("small-fallback")
+            .with_recovery(fast_recovery_config());
+        cfg.max_tokens = Some(16_384);
+        let agent = AgentLoop::new(
+            Arc::clone(&provider) as Arc<dyn LlmProvider>,
+            ToolRegistry::new(),
+            CompositeHook::new(),
+            cfg,
+        )
+        .with_context_governance(gov);
+
+        let mut messages = vec![Message::user("hello")];
+        let outcome = agent
+            .run_turn(
+                "turn_clamp_fallback",
+                &mut messages,
+                &SteerQueue::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert!(matches!(
+            outcome,
+            TurnOutcome::Completed { ref final_text, .. } if final_text == "Recovered with clamped max_tokens."
+        ));
+        let recorded = provider.recorded_requests();
+        let last_req = recorded.last().expect("fallback request");
+        assert_eq!(last_req.model, "small-fallback");
+        assert!(last_req.max_tokens.is_some_and(|m| m <= 2_048));
     }
 }

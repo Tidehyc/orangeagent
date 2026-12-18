@@ -2,6 +2,10 @@ use orangeagent_ai::{ContentBlock, Message, ToolDefinition, strip_system_prompt_
 
 const MESSAGE_FRAMING_TOKENS: u64 = 4;
 
+/// Default output token reserve subtracted from the active model's context window
+/// when computing [`available_message_budget`].
+pub const DEFAULT_OUTPUT_RESERVE_TOKENS: u64 = 4_096;
+
 /// Deterministic CJK-safe token count heuristic for pre-flight budgeting
 /// and protected-tail sizing.
 pub fn estimate_text_tokens(text: &str) -> u64 {
@@ -54,21 +58,41 @@ pub fn estimate_tools_tokens(tools: &[ToolDefinition]) -> u64 {
         .sum()
 }
 
-/// Estimate total prompt tokens for `(system, tools, messages)`.
-pub fn estimate_request_tokens(
-    system: Option<&str>,
-    tools: &[ToolDefinition],
-    messages: &[Message],
-) -> u64 {
-    let sys_tokens = system.map_or(0, |s| {
+/// Estimate tokens consumed by the system prompt (excluding any dynamic boundary marker).
+pub fn estimate_system_tokens(system: Option<&str>) -> u64 {
+    system.map_or(0, |s| {
         let clean = strip_system_prompt_boundary(s);
         if clean.is_empty() {
             0
         } else {
             estimate_text_tokens(clean.as_ref()) + MESSAGE_FRAMING_TOKENS
         }
-    });
-    sys_tokens + estimate_tools_tokens(tools) + estimate_messages_tokens(messages)
+    })
+}
+
+/// Compute the remaining token budget available for conversation messages after
+/// subtracting system prompt, tool schemas, and output reserve from `active_window`.
+pub fn available_message_budget(
+    active_window: u64,
+    system_tokens: u64,
+    tools_tokens: u64,
+    output_reserve: u64,
+) -> u64 {
+    active_window
+        .saturating_sub(system_tokens)
+        .saturating_sub(tools_tokens)
+        .saturating_sub(output_reserve)
+}
+
+/// Estimate total prompt tokens for `(system, tools, messages)`.
+pub fn estimate_request_tokens(
+    system: Option<&str>,
+    tools: &[ToolDefinition],
+    messages: &[Message],
+) -> u64 {
+    estimate_system_tokens(system)
+        + estimate_tools_tokens(tools)
+        + estimate_messages_tokens(messages)
 }
 
 #[cfg(test)]
@@ -91,5 +115,12 @@ mod tests {
         let msgs = vec![Message::user("inspect Cargo.toml")];
         let total = estimate_request_tokens(Some("You are OrangeAgent."), &tools, &msgs);
         assert!(total > estimate_messages_tokens(&msgs));
+    }
+
+    #[test]
+    fn available_message_budget_subtracts_overhead_and_saturates_at_zero() {
+        assert_eq!(available_message_budget(10_000, 1_000, 500, 2_000), 6_500);
+        assert_eq!(available_message_budget(4_000, 2_500, 1_000, 1_000), 0);
+        assert_eq!(available_message_budget(0, 100, 100, 100), 0);
     }
 }

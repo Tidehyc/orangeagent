@@ -246,7 +246,7 @@ fn build_preview(
     )
 }
 
-fn utf8_prefix(s: &str, max_bytes: usize) -> &str {
+pub(crate) fn utf8_prefix(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
     }
@@ -257,7 +257,7 @@ fn utf8_prefix(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-fn utf8_suffix(s: &str, max_bytes: usize) -> &str {
+pub(crate) fn utf8_suffix(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
     }

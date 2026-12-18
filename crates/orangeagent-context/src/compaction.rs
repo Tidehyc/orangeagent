@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::future::Future;
 use std::ops::Range;
+use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,7 +17,11 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::ContextError;
-use crate::tokens::estimate_messages_tokens;
+use crate::spill::{SpillConfig, spill_tool_output, utf8_prefix, utf8_suffix};
+use crate::tokens::{
+    DEFAULT_OUTPUT_RESERVE_TOKENS, available_message_budget, estimate_message_tokens,
+    estimate_messages_tokens, estimate_text_tokens,
+};
 
 /// Default high-watermark ratio (`75%`) of the context window before triggering compaction.
 pub const DEFAULT_WATERMARK_RATIO: f64 = 0.75;
@@ -24,6 +31,18 @@ pub const DEFAULT_PROTECTED_TAIL_RATIO: f64 = 0.20;
 pub const DEFAULT_CACHE_EXPIRY_SECS: u64 = 60 * 60;
 /// Maximum consecutive compaction failures before opening the auto-compaction circuit breaker.
 pub const MAX_CONSECUTIVE_COMPACTION_FAILURES: usize = 3;
+
+const COMPACTOR_SYSTEM_PROMPT: &str =
+    "You compress coding agent transcripts accurately without inventing file paths.";
+const MAX_MAP_REDUCE_DEPTH: usize = 4;
+
+type SummaryTelemetryFuture<'a> = Pin<
+    Box<
+        dyn Future<Output = Result<(CompactionSummary, TokenUsage, bool), ContextError>>
+            + Send
+            + 'a,
+    >,
+>;
 
 /// Policy governing when and how much history to compact.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -360,6 +379,7 @@ impl CompactionSummarizer for DeterministicFallbackSummarizer {
 pub struct LlmCompactionSummarizer {
     provider: Arc<dyn LlmProvider>,
     model: String,
+    context_window: Option<u64>,
 }
 
 impl LlmCompactionSummarizer {
@@ -367,7 +387,16 @@ impl LlmCompactionSummarizer {
         Self {
             provider,
             model: model.into(),
+            context_window: None,
         }
+    }
+
+    /// Configure the compactor model's context window so oversized prefixes trigger
+    /// L0 Map-Reduce chunking instead of overflowing the summarizer itself.
+    #[must_use]
+    pub fn with_context_window(mut self, context_window: u64) -> Self {
+        self.context_window = (context_window > 0).then_some(context_window);
+        self
     }
 
     /// Summarize `prefix_messages` and return `(summary, usage, strict_json_parsed)`.
@@ -376,27 +405,109 @@ impl LlmCompactionSummarizer {
         prefix_messages: &[Message],
         cancel: CancellationToken,
     ) -> Result<(CompactionSummary, TokenUsage, bool), ContextError> {
-        let transcript = render_prefix_for_summary(prefix_messages);
-        let prompt = format!(
-            "Summarize the following completed conversation prefix into strict JSON with keys \
-             `goal` (string), `modified_files` (string[]), `key_decisions` (string[]), \
-             `hard_constraints` (string[]), and `pending_and_errors` (string[]). \
-             Preserve exact verbatim full file paths in `modified_files` (do not strip leading \
-             directory prefixes like `/workspace/...`), and include every created or edited file. \
-             In `hard_constraints`, preserve verbatim exact line numbers, version numbers, \
-             timeouts, port numbers, CLI flags, and negative/prohibition rules \
-             (e.g. MUST NOT / NEVER / forbidden) without paraphrasing or dropping numbers.\n\n{transcript}"
-        );
+        self.summarize_recursive(prefix_messages, 0, cancel).await
+    }
+
+    fn summarize_recursive<'a>(
+        &'a self,
+        prefix_messages: &'a [Message],
+        depth: usize,
+        cancel: CancellationToken,
+    ) -> SummaryTelemetryFuture<'a> {
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(ContextError::Cancelled);
+            }
+            let transcript = render_prefix_for_summary(prefix_messages);
+            let Some(window) = self.context_window else {
+                return self
+                    .invoke_summary_prompt(build_summary_prompt(&transcript), 4_096, cancel)
+                    .await;
+            };
+
+            let reserve = DEFAULT_OUTPUT_RESERVE_TOKENS.min(window / 4).max(1);
+            let max_input = window.saturating_sub(reserve);
+            let sys_tokens = estimate_text_tokens(COMPACTOR_SYSTEM_PROMPT);
+            let prompt = build_summary_prompt(&transcript);
+
+            if sys_tokens.saturating_add(estimate_text_tokens(&prompt)) <= max_input {
+                let max_out = u32::try_from(reserve).unwrap_or(4_096);
+                return self.invoke_summary_prompt(prompt, max_out, cancel).await;
+            }
+
+            let groups = partition_atomic_groups(prefix_messages);
+            if groups.len() >= 2 && depth < MAX_MAP_REDUCE_DEPTH {
+                return self
+                    .map_reduce_groups(prefix_messages, &groups, depth, max_input, reserve, cancel)
+                    .await;
+            }
+
+            let boilerplate_tokens =
+                sys_tokens.saturating_add(estimate_text_tokens(&build_summary_prompt("")));
+            let allowed_transcript_tokens = max_input.saturating_sub(boilerplate_tokens).max(64);
+            let truncated = truncate_transcript_to_fit(&transcript, allowed_transcript_tokens);
+            let max_out = u32::try_from(reserve).unwrap_or(4_096);
+            self.invoke_summary_prompt(build_summary_prompt(&truncated), max_out, cancel)
+                .await
+        })
+    }
+
+    async fn map_reduce_groups(
+        &self,
+        prefix_messages: &[Message],
+        groups: &[Range<usize>],
+        depth: usize,
+        max_input: u64,
+        reserve: u64,
+        cancel: CancellationToken,
+    ) -> Result<(CompactionSummary, TokenUsage, bool), ContextError> {
+        let mid = find_balanced_group_midpoint(prefix_messages, groups);
+        let split_msg_idx = groups[mid].start;
+        let (left_sum, left_usage, left_strict) = self
+            .summarize_recursive(&prefix_messages[..split_msg_idx], depth + 1, cancel.clone())
+            .await?;
+        let (right_sum, right_usage, right_strict) = self
+            .summarize_recursive(&prefix_messages[split_msg_idx..], depth + 1, cancel.clone())
+            .await?;
+
+        let mut total_usage = left_usage;
+        total_usage.accumulate(&right_usage);
+
+        let sys_tokens = estimate_text_tokens(COMPACTOR_SYSTEM_PROMPT);
+        let reduce_prompt = build_reduce_summary_prompt(&left_sum, &right_sum);
+        if sys_tokens.saturating_add(estimate_text_tokens(&reduce_prompt)) <= max_input {
+            let max_out = u32::try_from(reserve).unwrap_or(4_096);
+            let (reduced, reduce_usage, reduce_strict) = self
+                .invoke_summary_prompt(reduce_prompt, max_out, cancel)
+                .await?;
+            total_usage.accumulate(&reduce_usage);
+            return Ok((
+                reduced,
+                total_usage,
+                left_strict && right_strict && reduce_strict,
+            ));
+        }
+
+        Ok((
+            merge_compaction_summaries(left_sum, right_sum),
+            total_usage,
+            left_strict && right_strict,
+        ))
+    }
+
+    async fn invoke_summary_prompt(
+        &self,
+        prompt: String,
+        max_tokens: u32,
+        cancel: CancellationToken,
+    ) -> Result<(CompactionSummary, TokenUsage, bool), ContextError> {
         let sanitized = sanitize_for_provider(&[Message::user(prompt)], self.provider.family());
         let req = ProviderRequest {
             model: self.model.clone(),
-            system: Some(
-                "You compress coding agent transcripts accurately without inventing file paths."
-                    .to_string(),
-            ),
+            system: Some(COMPACTOR_SYSTEM_PROMPT.to_string()),
             messages: sanitized,
             tools: Vec::new(),
-            max_tokens: Some(4_096),
+            max_tokens: Some(max_tokens),
             temperature: Some(0.0),
         };
 
@@ -416,6 +527,96 @@ impl LlmCompactionSummarizer {
         let (summary, strict_json) = parse_summary_with_flag(&raw_text);
         Ok((summary, usage, strict_json))
     }
+}
+
+fn build_summary_prompt(transcript: &str) -> String {
+    format!(
+        "Summarize the following completed conversation prefix into strict JSON with keys \
+         `goal` (string), `modified_files` (string[]), `key_decisions` (string[]), \
+         `hard_constraints` (string[]), and `pending_and_errors` (string[]). \
+         Preserve exact verbatim full file paths in `modified_files` (do not strip leading \
+         directory prefixes like `/workspace/...`), and include every created or edited file. \
+         In `hard_constraints`, preserve verbatim exact line numbers, version numbers, \
+         timeouts, port numbers, CLI flags, and negative/prohibition rules \
+         (e.g. MUST NOT / NEVER / forbidden) without paraphrasing or dropping numbers.\n\n{transcript}"
+    )
+}
+
+fn build_reduce_summary_prompt(left: &CompactionSummary, right: &CompactionSummary) -> String {
+    format!(
+        "Merge these two consecutive chronological conversation summaries (earlier first, later second) \
+         into one strict JSON object with keys `goal`, `modified_files`, `key_decisions`, \
+         `hard_constraints`, and `pending_and_errors`. Preserve all verbatim file paths and \
+         hard constraints without dropping numbers or prohibitions.\n\n\
+         ### Earlier Segment\n{}\n\n### Later Segment\n{}",
+        left.render_markdown(),
+        right.render_markdown()
+    )
+}
+
+fn find_balanced_group_midpoint(messages: &[Message], groups: &[Range<usize>]) -> usize {
+    let total_tokens: u64 = groups
+        .iter()
+        .map(|g| estimate_messages_tokens(&messages[g.clone()]))
+        .sum();
+    let mut left_tokens = 0u64;
+    let mut best_mid = 1usize;
+    let mut best_diff = u64::MAX;
+    for (idx, group) in groups.iter().enumerate() {
+        if idx > 0 {
+            let right_tokens = total_tokens.saturating_sub(left_tokens);
+            let diff = left_tokens.abs_diff(right_tokens);
+            if diff < best_diff {
+                best_diff = diff;
+                best_mid = idx;
+            }
+        }
+        left_tokens =
+            left_tokens.saturating_add(estimate_messages_tokens(&messages[group.clone()]));
+    }
+    best_mid.min(groups.len() - 1)
+}
+
+fn truncate_transcript_to_fit(transcript: &str, allowed_tokens: u64) -> String {
+    let marker = "\n... [transcript truncated to fit compactor window] ...\n";
+    let byte_cap = usize::try_from(allowed_tokens.saturating_mul(3)).unwrap_or(usize::MAX);
+    if transcript.len() <= byte_cap {
+        return transcript.to_string();
+    }
+    let side = byte_cap.saturating_sub(marker.len()) / 2;
+    let head = utf8_prefix(transcript, side);
+    let tail = utf8_suffix(transcript, side);
+    format!("{head}{marker}{tail}")
+}
+
+fn merge_vec_dedup(target: &mut Vec<String>, extra: Vec<String>) {
+    let mut seen: HashSet<String> = target.iter().cloned().collect();
+    for item in extra {
+        if seen.insert(item.clone()) {
+            target.push(item);
+        }
+    }
+}
+
+fn merge_compaction_summaries(
+    mut left: CompactionSummary,
+    right: CompactionSummary,
+) -> CompactionSummary {
+    if !right.goal.trim().is_empty() && left.goal.trim() != right.goal.trim() {
+        if left.goal.trim().is_empty() {
+            left.goal = right.goal;
+        } else {
+            left.goal = format!("{} -> {}", left.goal.trim(), right.goal.trim());
+        }
+    }
+    merge_vec_dedup(&mut left.modified_files, right.modified_files);
+    merge_vec_dedup(&mut left.key_decisions, right.key_decisions);
+    merge_vec_dedup(&mut left.hard_constraints, right.hard_constraints);
+    merge_vec_dedup(&mut left.pending_and_errors, right.pending_and_errors);
+    merge_vec_dedup(&mut left.pending_tasks, right.pending_tasks);
+    merge_vec_dedup(&mut left.inspected_anchors, right.inspected_anchors);
+    merge_vec_dedup(&mut left.recovered_snippets, right.recovered_snippets);
+    left
 }
 
 #[async_trait]
@@ -447,6 +648,12 @@ impl ResilientCompactionSummarizer {
             primary: LlmCompactionSummarizer::new(provider, model),
             fallback: DeterministicFallbackSummarizer,
         }
+    }
+
+    #[must_use]
+    pub fn with_context_window(mut self, context_window: u64) -> Self {
+        self.primary = self.primary.with_context_window(context_window);
+        self
     }
 }
 
@@ -507,12 +714,48 @@ pub async fn compact_if_needed(
     summarizer: &dyn CompactionSummarizer,
     cancel: CancellationToken,
 ) -> Result<CompactionOutcome, ContextError> {
+    compact_if_needed_with_reserve(
+        messages,
+        system_and_tools_tokens,
+        last_known_input_tokens,
+        force,
+        config,
+        summarizer,
+        cancel,
+        0,
+    )
+    .await
+}
+
+/// Compact `messages` when token usage hits `high_watermark_tokens()` or exceeds
+/// `config.context_window - output_reserve` (or when `force == true`), applying L1
+/// post-compaction shedding if the compacted output still exceeds the message budget.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub async fn compact_if_needed_with_reserve(
+    messages: &[Message],
+    system_and_tools_tokens: u64,
+    last_known_input_tokens: Option<u64>,
+    force: bool,
+    config: &CompactionConfig,
+    summarizer: &dyn CompactionSummarizer,
+    cancel: CancellationToken,
+    output_reserve: u64,
+) -> Result<CompactionOutcome, ContextError> {
     let heuristic_total =
         system_and_tools_tokens.saturating_add(estimate_messages_tokens(messages));
     let effective_tokens =
         last_known_input_tokens.map_or(heuristic_total, |known| known.max(heuristic_total));
 
-    if !force && effective_tokens < config.high_watermark_tokens() {
+    let max_total_tokens = config.context_window.saturating_sub(output_reserve);
+    let trigger_watermark = config.high_watermark_tokens().min(max_total_tokens);
+    let message_budget = available_message_budget(
+        config.context_window,
+        system_and_tools_tokens,
+        0,
+        output_reserve,
+    );
+
+    if !force && effective_tokens < trigger_watermark {
         return Ok(CompactionOutcome::PassThrough {
             estimated_tokens: effective_tokens,
         });
@@ -523,7 +766,7 @@ pub async fn compact_if_needed(
         && validate_tool_call_closure(&micro).is_ok()
     {
         let tokens_after = system_and_tools_tokens.saturating_add(estimate_messages_tokens(&micro));
-        if tokens_after < config.high_watermark_tokens() {
+        if tokens_after < config.high_watermark_tokens() && tokens_after <= max_total_tokens {
             return Ok(CompactionOutcome::Compacted {
                 messages: micro,
                 record: CompactionRecord {
@@ -549,7 +792,11 @@ pub async fn compact_if_needed(
     )
     .or_else(|| {
         if force {
-            find_atomic_split_index(messages, 0, config.min_protected_groups)
+            find_atomic_split_index(messages, 0, config.min_protected_groups).or_else(|| {
+                (config.min_protected_groups > 1)
+                    .then(|| find_atomic_split_index(messages, 0, 1))
+                    .flatten()
+            })
         } else {
             None
         }
@@ -560,17 +807,42 @@ pub async fn compact_if_needed(
         });
     };
 
-    let prefix = &messages[..split_idx];
-    let kept_tail = &messages[split_idx..];
+    let mut prefix = &messages[..split_idx];
+    let mut kept_tail = &messages[split_idx..];
 
     if let Err(err) = validate_tool_call_closure(kept_tail) {
         return Err(ContextError::ClosureViolation(format!("{err:?}")));
     }
 
-    let summary = summarizer.summarize(prefix, cancel).await?;
+    let mut summary = summarizer.summarize(prefix, cancel.clone()).await?;
     let mut compacted = Vec::with_capacity(1 + kept_tail.len());
     compacted.push(Message::user(summary.render_markdown()));
     compacted.extend(kept_tail.iter().cloned());
+
+    shed_summary_to_fit(&mut summary, &mut compacted, message_budget);
+
+    if estimate_messages_tokens(&compacted) > message_budget {
+        let tail_budget = message_budget
+            .saturating_sub(estimate_message_tokens(&compacted[0]))
+            .min(config.protected_tail_tokens());
+        let new_split = find_atomic_split_index(messages, tail_budget, 1)
+            .or_else(|| find_atomic_split_index(messages, 0, 1));
+        if let Some(new_split) = new_split
+            && new_split > split_idx
+        {
+            let new_prefix = &messages[..new_split];
+            let new_tail = &messages[new_split..];
+            if validate_tool_call_closure(new_tail).is_ok() {
+                prefix = new_prefix;
+                kept_tail = new_tail;
+                summary = summarizer.summarize(prefix, cancel).await?;
+                compacted = Vec::with_capacity(1 + kept_tail.len());
+                compacted.push(Message::user(summary.render_markdown()));
+                compacted.extend(kept_tail.iter().cloned());
+                shed_summary_to_fit(&mut summary, &mut compacted, message_budget);
+            }
+        }
+    }
 
     if let Err(err) = validate_tool_call_closure(&compacted) {
         return Err(ContextError::ClosureViolation(format!("{err:?}")));
@@ -587,6 +859,24 @@ pub async fn compact_if_needed(
             tokens_after,
         },
     })
+}
+
+fn shed_summary_to_fit(
+    summary: &mut CompactionSummary,
+    compacted: &mut [Message],
+    message_budget: u64,
+) {
+    if estimate_messages_tokens(compacted) > message_budget
+        && !summary.recovered_snippets.is_empty()
+    {
+        summary.recovered_snippets.clear();
+        compacted[0] = Message::user(summary.render_markdown());
+    }
+    if estimate_messages_tokens(compacted) > message_budget && !summary.inspected_anchors.is_empty()
+    {
+        summary.inspected_anchors.clear();
+        compacted[0] = Message::user(summary.render_markdown());
+    }
 }
 
 fn extract_modified_files(prefix_messages: &[Message]) -> Vec<String> {
@@ -731,17 +1021,68 @@ pub fn micro_compact_if_cache_expired(
     })
 }
 
+/// Returns `true` when `msg` is a leading compaction summary / sticky-constraints
+/// anchor message that L2 PTL truncation must preserve when `pin_leading_summary` is enabled.
+pub fn is_compaction_summary_message(msg: &Message) -> bool {
+    if msg.role != Role::User {
+        return false;
+    }
+    let text = msg.text_content();
+    let trimmed = text.trim_start();
+    trimmed.starts_with("[Compaction Summary]")
+        || trimmed.starts_with("## Active Hard Constraints")
+        || trimmed.starts_with("<!-- orangeagent:span ")
+}
+
 /// Prompt-Too-Long (PTL) safety-net fallback: drop oldest indivisible atomic groups from
 /// the head of `messages` while preserving at least 1 trailing atomic group and ensuring
 /// [`validate_tool_call_closure`] remains `Ok(())`.
+///
+/// When `pin_leading_summary` is `true` and `groups[0]` starts with a compaction summary
+/// ([`is_compaction_summary_message`]), `groups[0]` is pinned and truncation drops from
+/// `groups[1]` onward, preserving the leading summary and sticky constraints.
 pub fn truncate_head_for_ptl_retry(
     messages: &[Message],
     min_drop_groups: usize,
     target_tokens: Option<u64>,
+    pin_leading_summary: bool,
 ) -> Option<Vec<Message>> {
     let groups = partition_atomic_groups(messages);
     if groups.len() <= 1 {
         return None;
+    }
+
+    let pin_first = pin_leading_summary
+        && groups.first().is_some_and(|g| {
+            messages[g.start..g.end]
+                .first()
+                .is_some_and(is_compaction_summary_message)
+        });
+
+    if pin_first {
+        if groups.len() <= 2 {
+            return None;
+        }
+        let pinned = &messages[groups[0].clone()];
+        let pinned_tokens = estimate_messages_tokens(pinned);
+        let droppable = groups.len() - 2;
+        let mut drop_count = min_drop_groups.max(1).min(droppable);
+        if let Some(budget) = target_tokens {
+            while drop_count < droppable {
+                let candidate_tail = &messages[groups[1 + drop_count].start..];
+                if pinned_tokens.saturating_add(estimate_messages_tokens(candidate_tail)) <= budget
+                {
+                    break;
+                }
+                drop_count += 1;
+            }
+        }
+        let tail = &messages[groups[1 + drop_count].start..];
+        let mut out = Vec::with_capacity(pinned.len() + tail.len());
+        out.extend_from_slice(pinned);
+        out.extend_from_slice(tail);
+        validate_tool_call_closure(&out).ok()?;
+        return Some(out);
     }
 
     let mut drop_groups = min_drop_groups.max(1).min(groups.len() - 1);
@@ -777,6 +1118,123 @@ pub fn truncate_head_for_ptl_retry(
     out.extend_from_slice(tail);
     validate_tool_call_closure(&out).ok()?;
     Some(out)
+}
+
+fn extract_spill_pointer(content: &str) -> Option<&str> {
+    let start = content.rfind("[Full output saved to ")?;
+    let rest = &content[start..];
+    let end = rest.find(']')?;
+    Some(&rest[..=end])
+}
+
+/// L3 PTL emergency fallback: dehydrate oversized [`ContentBlock::ToolResult`] payloads
+/// inside the final atomic group in place (largest first, including `read` outputs) to
+/// fit within `target_tokens` while preserving `tool_call` closure.
+pub fn dehydrate_tail_group_for_ptl(
+    messages: &[Message],
+    target_tokens: u64,
+    spill_artifacts_dir: Option<&Path>,
+    turn_id: &str,
+) -> Option<(Vec<Message>, usize)> {
+    let last_group = partition_atomic_groups(messages).pop()?;
+    let mut out = messages.to_vec();
+    let mut current_tokens = estimate_messages_tokens(&out);
+    if current_tokens <= target_tokens {
+        return None;
+    }
+
+    let mut candidates: Vec<(usize, usize, usize)> = Vec::new();
+    for msg_idx in last_group {
+        for (block_idx, block) in out[msg_idx].content.iter().enumerate() {
+            if let ContentBlock::ToolResult { content, .. } = block
+                && !content.is_empty()
+            {
+                candidates.push((msg_idx, block_idx, content.len()));
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)).then(a.1.cmp(&b.1)));
+
+    let zero_spill_cfg = SpillConfig {
+        max_inline_bytes: 0,
+        max_inline_lines: 0,
+        head_lines: 0,
+        tail_lines: 0,
+    };
+    let mut dehydrated_count = 0usize;
+
+    for (msg_idx, block_idx, old_len) in candidates {
+        if current_tokens <= target_tokens {
+            break;
+        }
+        let ContentBlock::ToolResult {
+            tool_call_id,
+            content,
+            ..
+        } = &out[msg_idx].content[block_idx]
+        else {
+            continue;
+        };
+
+        if old_len <= 256 {
+            continue;
+        }
+        let existing_tokens = estimate_text_tokens(content);
+        let desired_tokens =
+            existing_tokens.saturating_sub(current_tokens.saturating_sub(target_tokens));
+        let max_preview_bytes = usize::try_from(desired_tokens.saturating_mul(3))
+            .unwrap_or(usize::MAX)
+            .clamp(160, 2_048);
+
+        let pointer = if let Some(existing_ptr) = extract_spill_pointer(content) {
+            existing_ptr.to_string()
+        } else if let Some(dir) = spill_artifacts_dir {
+            match spill_tool_output(dir, turn_id, tool_call_id, content, &zero_spill_cfg) {
+                Ok(outcome) => outcome.spilled_path.map_or_else(
+                    || "[Truncated in-place due to prompt length limit]".to_string(),
+                    |p| {
+                        format!(
+                            "[Full output saved to {}, use read/grep with offset/limit to inspect]",
+                            p.display()
+                        )
+                    },
+                ),
+                Err(_) => "[Truncated in-place due to prompt length limit]".to_string(),
+            }
+        } else {
+            "[Truncated in-place due to prompt length limit; no spill directory configured]"
+                .to_string()
+        };
+
+        let overhead = pointer.len() + 96;
+        let replacement = if max_preview_bytes > overhead + 64 {
+            let slice_budget = (max_preview_bytes - overhead) / 2;
+            let head = utf8_prefix(content, slice_budget);
+            let tail = utf8_suffix(content, slice_budget);
+            let omitted = old_len.saturating_sub(head.len() + tail.len());
+            format!(
+                "{head}\n... [PTL dehydrated: omitted {omitted} / {old_len} bytes] ...\n{tail}\n\n{pointer}"
+            )
+        } else {
+            format!("[PTL dehydrated tool_result: {old_len} bytes omitted]\n{pointer}")
+        };
+
+        if replacement.len() < old_len && estimate_text_tokens(&replacement) < existing_tokens {
+            if let ContentBlock::ToolResult { content: slot, .. } =
+                &mut out[msg_idx].content[block_idx]
+            {
+                *slot = replacement;
+            }
+            current_tokens = estimate_messages_tokens(&out);
+            dehydrated_count += 1;
+        }
+    }
+
+    if dehydrated_count == 0 {
+        return None;
+    }
+    validate_tool_call_closure(&out).ok()?;
+    Some((out, dehydrated_count))
 }
 
 fn extract_inspected_anchors(prefix_messages: &[Message]) -> Vec<String> {
@@ -1811,20 +2269,20 @@ mod tests {
         for i in 1..=4 {
             history.extend(build_tool_round(i, 400));
         }
-        let truncated_one = truncate_head_for_ptl_retry(&history, 1, None)
+        let truncated_one = truncate_head_for_ptl_retry(&history, 1, None, false)
             .expect("should drop oldest atomic group");
         assert!(truncated_one.len() < history.len());
         assert_eq!(validate_tool_call_closure(&truncated_one), Ok(()));
 
         let last_group_tokens = estimate_messages_tokens(&history[history.len() - 5..]);
         let truncated_budget =
-            truncate_head_for_ptl_retry(&history, 1, Some(last_group_tokens + 20))
+            truncate_head_for_ptl_retry(&history, 1, Some(last_group_tokens + 20), false)
                 .expect("should drop down to budget");
         assert_eq!(validate_tool_call_closure(&truncated_budget), Ok(()));
         assert!(estimate_messages_tokens(&truncated_budget) <= last_group_tokens + 40);
 
         let single_group = vec![Message::user("only one group")];
-        assert!(truncate_head_for_ptl_retry(&single_group, 1, None).is_none());
+        assert!(truncate_head_for_ptl_retry(&single_group, 1, None, false).is_none());
     }
 
     #[test]
@@ -1866,5 +2324,368 @@ mod tests {
         assert!(md.contains("Active step (Running active step)"));
         assert!(md.contains("Next step"));
         assert!(!md.contains("Done step"));
+    }
+
+    #[tokio::test]
+    async fn llm_summarizer_map_reduces_when_prefix_exceeds_compactor_window() {
+        let make_interaction = |goal: &str, file: &str, tokens: u64| {
+            let json = serde_json::json!({
+                "goal": goal,
+                "modified_files": [file],
+                "key_decisions": [format!("decision for {goal}")],
+                "hard_constraints": [format!("NEVER skip {file}")],
+                "pending_and_errors": []
+            })
+            .to_string();
+            VcrInteraction {
+                request_hash: "ignored".into(),
+                model: "small-compactor".into(),
+                initial_error: None,
+                items: vec![
+                    VcrItem::Event {
+                        event: StreamEvent::TextDelta { text: json },
+                    },
+                    VcrItem::Event {
+                        event: StreamEvent::Usage(TokenUsage {
+                            input_tokens: tokens,
+                            output_tokens: 40,
+                            ..TokenUsage::default()
+                        }),
+                    },
+                    VcrItem::Event {
+                        event: StreamEvent::Done {
+                            reason: FinishReason::Stop,
+                        },
+                    },
+                ],
+            }
+        };
+
+        let vcr = Arc::new(VcrProvider::from_interactions(
+            ProviderFamily::Anthropic,
+            vec![
+                make_interaction("Left segment", "src/left.rs", 200),
+                make_interaction("Right segment", "src/right.rs", 210),
+                make_interaction("Merged left + right", "src/left.rs", 150),
+            ],
+            false,
+        ));
+
+        let mut prefix = Vec::new();
+        for i in 1..=4 {
+            prefix.extend(build_tool_round(i, 500));
+        }
+        let full_tokens = estimate_text_tokens(&render_prefix_for_summary(&prefix))
+            + estimate_text_tokens(&build_summary_prompt(""))
+            + estimate_text_tokens(COMPACTOR_SYSTEM_PROMPT);
+        let half_tokens =
+            estimate_text_tokens(&render_prefix_for_summary(&prefix[..prefix.len() / 2]))
+                + estimate_text_tokens(&build_summary_prompt(""))
+                + estimate_text_tokens(COMPACTOR_SYSTEM_PROMPT);
+        let target_max_input = u64::midpoint(half_tokens, full_tokens);
+        let window = (target_max_input * 4) / 3 + 32;
+
+        let summarizer =
+            LlmCompactionSummarizer::new(vcr, "small-compactor").with_context_window(window);
+
+        let (summary, usage, strict) = summarizer
+            .summarize_with_telemetry(&prefix, CancellationToken::new())
+            .await
+            .expect("map-reduce summarize");
+        assert!(strict);
+        assert_eq!(summary.goal, "Merged left + right");
+        assert_eq!(usage.input_tokens, 560);
+        assert_eq!(usage.output_tokens, 120);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn compact_if_needed_l1_sheds_snippets_anchors_and_min_groups_to_fit_budget() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RichSummarizer {
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl CompactionSummarizer for RichSummarizer {
+            async fn summarize(
+                &self,
+                _prefix_messages: &[Message],
+                _cancel: CancellationToken,
+            ) -> Result<CompactionSummary, ContextError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(CompactionSummary {
+                    goal: "Test L1 shedding".into(),
+                    modified_files: vec!["src/main.rs".into()],
+                    inspected_anchors: (1..=12).map(|i| format!("src/f{i}.rs:1-40")).collect(),
+                    recovered_snippets: (1..=6)
+                        .map(|i| format!("src/f{i}.rs:1-20\n{}", "x".repeat(250)))
+                        .collect(),
+                    ..CompactionSummary::default()
+                })
+            }
+        }
+
+        let mut messages = Vec::new();
+        for i in 1..=5 {
+            messages.extend(build_tool_round(i, 200));
+        }
+
+        let probe = RichSummarizer {
+            calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let mut s = probe
+            .summarize(&messages, CancellationToken::new())
+            .await
+            .expect("probe");
+        let full_summary_tokens = estimate_message_tokens(&Message::user(s.render_markdown()));
+        s.recovered_snippets.clear();
+        let no_snippets_tokens = estimate_message_tokens(&Message::user(s.render_markdown()));
+        s.inspected_anchors.clear();
+        let bare_summary_tokens = estimate_message_tokens(&Message::user(s.render_markdown()));
+
+        let groups = partition_atomic_groups(&messages);
+        let one_group_tail = estimate_messages_tokens(&messages[groups[groups.len() - 1].clone()]);
+        let two_group_tail = estimate_messages_tokens(&messages[groups[groups.len() - 2].start..]);
+
+        // Stage 1: snippets cleared, anchors & 2-group tail preserved, 1 summarizer call.
+        let calls1 = Arc::new(AtomicUsize::new(0));
+        let cfg1 = CompactionConfig {
+            context_window: (no_snippets_tokens
+                + two_group_tail
+                + full_summary_tokens
+                + two_group_tail)
+                / 2,
+            watermark_ratio: 0.75,
+            protected_tail_ratio: 0.05,
+            min_protected_groups: 2,
+        };
+        let CompactionOutcome::Compacted {
+            messages: m1,
+            record: r1,
+        } = compact_if_needed_with_reserve(
+            &messages,
+            0,
+            None,
+            true,
+            &cfg1,
+            &RichSummarizer {
+                calls: Arc::clone(&calls1),
+            },
+            CancellationToken::new(),
+            0,
+        )
+        .await
+        .expect("stage 1")
+        else {
+            panic!("expected Compacted stage 1");
+        };
+        assert_eq!(r1.summary.recovered_snippets, Vec::<String>::new());
+        assert_ne!(r1.summary.inspected_anchors, Vec::<String>::new());
+        assert_eq!(calls1.load(Ordering::SeqCst), 1);
+        assert!(estimate_messages_tokens(&m1) <= cfg1.context_window);
+        assert_eq!(validate_tool_call_closure(&m1), Ok(()));
+
+        // Stage 2: snippets + anchors cleared, 2-group tail preserved, 1 summarizer call.
+        let calls2 = Arc::new(AtomicUsize::new(0));
+        let cfg2 = CompactionConfig {
+            context_window: (bare_summary_tokens
+                + two_group_tail
+                + no_snippets_tokens
+                + two_group_tail)
+                / 2,
+            watermark_ratio: 0.75,
+            protected_tail_ratio: 0.05,
+            min_protected_groups: 2,
+        };
+        let CompactionOutcome::Compacted {
+            messages: m2,
+            record: r2,
+        } = compact_if_needed_with_reserve(
+            &messages,
+            0,
+            None,
+            true,
+            &cfg2,
+            &RichSummarizer {
+                calls: Arc::clone(&calls2),
+            },
+            CancellationToken::new(),
+            0,
+        )
+        .await
+        .expect("stage 2")
+        else {
+            panic!("expected Compacted stage 2");
+        };
+        assert_eq!(r2.summary.recovered_snippets, Vec::<String>::new());
+        assert_eq!(r2.summary.inspected_anchors, Vec::<String>::new());
+        assert_eq!(calls2.load(Ordering::SeqCst), 1);
+        assert_eq!(r2.kept_message_count, r1.kept_message_count);
+        assert!(estimate_messages_tokens(&m2) <= cfg2.context_window);
+        assert_eq!(validate_tool_call_closure(&m2), Ok(()));
+
+        // Stage 3: min_protected_groups 2 -> 1 re-split triggers a 2nd summarizer call.
+        let calls3 = Arc::new(AtomicUsize::new(0));
+        let cfg3 = CompactionConfig {
+            context_window: (bare_summary_tokens
+                + one_group_tail
+                + bare_summary_tokens
+                + two_group_tail)
+                / 2,
+            watermark_ratio: 0.75,
+            protected_tail_ratio: 0.05,
+            min_protected_groups: 2,
+        };
+        let CompactionOutcome::Compacted {
+            messages: m3,
+            record: r3,
+        } = compact_if_needed_with_reserve(
+            &messages,
+            0,
+            None,
+            true,
+            &cfg3,
+            &RichSummarizer {
+                calls: Arc::clone(&calls3),
+            },
+            CancellationToken::new(),
+            0,
+        )
+        .await
+        .expect("stage 3")
+        else {
+            panic!("expected Compacted stage 3");
+        };
+        assert_eq!(r3.summary.recovered_snippets, Vec::<String>::new());
+        assert_eq!(r3.summary.inspected_anchors, Vec::<String>::new());
+        assert_eq!(calls3.load(Ordering::SeqCst), 2);
+        assert!(r3.kept_message_count < r2.kept_message_count);
+        assert!(estimate_messages_tokens(&m3) <= cfg3.context_window);
+        assert_eq!(validate_tool_call_closure(&m3), Ok(()));
+    }
+
+    #[test]
+    fn balanced_group_midpoint_splits_four_equal_groups_evenly() {
+        let filler = "a".repeat(290);
+        let msgs = vec![
+            Message::user(filler.clone()),
+            Message::user(filler.clone()),
+            Message::user(filler.clone()),
+            Message::user(filler),
+        ];
+        let groups = partition_atomic_groups(&msgs);
+        assert_eq!(groups.len(), 4);
+        assert_eq!(find_balanced_group_midpoint(&msgs, &groups), 2);
+    }
+
+    #[test]
+    fn ptl_head_truncation_pins_leading_summary_and_drops_middle_groups() {
+        let mut history = vec![Message::user(
+            "[Compaction Summary]\n## Current Goal\nKeep me alive\n\n## Hard Constraints\n- NEVER drop this",
+        )];
+        for i in 1..=4 {
+            history.extend(build_tool_round(i, 400));
+        }
+
+        let truncated = truncate_head_for_ptl_retry(&history, 1, None, true)
+            .expect("should drop groups[1] while pinning summary");
+        assert!(is_compaction_summary_message(&truncated[0]));
+        assert!(truncated[0].text_content().contains("NEVER drop this"));
+        assert!(
+            !truncated
+                .iter()
+                .any(|m| m.text_content().contains("inspect file_1.rs"))
+        );
+        assert_eq!(truncated.len(), history.len() - 1);
+        assert_eq!(validate_tool_call_closure(&truncated), Ok(()));
+
+        let last_group_tokens = estimate_messages_tokens(&history[history.len() - 5..]);
+        let summary_tokens = estimate_message_tokens(&history[0]);
+        let tight = truncate_head_for_ptl_retry(
+            &history,
+            1,
+            Some(summary_tokens + last_group_tokens + 20),
+            true,
+        )
+        .expect("tight pinned truncation");
+        assert!(is_compaction_summary_message(&tight[0]));
+        assert_eq!(validate_tool_call_closure(&tight), Ok(()));
+
+        let minimal = vec![history[0].clone(), Message::user("only one trailing group")];
+        assert!(truncate_head_for_ptl_retry(&minimal, 1, None, true).is_none());
+    }
+
+    #[test]
+    fn dehydrate_tail_group_shrinks_300kb_read_output_into_budget_and_spills() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let huge_read = "line_payload_".repeat(25_000);
+        assert!(huge_read.len() > 300_000);
+
+        let messages = vec![
+            Message::user("[Compaction Summary]\n## Current Goal\nInspect huge file"),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolCall {
+                    id: "call_huge_read".into(),
+                    name: "read".into(),
+                    arguments: serde_json::json!({ "path": "src/huge.rs" }),
+                }],
+            },
+            Message::tool_result("call_huge_read", huge_read.clone(), false),
+        ];
+
+        let (dehydrated, count) =
+            dehydrate_tail_group_for_ptl(&messages, 2_000, Some(dir.path()), "turn_l3")
+                .expect("L3 should dehydrate 300KB read");
+        assert_eq!(count, 1);
+        assert!(estimate_messages_tokens(&dehydrated) <= 2_000);
+        assert_eq!(validate_tool_call_closure(&dehydrated), Ok(()));
+        let ContentBlock::ToolResult { content, .. } = &dehydrated[2].content[0] else {
+            panic!("expected ToolResult");
+        };
+        assert!(content.contains("[Full output saved to "));
+        assert!(content.contains("call_huge_read.txt"));
+
+        // Without spill dir
+        let (dehydrated_no_dir, count_no_dir) =
+            dehydrate_tail_group_for_ptl(&messages, 2_000, None, "turn_l3")
+                .expect("L3 without spill dir");
+        assert_eq!(count_no_dir, 1);
+        assert!(estimate_messages_tokens(&dehydrated_no_dir) <= 2_000);
+        assert_eq!(validate_tool_call_closure(&dehydrated_no_dir), Ok(()));
+
+        // Preserves existing pointer without overwriting file on disk
+        let existing_file = dir.path().join("existing.txt");
+        std::fs::write(&existing_file, "original full content").expect("write existing");
+        let already_spilled = vec![
+            messages[0].clone(),
+            messages[1].clone(),
+            Message::tool_result(
+                "call_huge_read",
+                format!(
+                    "{}\n\n[Full output saved to {}, use read/grep to inspect]",
+                    "z".repeat(40_000),
+                    existing_file.display()
+                ),
+                false,
+            ),
+        ];
+        let (re_dehydrated, _) =
+            dehydrate_tail_group_for_ptl(&already_spilled, 2_000, Some(dir.path()), "turn_l3")
+                .expect("L3 with existing pointer");
+        assert_eq!(
+            std::fs::read_to_string(&existing_file).expect("read existing"),
+            "original full content"
+        );
+        let ContentBlock::ToolResult {
+            content: ptr_content,
+            ..
+        } = &re_dehydrated[2].content[0]
+        else {
+            panic!("expected ToolResult");
+        };
+        assert!(ptr_content.contains(&existing_file.display().to_string()));
     }
 }
