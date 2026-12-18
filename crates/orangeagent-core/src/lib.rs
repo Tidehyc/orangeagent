@@ -17,6 +17,7 @@ pub use loop_runner::{
     AgentLoop, CompactionRequest, CompactionRequestMode, CompactionTrigger, ContextGovernance,
     ForkParentSnapshot, ForkSnapshotHandle, LoopConfig, SteerQueue,
 };
+pub use orangeagent_context::{ConstraintStatus, StickyConstraint};
 pub use outcome::TurnOutcome;
 pub use recovery::{RecoveryConfig, RecoveryState, TransientDecision, parse_tool_arguments};
 pub use streaming_executor::StreamingToolExecutor;

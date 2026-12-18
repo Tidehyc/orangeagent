@@ -34,12 +34,17 @@ impl Tool for CompactTool {
             "properties": {
                 "mode": {
                     "type": "string",
-                    "enum": ["full", "micro"],
-                    "description": "Compaction mode: 'full' (default) summarizes older history; 'micro' performs zero-LLM masking of stale tool outputs."
+                    "enum": ["full", "micro", "prune"],
+                    "description": "Compaction mode: 'full' (default) summarizes older history; 'micro' performs zero-LLM masking of stale tool outputs; 'prune' folds specific tool_call_id results in place."
                 },
                 "reason": {
                     "type": "string",
-                    "description": "Optional brief focus or reason describing what decisions, constraints, or file paths should be emphasized."
+                    "description": "Optional brief focus or reason describing what decisions, constraints, or file paths should be emphasized (or why pruned results are superseded)."
+                },
+                "prune_call_ids": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Required when mode is 'prune': tool_call_id values whose ToolResult bodies should be folded in place."
                 }
             },
             "additionalProperties": false
@@ -63,9 +68,10 @@ impl Tool for CompactTool {
             None | Some(Value::Null) => CompactionRequestMode::Full,
             Some(Value::String(s)) if s == "full" => CompactionRequestMode::Full,
             Some(Value::String(s)) if s == "micro" => CompactionRequestMode::Micro,
+            Some(Value::String(s)) if s == "prune" => CompactionRequestMode::Prune,
             Some(other) => {
                 return ToolOutput::error(format!(
-                    "invalid `mode` for `compact`: expected \"full\" or \"micro\", got {other}"
+                    "invalid `mode` for `compact`: expected \"full\", \"micro\", or \"prune\", got {other}"
                 ));
             }
         };
@@ -83,20 +89,71 @@ impl Tool for CompactTool {
             }
         };
 
+        let has_prune_field = obj
+            .and_then(|m| m.get("prune_call_ids"))
+            .is_some_and(|v| !v.is_null());
+        let prune_call_ids = match obj.and_then(|m| m.get("prune_call_ids")) {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => {
+                let mut ids = Vec::with_capacity(items.len());
+                let mut seen = std::collections::HashSet::with_capacity(items.len());
+                for item in items {
+                    let Some(s) = item.as_str() else {
+                        return ToolOutput::error(
+                            "invalid `prune_call_ids` for `compact`: expected array of strings",
+                        );
+                    };
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        return ToolOutput::error(
+                            "invalid `prune_call_ids` for `compact`: entries must be non-empty strings",
+                        );
+                    }
+                    if seen.insert(trimmed.to_owned()) {
+                        ids.push(trimmed.to_owned());
+                    }
+                }
+                ids
+            }
+            Some(other) => {
+                return ToolOutput::error(format!(
+                    "invalid `prune_call_ids` for `compact`: expected array of strings, got {other}"
+                ));
+            }
+        };
+
+        if mode == CompactionRequestMode::Prune && prune_call_ids.is_empty() {
+            return ToolOutput::error(
+                "`prune_call_ids` must be a non-empty array when `mode` is \"prune\"",
+            );
+        }
+        if mode != CompactionRequestMode::Prune && has_prune_field {
+            return ToolOutput::error("`prune_call_ids` is only valid when `mode` is \"prune\"");
+        }
+
         let mode_label = match mode {
             CompactionRequestMode::Full => "full",
             CompactionRequestMode::Micro => "micro",
+            CompactionRequestMode::Prune => "prune",
         };
+        let prune_count = prune_call_ids.len();
         self.trigger.request(CompactionRequest {
             mode,
             reason: reason.clone(),
+            prune_call_ids,
         });
 
-        match reason {
-            Some(r) => ToolOutput::ok(format!(
+        match (mode, reason) {
+            (CompactionRequestMode::Prune, Some(r)) => ToolOutput::ok(format!(
+                "Context compaction ({mode_label}, {prune_count} call_id(s)) scheduled before the next model turn (reason: {r})."
+            )),
+            (CompactionRequestMode::Prune, None) => ToolOutput::ok(format!(
+                "Context compaction ({mode_label}, {prune_count} call_id(s)) scheduled before the next model turn."
+            )),
+            (_, Some(r)) => ToolOutput::ok(format!(
                 "Context compaction ({mode_label}) scheduled before the next model turn (focus: {r})."
             )),
-            None => ToolOutput::ok(format!(
+            (_, None) => ToolOutput::ok(format!(
                 "Context compaction ({mode_label}) scheduled before the next model turn."
             )),
         }
@@ -148,6 +205,7 @@ mod tests {
             Some(CompactionRequest {
                 mode: CompactionRequestMode::Full,
                 reason: Some("phase 1 done, retain auth.rs constraints".into()),
+                prune_call_ids: Vec::new(),
             })
         );
 
@@ -159,6 +217,41 @@ mod tests {
             Some(CompactionRequest {
                 mode: CompactionRequestMode::Micro,
                 reason: None,
+                prune_call_ids: Vec::new(),
+            })
+        );
+
+        let prune_missing_ids = tool.execute(json!({ "mode": "prune" }), &test_ctx()).await;
+        assert!(prune_missing_ids.is_error);
+        assert!(!trigger.is_pending());
+
+        let prune_on_full = tool
+            .execute(
+                json!({ "mode": "full", "prune_call_ids": ["call_1"] }),
+                &test_ctx(),
+            )
+            .await;
+        assert!(prune_on_full.is_error);
+        assert!(!trigger.is_pending());
+
+        let prune_ok = tool
+            .execute(
+                json!({
+                    "mode": "prune",
+                    "prune_call_ids": ["call_1", "call_2"],
+                    "reason": "superseded search"
+                }),
+                &test_ctx(),
+            )
+            .await;
+        assert!(!prune_ok.is_error);
+        assert!(prune_ok.content.contains("prune"));
+        assert_eq!(
+            trigger.take(),
+            Some(CompactionRequest {
+                mode: CompactionRequestMode::Prune,
+                reason: Some("superseded search".into()),
+                prune_call_ids: vec!["call_1".into(), "call_2".into()],
             })
         );
     }

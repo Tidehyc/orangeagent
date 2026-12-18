@@ -13,7 +13,7 @@ use orangeagent_ai::{
 };
 use orangeagent_context::{
     CompactionConfig, CompactionRecord, CompactionSummarizer, ContextAssembler, ContextError,
-    DEFAULT_OUTPUT_RESERVE_TOKENS, PrefixCheck, SpillConfig, TurnToolOutputItem,
+    DEFAULT_OUTPUT_RESERVE_TOKENS, PrefixCheck, SpillConfig, SummarizeOptions, TurnToolOutputItem,
     dehydrate_tail_group_for_ptl, estimate_messages_tokens, estimate_system_tokens,
     estimate_tools_tokens, truncate_head_for_ptl_retry,
 };
@@ -136,6 +136,8 @@ pub enum CompactionRequestMode {
     Full,
     /// Zero-LLM observation masking of stale `ToolResult` payloads.
     Micro,
+    /// Selective DCP pruning of specific `tool_call_id` results in place.
+    Prune,
 }
 
 /// Pending compaction request scheduled by a tool call and consumed before the next model turn.
@@ -143,6 +145,7 @@ pub enum CompactionRequestMode {
 pub struct CompactionRequest {
     pub mode: CompactionRequestMode,
     pub reason: Option<String>,
+    pub prune_call_ids: Vec<String>,
 }
 
 /// Snapshot of the parent [`AgentLoop`] state captured at each LLM request for Fork-mode
@@ -485,6 +488,27 @@ impl ContextGovernance {
         Some(record)
     }
 
+    async fn prune_call_ids_now(
+        &self,
+        system: Option<&str>,
+        tools: &[ToolDefinition],
+        messages: &mut Vec<Message>,
+        call_ids: &[String],
+        reason: Option<&str>,
+        events: Option<&EventSink>,
+    ) -> Option<CompactionRecord> {
+        let mut guard = self.assembler.lock().await;
+        let assembled = guard
+            .prune_call_ids_now(system, tools, messages, call_ids, reason)
+            .ok()?;
+        drop(guard);
+        self.emit_prefix_drift_if_needed(&assembled.prefix_check, events);
+        let record = assembled.compaction_record?;
+        *messages = assembled.messages;
+        self.notify_compaction();
+        Some(record)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn maybe_compact(
         &self,
@@ -496,15 +520,44 @@ impl ContextGovernance {
         cancel: CancellationToken,
         events: Option<&EventSink>,
     ) -> Option<CompactionRecord> {
+        self.maybe_compact_with_options(
+            system,
+            tools,
+            messages,
+            last_input_tokens,
+            force_compact,
+            None,
+            cancel,
+            events,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn maybe_compact_with_options(
+        &self,
+        system: Option<&str>,
+        tools: &[ToolDefinition],
+        messages: &mut Vec<Message>,
+        last_input_tokens: Option<u64>,
+        force_compact: bool,
+        focus_reason: Option<&str>,
+        cancel: CancellationToken,
+        events: Option<&EventSink>,
+    ) -> Option<CompactionRecord> {
+        let options = SummarizeOptions {
+            focus_reason: focus_reason.map(str::to_owned),
+        };
         let mut guard = self.assembler.lock().await;
         let assembled = guard
-            .assemble(
+            .assemble_with_options(
                 system,
                 tools,
                 messages,
                 last_input_tokens,
                 force_compact,
                 self.summarizer.as_ref(),
+                &options,
                 cancel,
             )
             .await
@@ -1351,26 +1404,60 @@ impl AgentLoop {
         }
         let last_input = (total_usage.input_tokens > 0).then_some(total_usage.input_tokens);
         let requested = gov.take_requested_compaction();
-        let compacted = if let Some(CompactionRequest {
-            mode: CompactionRequestMode::Micro,
-            ..
-        }) = requested
-        {
-            gov.micro_compact_now(self.config.system.as_deref(), tools, messages, events)
+        let compacted = match requested {
+            Some(CompactionRequest {
+                mode: CompactionRequestMode::Micro,
+                ..
+            }) => {
+                gov.micro_compact_now(self.config.system.as_deref(), tools, messages, events)
+                    .await
+            }
+            Some(CompactionRequest {
+                mode: CompactionRequestMode::Prune,
+                reason,
+                prune_call_ids,
+            }) => {
+                gov.prune_call_ids_now(
+                    self.config.system.as_deref(),
+                    tools,
+                    messages,
+                    &prune_call_ids,
+                    reason.as_deref(),
+                    events,
+                )
                 .await
-        } else {
-            let force_compaction =
-                requested.is_some() || self.config.force_compaction_at_iter == Some(iterations);
-            gov.maybe_compact(
-                self.config.system.as_deref(),
-                tools,
-                messages,
-                last_input,
-                force_compaction,
-                cancel.clone(),
-                events,
-            )
-            .await
+            }
+            Some(CompactionRequest {
+                mode: CompactionRequestMode::Full,
+                reason,
+                ..
+            }) => {
+                gov.maybe_compact_with_options(
+                    self.config.system.as_deref(),
+                    tools,
+                    messages,
+                    last_input,
+                    true,
+                    reason.as_deref(),
+                    cancel.clone(),
+                    events,
+                )
+                .await
+            }
+            None => {
+                let force_compaction = self.config.force_compaction_at_iter == Some(iterations);
+                gov.maybe_compact_with_options(
+                    self.config.system.as_deref(),
+                    tools,
+                    messages,
+                    last_input,
+                    force_compaction,
+                    None,
+                    cancel.clone(),
+                    events,
+                )
+                .await
+            }
         };
         if let Some(record) = compacted {
             emit(
@@ -4424,6 +4511,7 @@ mod tests {
                 self.trigger.request(CompactionRequest {
                     mode: CompactionRequestMode::Full,
                     reason: Some("phase 1 complete".into()),
+                    prune_call_ids: Vec::new(),
                 });
                 ToolOutput::ok("Compaction scheduled.")
             }
@@ -5985,5 +6073,253 @@ mod tests {
         let last_req = recorded.last().expect("fallback request");
         assert_eq!(last_req.model, "small-fallback");
         assert!(last_req.max_tokens.is_some_and(|m| m <= 2_048));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn step43_compact_prune_mode_and_focus_reason_wire_through_loop() {
+        use orangeagent_context::{CompactionSummary, SummarizeOptions};
+
+        struct RecordingSummarizer {
+            reasons: Mutex<Vec<Option<String>>>,
+            seen_prefixes: Mutex<Vec<Vec<Message>>>,
+        }
+
+        #[async_trait]
+        impl CompactionSummarizer for RecordingSummarizer {
+            async fn summarize(
+                &self,
+                _prefix_messages: &[Message],
+                _cancel: CancellationToken,
+            ) -> Result<CompactionSummary, ContextError> {
+                Ok(CompactionSummary {
+                    goal: "Default".into(),
+                    ..CompactionSummary::default()
+                })
+            }
+
+            async fn summarize_with_options(
+                &self,
+                prefix_messages: &[Message],
+                options: &SummarizeOptions,
+                _cancel: CancellationToken,
+            ) -> Result<CompactionSummary, ContextError> {
+                self.reasons
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(options.focus_reason.clone());
+                self.seen_prefixes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(prefix_messages.to_vec());
+                Ok(CompactionSummary {
+                    goal: "Focused full summary".into(),
+                    ..CompactionSummary::default()
+                })
+            }
+        }
+
+        struct TriggerPruneThenFullTool {
+            trigger: CompactionTrigger,
+            calls: Mutex<usize>,
+        }
+
+        #[async_trait]
+        impl Tool for TriggerPruneThenFullTool {
+            fn name(&self) -> &'static str {
+                "compact"
+            }
+
+            fn description(&self) -> &'static str {
+                "Compact"
+            }
+
+            fn parameters_schema(&self) -> Value {
+                json!({ "type": "object" })
+            }
+
+            async fn execute(&self, _args: Value, _ctx: &ToolContext) -> ToolOutput {
+                let mut n = self
+                    .calls
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *n += 1;
+                if *n == 1 {
+                    self.trigger.request(CompactionRequest {
+                        mode: CompactionRequestMode::Prune,
+                        reason: Some("old search".into()),
+                        prune_call_ids: vec!["c_old".into()],
+                    });
+                } else {
+                    self.trigger.request(CompactionRequest {
+                        mode: CompactionRequestMode::Full,
+                        reason: Some("keep JWT expiry".into()),
+                        prune_call_ids: Vec::new(),
+                    });
+                }
+                ToolOutput::ok("scheduled")
+            }
+        }
+
+        let provider: Arc<dyn LlmProvider> = Arc::new(VcrProvider::from_interactions(
+            ProviderFamily::OpenAiChat,
+            vec![
+                VcrInteraction {
+                    request_hash: "ignored".into(),
+                    model: "gpt-4o".into(),
+                    initial_error: None,
+                    items: vec![
+                        VcrItem::Event {
+                            event: StreamEvent::ToolCallStart {
+                                index: 0,
+                                id: "tc_p".into(),
+                                name: "compact".into(),
+                            },
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::ToolCallArgsDelta {
+                                index: 0,
+                                json_fragment: "{}".into(),
+                            },
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::Done {
+                                reason: FinishReason::ToolCalls,
+                            },
+                        },
+                    ],
+                },
+                VcrInteraction {
+                    request_hash: "ignored".into(),
+                    model: "gpt-4o".into(),
+                    initial_error: None,
+                    items: vec![
+                        VcrItem::Event {
+                            event: StreamEvent::ToolCallStart {
+                                index: 0,
+                                id: "tc_f".into(),
+                                name: "compact".into(),
+                            },
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::ToolCallArgsDelta {
+                                index: 0,
+                                json_fragment: "{}".into(),
+                            },
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::Done {
+                                reason: FinishReason::ToolCalls,
+                            },
+                        },
+                    ],
+                },
+                VcrInteraction {
+                    request_hash: "ignored".into(),
+                    model: "gpt-4o".into(),
+                    initial_error: None,
+                    items: vec![
+                        VcrItem::Event {
+                            event: StreamEvent::TextDelta {
+                                text: "All done.".into(),
+                            },
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::Done {
+                                reason: FinishReason::Stop,
+                            },
+                        },
+                    ],
+                },
+            ],
+            false,
+        ));
+
+        let summarizer = Arc::new(RecordingSummarizer {
+            reasons: Mutex::new(Vec::new()),
+            seen_prefixes: Mutex::new(Vec::new()),
+        });
+        let gov = ContextGovernance::new(
+            CompactionConfig {
+                context_window: 200_000,
+                watermark_ratio: 0.75,
+                protected_tail_ratio: 0.05,
+                min_protected_groups: 1,
+            },
+            SpillConfig::default(),
+            Arc::clone(&summarizer) as Arc<dyn CompactionSummarizer>,
+            None,
+        );
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(TriggerPruneThenFullTool {
+            trigger: gov.compaction_trigger(),
+            calls: Mutex::new(0),
+        }));
+
+        let agent = AgentLoop::new(
+            provider,
+            registry,
+            CompositeHook::new(),
+            LoopConfig::new("gpt-4o"),
+        )
+        .with_context_governance(gov);
+
+        let mut messages = vec![
+            Message::user("start"),
+            Message {
+                role: orangeagent_ai::Role::Assistant,
+                content: vec![ContentBlock::ToolCall {
+                    id: "c_old".into(),
+                    name: "grep".into(),
+                    arguments: json!({ "pattern": "foo" }),
+                }],
+            },
+            Message::tool_result("c_old", "verbose ".repeat(60), false),
+            Message::user("next"),
+        ];
+
+        let outcome = agent
+            .run_turn(
+                "turn_step43",
+                &mut messages,
+                &SteerQueue::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert!(matches!(
+            outcome,
+            TurnOutcome::Completed { ref final_text, .. } if final_text == "All done."
+        ));
+        assert_eq!(
+            orangeagent_context::validate_tool_call_closure(&messages),
+            Ok(())
+        );
+        let reasons = summarizer
+            .reasons
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(reasons.as_slice(), &[Some("keep JWT expiry".to_string())]);
+        let seen = summarizer
+            .seen_prefixes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(seen.len(), 1);
+        let pruned_c_old = seen[0]
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .find_map(|b| match b {
+                ContentBlock::ToolResult {
+                    tool_call_id,
+                    content,
+                    ..
+                } if tool_call_id == "c_old" => Some(content.as_str()),
+                _ => None,
+            })
+            .expect("c_old ToolResult should be present in prefix");
+        assert!(pruned_c_old.starts_with("[Pruned by compact(prune): old search"));
+        assert!(!pruned_c_old.contains("verbose verbose"));
     }
 }

@@ -13,13 +13,17 @@ pub mod tokens;
 pub use assembler::{AssembledContext, ContextAssembler};
 pub use compaction::{
     ClosureViolation, CompactionConfig, CompactionOutcome, CompactionRecord, CompactionSummarizer,
-    CompactionSummary, DEFAULT_CACHE_EXPIRY_SECS, DEFAULT_PROTECTED_TAIL_RATIO,
-    DEFAULT_WATERMARK_RATIO, DeterministicFallbackSummarizer, LlmCompactionSummarizer,
-    MAX_CONSECUTIVE_COMPACTION_FAILURES, ResilientCompactionSummarizer, compact_if_needed,
+    CompactionSummary, ConstraintStatus, DEFAULT_CACHE_EXPIRY_SECS, DEFAULT_PROTECTED_TAIL_RATIO,
+    DEFAULT_WATERMARK_RATIO, DeterministicFallbackSummarizer, FrozenSpanSummary,
+    LlmCompactionSummarizer, MAX_CONSECUTIVE_COMPACTION_FAILURES, MAX_FROZEN_SPANS,
+    ResilientCompactionSummarizer, STICKY_LEDGER_HEADING, StickyConstraint, StickyConstraintLedger,
+    SummarizeOptions, compact_if_needed, compact_if_needed_with_options,
     compact_if_needed_with_reserve, dehydrate_tail_group_for_ptl, find_atomic_split_index,
     is_compaction_summary_message, merge_deterministic_compaction_artifacts,
     merge_deterministic_modified_files, micro_compact_if_cache_expired, micro_compact_messages,
-    partition_atomic_groups, truncate_head_for_ptl_retry, validate_tool_call_closure,
+    parse_compaction_prefix, partition_atomic_groups, prune_tool_results_by_call_ids,
+    render_compaction_prefix, render_frozen_span, truncate_head_for_ptl_retry,
+    validate_tool_call_closure,
 };
 pub use error::ContextError;
 pub use prefix::{

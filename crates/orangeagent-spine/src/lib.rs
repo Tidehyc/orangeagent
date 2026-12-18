@@ -26,7 +26,7 @@ pub use memory_search::MemorySearchTool;
 pub use pools::{OriginPools, PoolConfig, PoolStats};
 pub use scheduler::{SchedulerConfig, ShutdownReport, SpineScheduler};
 pub use session::jsonl::{
-    EntryKind, JsonlSessionStore, LoadReport, SessionEntry, SessionStoreError,
+    CompactionSpanMeta, EntryKind, JsonlSessionStore, LoadReport, SessionEntry, SessionStoreError,
 };
 pub use session::sqlite::{
     MemorySearchHit, RebuildReport, SessionRecord, SqliteIndexError, SqliteSessionIndex,

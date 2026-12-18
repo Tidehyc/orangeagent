@@ -7,8 +7,9 @@ use tokio_util::sync::CancellationToken;
 use crate::ContextError;
 use crate::compaction::{
     CompactionConfig, CompactionOutcome, CompactionRecord, CompactionSummarizer, CompactionSummary,
-    DEFAULT_CACHE_EXPIRY_SECS, MAX_CONSECUTIVE_COMPACTION_FAILURES, compact_if_needed_with_reserve,
-    micro_compact_if_cache_expired, micro_compact_messages, validate_tool_call_closure,
+    DEFAULT_CACHE_EXPIRY_SECS, MAX_CONSECUTIVE_COMPACTION_FAILURES, SummarizeOptions,
+    compact_if_needed_with_options, micro_compact_if_cache_expired, micro_compact_messages,
+    prune_tool_results_by_call_ids, validate_tool_call_closure,
 };
 use crate::prefix::{PrefixCheck, PrefixGuard};
 use crate::spill::{
@@ -182,6 +183,47 @@ impl ContextAssembler {
         })
     }
 
+    /// Execute selective DCP pruning immediately (used by `compact(mode="prune")`).
+    pub fn prune_call_ids_now(
+        &mut self,
+        system: Option<&str>,
+        tools: &[ToolDefinition],
+        messages: &[Message],
+        call_ids: &[String],
+        reason: Option<&str>,
+    ) -> Result<AssembledContext, ContextError> {
+        let prefix_check = self.prefix_guard.verify(system, tools);
+        let prefix_tokens = estimate_request_tokens(system, tools, &[]);
+        if let Some((pruned, pruned_count)) =
+            prune_tool_results_by_call_ids(messages, call_ids, reason)
+        {
+            let tokens_before = prefix_tokens.saturating_add(estimate_messages_tokens(messages));
+            let tokens_after = prefix_tokens.saturating_add(estimate_messages_tokens(&pruned));
+            return Ok(AssembledContext {
+                messages: pruned,
+                prefix_check,
+                compaction_record: Some(CompactionRecord {
+                    summary: CompactionSummary {
+                        goal: "Selective DCP prune via compact(mode=prune)".to_owned(),
+                        ..Default::default()
+                    },
+                    compacted_message_count: pruned_count,
+                    kept_message_count: messages.len(),
+                    tokens_before,
+                    tokens_after,
+                }),
+                estimated_tokens: tokens_after,
+            });
+        }
+        let estimated_tokens = prefix_tokens.saturating_add(estimate_messages_tokens(messages));
+        Ok(AssembledContext {
+            messages: messages.to_vec(),
+            prefix_check,
+            compaction_record: None,
+            estimated_tokens,
+        })
+    }
+
     /// Defense Layers 2 & 3: verify static prefix stability and run atomic compaction
     /// only when history reaches the high watermark (or `force_compact == true`).
     #[allow(clippy::too_many_arguments)]
@@ -195,13 +237,40 @@ impl ContextAssembler {
         summarizer: &dyn CompactionSummarizer,
         cancel: CancellationToken,
     ) -> Result<AssembledContext, ContextError> {
-        self.assemble_with_now(
+        self.assemble_with_options(
             system,
             tools,
             messages,
             last_known_input_tokens,
             force_compact,
             summarizer,
+            &SummarizeOptions::default(),
+            cancel,
+        )
+        .await
+    }
+
+    /// Same as [`ContextAssembler::assemble`] with explicit [`SummarizeOptions`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn assemble_with_options(
+        &mut self,
+        system: Option<&str>,
+        tools: &[ToolDefinition],
+        messages: &[Message],
+        last_known_input_tokens: Option<u64>,
+        force_compact: bool,
+        summarizer: &dyn CompactionSummarizer,
+        options: &SummarizeOptions,
+        cancel: CancellationToken,
+    ) -> Result<AssembledContext, ContextError> {
+        self.assemble_with_now_and_options(
+            system,
+            tools,
+            messages,
+            last_known_input_tokens,
+            force_compact,
+            summarizer,
+            options,
             cancel,
             Instant::now(),
         )
@@ -261,6 +330,34 @@ impl ContextAssembler {
         cancel: CancellationToken,
         now: Instant,
     ) -> Result<AssembledContext, ContextError> {
+        self.assemble_with_now_and_options(
+            system,
+            tools,
+            messages,
+            last_known_input_tokens,
+            force_compact,
+            summarizer,
+            &SummarizeOptions::default(),
+            cancel,
+            now,
+        )
+        .await
+    }
+
+    /// Same as [`ContextAssembler::assemble_with_now`] with explicit [`SummarizeOptions`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn assemble_with_now_and_options(
+        &mut self,
+        system: Option<&str>,
+        tools: &[ToolDefinition],
+        messages: &[Message],
+        last_known_input_tokens: Option<u64>,
+        force_compact: bool,
+        summarizer: &dyn CompactionSummarizer,
+        options: &SummarizeOptions,
+        cancel: CancellationToken,
+        now: Instant,
+    ) -> Result<AssembledContext, ContextError> {
         let prefix_check = self.prefix_guard.verify(system, tools);
         let prefix_tokens = estimate_request_tokens(system, tools, &[]);
 
@@ -300,7 +397,7 @@ impl ContextAssembler {
             });
         }
 
-        match compact_if_needed_with_reserve(
+        match compact_if_needed_with_options(
             input_slice,
             prefix_tokens,
             last_known_input_tokens,
@@ -309,6 +406,7 @@ impl ContextAssembler {
             summarizer,
             cancel,
             self.output_reserve,
+            options,
         )
         .await
         {

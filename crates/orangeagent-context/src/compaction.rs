@@ -31,6 +31,10 @@ pub const DEFAULT_PROTECTED_TAIL_RATIO: f64 = 0.20;
 pub const DEFAULT_CACHE_EXPIRY_SECS: u64 = 60 * 60;
 /// Maximum consecutive compaction failures before opening the auto-compaction circuit breaker.
 pub const MAX_CONSECUTIVE_COMPACTION_FAILURES: usize = 3;
+/// Maximum number of frozen Tier-1/Tier-2 spans retained before rolling up the oldest 2.
+pub const MAX_FROZEN_SPANS: usize = 4;
+/// Markdown heading anchoring the immutable sticky hard-constraints ledger.
+pub const STICKY_LEDGER_HEADING: &str = "## Active Hard Constraints (Immutable Ledger)";
 
 const COMPACTOR_SYSTEM_PROMPT: &str =
     "You compress coding agent transcripts accurately without inventing file paths.";
@@ -139,11 +143,17 @@ impl CompactionSummary {
             out.push_str("## Recovered Recent Read Snippets\n");
             for snippet in &self.recovered_snippets {
                 if let Some((header, body)) = snippet.split_once('\n') {
+                    let body_trimmed = body.trim_end();
+                    let fence = fence_for_body(body_trimmed);
                     out.push_str("- ");
                     out.push_str(header);
-                    out.push_str("\n```text\n");
-                    out.push_str(body.trim_end());
-                    out.push_str("\n```\n");
+                    out.push('\n');
+                    out.push_str(&fence);
+                    out.push_str("text\n");
+                    out.push_str(body_trimmed);
+                    out.push('\n');
+                    out.push_str(&fence);
+                    out.push('\n');
                 } else {
                     out.push_str("- ");
                     out.push_str(snippet);
@@ -293,6 +303,463 @@ pub fn find_atomic_split_index(
     }
 }
 
+/// Optional guidance passed to [`CompactionSummarizer::summarize_with_options`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SummarizeOptions {
+    pub focus_reason: Option<String>,
+}
+
+/// Lifecycle state of an item in [`StickyConstraintLedger`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ConstraintStatus {
+    Active,
+    Superseded { by_id: String, reason: String },
+}
+
+/// Single immutable hard constraint tracked across multi-round compactions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StickyConstraint {
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    pub source_turn: usize,
+    pub status: ConstraintStatus,
+}
+
+/// Append-and-supersede ledger preventing multi-round summarization decay of hard constraints.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StickyConstraintLedger {
+    #[serde(default)]
+    pub items: Vec<StickyConstraint>,
+}
+
+impl StickyConstraintLedger {
+    fn next_id(&self) -> String {
+        let max_num = self
+            .items
+            .iter()
+            .filter_map(|it| it.id.strip_prefix('c')?.parse::<usize>().ok())
+            .max()
+            .unwrap_or(0);
+        format!("c{}", max_num + 1)
+    }
+
+    /// Append new non-empty constraints as [`ConstraintStatus::Active`], deduplicating
+    /// case-insensitively against currently active items without altering existing entries.
+    pub fn merge_active(&mut self, texts: &[String], source_turn: usize) -> usize {
+        let mut active_norm: HashSet<String> = self
+            .items
+            .iter()
+            .filter(|it| matches!(it.status, ConstraintStatus::Active))
+            .map(|it| it.text.trim().to_ascii_lowercase())
+            .collect();
+        let mut added = 0usize;
+        for raw in texts {
+            let trimmed = raw
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if trimmed.is_empty() {
+                continue;
+            }
+            let norm = trimmed.to_ascii_lowercase();
+            if active_norm.insert(norm) {
+                let id = self.next_id();
+                self.items.push(StickyConstraint {
+                    id,
+                    text: trimmed,
+                    source_turn,
+                    status: ConstraintStatus::Active,
+                });
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// Explicitly mark an existing [`ConstraintStatus::Active`] constraint as superseded.
+    pub fn supersede(
+        &mut self,
+        target_id: &str,
+        by_id: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> bool {
+        if let Some(item) = self
+            .items
+            .iter_mut()
+            .find(|it| it.id == target_id && matches!(it.status, ConstraintStatus::Active))
+        {
+            item.status = ConstraintStatus::Superseded {
+                by_id: by_id.into(),
+                reason: reason.into(),
+            };
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn active_items(&self) -> Vec<&StickyConstraint> {
+        self.items
+            .iter()
+            .filter(|it| matches!(it.status, ConstraintStatus::Active))
+            .collect()
+    }
+
+    pub fn active_texts(&self) -> Vec<String> {
+        self.active_items()
+            .into_iter()
+            .map(|it| it.text.clone())
+            .collect()
+    }
+
+    pub fn render_markdown(&self) -> String {
+        let active = self.active_items();
+        if active.is_empty() {
+            return String::new();
+        }
+        let mut out = format!("{STICKY_LEDGER_HEADING}\n");
+        for item in active {
+            let _ = writeln!(out, "- [{}] {}", item.id, item.text.trim());
+        }
+        out.trim_end().to_string()
+    }
+}
+
+/// Frozen summary segment covering a contiguous prefix span (`tier = 1` raw, `tier = 2` rollup).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrozenSpanSummary {
+    pub span_id: String,
+    pub tier: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covered_from_entry_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covered_to_entry_id: Option<String>,
+    pub label: String,
+    pub summary: CompactionSummary,
+    pub tokens_before: u64,
+    pub created_at_ms: u64,
+}
+
+/// Render a single frozen span with its deterministic boundary marker.
+pub fn render_frozen_span(span: &FrozenSpanSummary) -> String {
+    let from = span.covered_from_entry_id.as_deref().unwrap_or("-");
+    let to = span.covered_to_entry_id.as_deref().unwrap_or("-");
+    format!(
+        "<!-- orangeagent:span id={} tier={} entries={}..{} tokens_before={} created_at_ms={} -->\n{}",
+        span.span_id,
+        span.tier,
+        from,
+        to,
+        span.tokens_before,
+        span.created_at_ms,
+        span.summary.render_markdown()
+    )
+}
+
+/// Render the sticky hard-constraints ledger and all frozen spans into a single leading
+/// compaction prefix block.
+pub fn render_compaction_prefix(
+    ledger: &StickyConstraintLedger,
+    spans: &[FrozenSpanSummary],
+) -> String {
+    let mut parts = Vec::new();
+    let ledger_md = ledger.render_markdown();
+    if !ledger_md.is_empty() {
+        parts.push(ledger_md);
+    }
+    for span in spans {
+        parts.push(render_frozen_span(span));
+    }
+    parts.join("\n\n")
+}
+
+fn strip_compaction_summary_wrapper(text: &str) -> &str {
+    let trimmed = text.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("<compaction_summary>")
+        .and_then(|s| s.strip_suffix("</compaction_summary>"))
+    {
+        inner.trim()
+    } else {
+        trimmed
+    }
+}
+
+fn backtick_run_len(trimmed: &str) -> usize {
+    trimmed.bytes().take_while(|&b| b == b'`').count()
+}
+
+fn fence_for_body(body: &str) -> String {
+    let mut max_run = 2usize;
+    for line in body.lines() {
+        let run = backtick_run_len(line.trim_start());
+        if run > max_run {
+            max_run = run;
+        }
+    }
+    "`".repeat(max_run + 1)
+}
+
+fn update_fence_state(trimmed: &str, fence_len: &mut Option<usize>) {
+    let run = backtick_run_len(trimmed);
+    if let Some(open_len) = *fence_len {
+        if run >= open_len && trimmed.bytes().all(|b| b == b'`') {
+            *fence_len = None;
+        }
+    } else if run >= 3 {
+        *fence_len = Some(run);
+    }
+}
+
+/// Parse a rendered compaction prefix back into `(StickyConstraintLedger, Vec<FrozenSpanSummary>)`,
+/// also accepting legacy `v4` `[Compaction Summary]` blocks as a single `span-1` entry.
+pub fn parse_compaction_prefix(
+    text: &str,
+) -> Option<(StickyConstraintLedger, Vec<FrozenSpanSummary>)> {
+    let mut ledger = StickyConstraintLedger::default();
+    let trimmed = strip_compaction_summary_wrapper(text);
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut span_markers: Vec<(usize, String, usize)> = Vec::new();
+    let mut fence_len: Option<usize> = None;
+    let mut offset = 0usize;
+    for raw_line in trimmed.split_inclusive('\n') {
+        let line_trimmed = raw_line.trim();
+        if fence_len.is_none()
+            && let Some(after_open) = line_trimmed.strip_prefix("<!-- orangeagent:span ")
+            && let Some(header) = after_open.strip_suffix("-->")
+        {
+            span_markers.push((offset, header.trim().to_string(), offset + raw_line.len()));
+        } else {
+            update_fence_state(raw_line.trim_start(), &mut fence_len);
+        }
+        offset += raw_line.len();
+    }
+
+    let ledger_slice = match span_markers.first() {
+        Some((start, _, _)) => &trimmed[..*start],
+        None if trimmed.contains(STICKY_LEDGER_HEADING) => trimmed,
+        None => "",
+    };
+    if let Some(heading_idx) = ledger_slice.find(STICKY_LEDGER_HEADING) {
+        let body = &ledger_slice[heading_idx + STICKY_LEDGER_HEADING.len()..];
+        for line in body.lines() {
+            let l = line.trim();
+            if l.starts_with("## ") || l.starts_with("<!-- ") {
+                break;
+            }
+            if let Some(item_text) = l.strip_prefix("- ") {
+                let (id_opt, text_body) = parse_ledger_line(item_text);
+                let text_clean = text_body.trim();
+                if !text_clean.is_empty() {
+                    let id = id_opt.unwrap_or_else(|| ledger.next_id());
+                    ledger.items.push(StickyConstraint {
+                        id,
+                        text: text_clean.to_string(),
+                        source_turn: 0,
+                        status: ConstraintStatus::Active,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut spans = Vec::new();
+    if !span_markers.is_empty() {
+        for (idx, (_, header, body_start)) in span_markers.iter().enumerate() {
+            let body_end = span_markers
+                .get(idx + 1)
+                .map_or(trimmed.len(), |(next_start, _, _)| *next_start);
+            let body = trimmed[*body_start..body_end].trim();
+            spans.push(parse_span_header(header, body));
+        }
+    } else if trimmed.starts_with("[Compaction Summary]") {
+        let summary = parse_compaction_summary_markdown(trimmed);
+        spans.push(FrozenSpanSummary {
+            span_id: "span-1".to_string(),
+            tier: 1,
+            covered_from_entry_id: None,
+            covered_to_entry_id: None,
+            label: truncate_inline(&summary.goal, 80),
+            summary,
+            tokens_before: 0,
+            created_at_ms: 0,
+        });
+    }
+
+    if ledger.items.is_empty() && spans.is_empty() {
+        return None;
+    }
+    Some((ledger, spans))
+}
+
+fn parse_ledger_line(raw: &str) -> (Option<String>, &str) {
+    if let Some(after_open) = raw.strip_prefix('[')
+        && let Some((id, rest)) = after_open.split_once(']')
+        && !id.trim().is_empty()
+    {
+        return (Some(id.trim().to_string()), rest.trim_start());
+    }
+    (None, raw)
+}
+
+fn parse_span_header(header: &str, body: &str) -> FrozenSpanSummary {
+    let mut span_id = "span-1".to_string();
+    let mut tier = 1u8;
+    let mut covered_from_entry_id = None;
+    let mut covered_to_entry_id = None;
+    let mut tokens_before = 0u64;
+    let mut created_at_ms = 0u64;
+
+    for token in header.split_whitespace() {
+        if let Some(val) = token.strip_prefix("id=") {
+            span_id = val.to_string();
+        } else if let Some(val) = token.strip_prefix("tier=") {
+            tier = val.parse().unwrap_or(1);
+        } else if let Some(val) = token.strip_prefix("entries=")
+            && let Some((from, to)) = val.split_once("..")
+        {
+            covered_from_entry_id = (from != "-").then(|| from.to_string());
+            covered_to_entry_id = (to != "-").then(|| to.to_string());
+        } else if let Some(val) = token.strip_prefix("tokens_before=") {
+            tokens_before = val.parse().unwrap_or(0);
+        } else if let Some(val) = token.strip_prefix("created_at_ms=") {
+            created_at_ms = val.parse().unwrap_or(0);
+        }
+    }
+
+    let summary = parse_compaction_summary_markdown(body);
+    FrozenSpanSummary {
+        span_id,
+        tier,
+        covered_from_entry_id,
+        covered_to_entry_id,
+        label: truncate_inline(&summary.goal, 80),
+        summary,
+        tokens_before,
+        created_at_ms,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_compaction_summary_markdown(body: &str) -> CompactionSummary {
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    enum Section {
+        None,
+        Goal,
+        ModifiedFiles,
+        KeyDecisions,
+        HardConstraints,
+        PendingAndErrors,
+        PendingTasks,
+        InspectedAnchors,
+        RecoveredSnippets,
+    }
+
+    let mut summary = CompactionSummary::default();
+    let mut section = Section::None;
+    let mut snippet_fence_len: Option<usize> = None;
+    let mut current_snippet: Option<(String, String)> = None;
+
+    for line in body.lines() {
+        let trimmed_start = line.trim_start();
+        let run = backtick_run_len(trimmed_start);
+        if let Some(open_len) = snippet_fence_len {
+            if run >= open_len && trimmed_start.trim_end().bytes().all(|b| b == b'`') {
+                snippet_fence_len = None;
+                if let Some((hdr, code)) = current_snippet.take() {
+                    summary
+                        .recovered_snippets
+                        .push(format!("{hdr}\n{}", code.trim_end()));
+                }
+            } else if let Some((_, ref mut code)) = current_snippet {
+                code.push_str(line);
+                code.push('\n');
+            }
+            continue;
+        }
+        if section == Section::RecoveredSnippets && current_snippet.is_some() && run >= 3 {
+            snippet_fence_len = Some(run);
+            continue;
+        }
+
+        let trimmed = line.trim();
+        if let Some(heading) = trimmed.strip_prefix("## ") {
+            if let Some((hdr, code)) = current_snippet.take() {
+                summary.recovered_snippets.push(if code.is_empty() {
+                    hdr
+                } else {
+                    format!("{hdr}\n{code}")
+                });
+            }
+            section = match heading.trim() {
+                "Current Goal" => Section::Goal,
+                "Modified Files" => Section::ModifiedFiles,
+                "Key Decisions" => Section::KeyDecisions,
+                "Hard Constraints" => Section::HardConstraints,
+                "Pending & Unresolved Errors" => Section::PendingAndErrors,
+                "Pending Tasks" => Section::PendingTasks,
+                "Inspected Files & Line Anchors (Read-Tracker Valid)" => Section::InspectedAnchors,
+                "Recovered Recent Read Snippets" => Section::RecoveredSnippets,
+                _ => Section::None,
+            };
+            continue;
+        }
+
+        if section == Section::Goal
+            && !trimmed.is_empty()
+            && !trimmed.starts_with("[Compaction Summary]")
+        {
+            if !summary.goal.is_empty() {
+                summary.goal.push('\n');
+            }
+            summary.goal.push_str(trimmed);
+            continue;
+        }
+
+        if let Some(item) = trimmed.strip_prefix("- ") {
+            let item = item.trim();
+            if item == "(none)" || item.is_empty() {
+                continue;
+            }
+            match section {
+                Section::ModifiedFiles => summary.modified_files.push(item.to_string()),
+                Section::KeyDecisions => summary.key_decisions.push(item.to_string()),
+                Section::HardConstraints => summary.hard_constraints.push(item.to_string()),
+                Section::PendingAndErrors => summary.pending_and_errors.push(item.to_string()),
+                Section::PendingTasks => summary.pending_tasks.push(item.to_string()),
+                Section::InspectedAnchors => summary.inspected_anchors.push(item.to_string()),
+                Section::RecoveredSnippets => {
+                    if let Some((hdr, code)) = current_snippet.take() {
+                        summary.recovered_snippets.push(if code.is_empty() {
+                            hdr
+                        } else {
+                            format!("{hdr}\n{code}")
+                        });
+                    }
+                    current_snippet = Some((item.to_string(), String::new()));
+                }
+                Section::None | Section::Goal => {}
+            }
+        }
+    }
+
+    if let Some((hdr, code)) = current_snippet.take() {
+        summary.recovered_snippets.push(if code.is_empty() {
+            hdr
+        } else {
+            format!("{hdr}\n{code}")
+        });
+    }
+    summary
+}
+
 /// Pluggable summarizer used to condense compacted history prefix into [`CompactionSummary`].
 #[async_trait]
 pub trait CompactionSummarizer: Send + Sync {
@@ -301,6 +768,15 @@ pub trait CompactionSummarizer: Send + Sync {
         prefix_messages: &[Message],
         cancel: CancellationToken,
     ) -> Result<CompactionSummary, ContextError>;
+
+    async fn summarize_with_options(
+        &self,
+        prefix_messages: &[Message],
+        _options: &SummarizeOptions,
+        cancel: CancellationToken,
+    ) -> Result<CompactionSummary, ContextError> {
+        self.summarize(prefix_messages, cancel).await
+    }
 }
 
 /// Zero-cost deterministic offline summarizer (useful in tests and fallback paths).
@@ -405,13 +881,35 @@ impl LlmCompactionSummarizer {
         prefix_messages: &[Message],
         cancel: CancellationToken,
     ) -> Result<(CompactionSummary, TokenUsage, bool), ContextError> {
-        self.summarize_recursive(prefix_messages, 0, cancel).await
+        self.summarize_with_telemetry_and_options(
+            prefix_messages,
+            &SummarizeOptions::default(),
+            cancel,
+        )
+        .await
+    }
+
+    /// Summarize `prefix_messages` with optional [`SummarizeOptions`] focus guidance.
+    pub async fn summarize_with_telemetry_and_options(
+        &self,
+        prefix_messages: &[Message],
+        options: &SummarizeOptions,
+        cancel: CancellationToken,
+    ) -> Result<(CompactionSummary, TokenUsage, bool), ContextError> {
+        let focus = options
+            .focus_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        self.summarize_recursive(prefix_messages, 0, focus, cancel)
+            .await
     }
 
     fn summarize_recursive<'a>(
         &'a self,
         prefix_messages: &'a [Message],
         depth: usize,
+        focus_reason: Option<&'a str>,
         cancel: CancellationToken,
     ) -> SummaryTelemetryFuture<'a> {
         Box::pin(async move {
@@ -421,14 +919,18 @@ impl LlmCompactionSummarizer {
             let transcript = render_prefix_for_summary(prefix_messages);
             let Some(window) = self.context_window else {
                 return self
-                    .invoke_summary_prompt(build_summary_prompt(&transcript), 4_096, cancel)
+                    .invoke_summary_prompt(
+                        build_summary_prompt(&transcript, focus_reason),
+                        4_096,
+                        cancel,
+                    )
                     .await;
             };
 
             let reserve = DEFAULT_OUTPUT_RESERVE_TOKENS.min(window / 4).max(1);
             let max_input = window.saturating_sub(reserve);
             let sys_tokens = estimate_text_tokens(COMPACTOR_SYSTEM_PROMPT);
-            let prompt = build_summary_prompt(&transcript);
+            let prompt = build_summary_prompt(&transcript, focus_reason);
 
             if sys_tokens.saturating_add(estimate_text_tokens(&prompt)) <= max_input {
                 let max_out = u32::try_from(reserve).unwrap_or(4_096);
@@ -438,20 +940,34 @@ impl LlmCompactionSummarizer {
             let groups = partition_atomic_groups(prefix_messages);
             if groups.len() >= 2 && depth < MAX_MAP_REDUCE_DEPTH {
                 return self
-                    .map_reduce_groups(prefix_messages, &groups, depth, max_input, reserve, cancel)
+                    .map_reduce_groups(
+                        prefix_messages,
+                        &groups,
+                        depth,
+                        max_input,
+                        reserve,
+                        focus_reason,
+                        cancel,
+                    )
                     .await;
             }
 
-            let boilerplate_tokens =
-                sys_tokens.saturating_add(estimate_text_tokens(&build_summary_prompt("")));
+            let boilerplate_tokens = sys_tokens.saturating_add(estimate_text_tokens(
+                &build_summary_prompt("", focus_reason),
+            ));
             let allowed_transcript_tokens = max_input.saturating_sub(boilerplate_tokens).max(64);
             let truncated = truncate_transcript_to_fit(&transcript, allowed_transcript_tokens);
             let max_out = u32::try_from(reserve).unwrap_or(4_096);
-            self.invoke_summary_prompt(build_summary_prompt(&truncated), max_out, cancel)
-                .await
+            self.invoke_summary_prompt(
+                build_summary_prompt(&truncated, focus_reason),
+                max_out,
+                cancel,
+            )
+            .await
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn map_reduce_groups(
         &self,
         prefix_messages: &[Message],
@@ -459,22 +975,33 @@ impl LlmCompactionSummarizer {
         depth: usize,
         max_input: u64,
         reserve: u64,
+        focus_reason: Option<&str>,
         cancel: CancellationToken,
     ) -> Result<(CompactionSummary, TokenUsage, bool), ContextError> {
         let mid = find_balanced_group_midpoint(prefix_messages, groups);
         let split_msg_idx = groups[mid].start;
         let (left_sum, left_usage, left_strict) = self
-            .summarize_recursive(&prefix_messages[..split_msg_idx], depth + 1, cancel.clone())
+            .summarize_recursive(
+                &prefix_messages[..split_msg_idx],
+                depth + 1,
+                focus_reason,
+                cancel.clone(),
+            )
             .await?;
         let (right_sum, right_usage, right_strict) = self
-            .summarize_recursive(&prefix_messages[split_msg_idx..], depth + 1, cancel.clone())
+            .summarize_recursive(
+                &prefix_messages[split_msg_idx..],
+                depth + 1,
+                focus_reason,
+                cancel.clone(),
+            )
             .await?;
 
         let mut total_usage = left_usage;
         total_usage.accumulate(&right_usage);
 
         let sys_tokens = estimate_text_tokens(COMPACTOR_SYSTEM_PROMPT);
-        let reduce_prompt = build_reduce_summary_prompt(&left_sum, &right_sum);
+        let reduce_prompt = build_reduce_summary_prompt(&left_sum, &right_sum, focus_reason);
         if sys_tokens.saturating_add(estimate_text_tokens(&reduce_prompt)) <= max_input {
             let max_out = u32::try_from(reserve).unwrap_or(4_096);
             let (reduced, reduce_usage, reduce_strict) = self
@@ -529,7 +1056,17 @@ impl LlmCompactionSummarizer {
     }
 }
 
-fn build_summary_prompt(transcript: &str) -> String {
+fn format_focus_clause(focus_reason: Option<&str>) -> String {
+    match focus_reason.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(reason) => format!(
+            "\n\nPriority focus requested by the agent (preserve these decisions, file paths, and constraints verbatim): {reason}"
+        ),
+        None => String::new(),
+    }
+}
+
+fn build_summary_prompt(transcript: &str, focus_reason: Option<&str>) -> String {
+    let focus_clause = format_focus_clause(focus_reason);
     format!(
         "Summarize the following completed conversation prefix into strict JSON with keys \
          `goal` (string), `modified_files` (string[]), `key_decisions` (string[]), \
@@ -538,16 +1075,21 @@ fn build_summary_prompt(transcript: &str) -> String {
          directory prefixes like `/workspace/...`), and include every created or edited file. \
          In `hard_constraints`, preserve verbatim exact line numbers, version numbers, \
          timeouts, port numbers, CLI flags, and negative/prohibition rules \
-         (e.g. MUST NOT / NEVER / forbidden) without paraphrasing or dropping numbers.\n\n{transcript}"
+         (e.g. MUST NOT / NEVER / forbidden) without paraphrasing or dropping numbers.{focus_clause}\n\n{transcript}"
     )
 }
 
-fn build_reduce_summary_prompt(left: &CompactionSummary, right: &CompactionSummary) -> String {
+fn build_reduce_summary_prompt(
+    left: &CompactionSummary,
+    right: &CompactionSummary,
+    focus_reason: Option<&str>,
+) -> String {
+    let focus_clause = format_focus_clause(focus_reason);
     format!(
         "Merge these two consecutive chronological conversation summaries (earlier first, later second) \
          into one strict JSON object with keys `goal`, `modified_files`, `key_decisions`, \
          `hard_constraints`, and `pending_and_errors`. Preserve all verbatim file paths and \
-         hard constraints without dropping numbers or prohibitions.\n\n\
+         hard constraints without dropping numbers or prohibitions.{focus_clause}\n\n\
          ### Earlier Segment\n{}\n\n### Later Segment\n{}",
         left.render_markdown(),
         right.render_markdown()
@@ -631,6 +1173,18 @@ impl CompactionSummarizer for LlmCompactionSummarizer {
             .await?;
         Ok(summary)
     }
+
+    async fn summarize_with_options(
+        &self,
+        prefix_messages: &[Message],
+        options: &SummarizeOptions,
+        cancel: CancellationToken,
+    ) -> Result<CompactionSummary, ContextError> {
+        let (summary, _, _) = self
+            .summarize_with_telemetry_and_options(prefix_messages, options, cancel)
+            .await?;
+        Ok(summary)
+    }
 }
 
 /// Resilient compaction summarizer that tries [`LlmCompactionSummarizer`] first and
@@ -664,19 +1218,33 @@ impl CompactionSummarizer for ResilientCompactionSummarizer {
         prefix_messages: &[Message],
         cancel: CancellationToken,
     ) -> Result<CompactionSummary, ContextError> {
+        self.summarize_with_options(prefix_messages, &SummarizeOptions::default(), cancel)
+            .await
+    }
+
+    async fn summarize_with_options(
+        &self,
+        prefix_messages: &[Message],
+        options: &SummarizeOptions,
+        cancel: CancellationToken,
+    ) -> Result<CompactionSummary, ContextError> {
         if cancel.is_cancelled() {
             return Err(ContextError::Cancelled);
         }
         match self
             .primary
-            .summarize(prefix_messages, cancel.clone())
+            .summarize_with_options(prefix_messages, options, cancel.clone())
             .await
         {
             Ok(mut summary) if !summary.goal.trim().is_empty() => {
                 merge_deterministic_compaction_artifacts(&mut summary, prefix_messages);
                 Ok(summary)
             }
-            Ok(_) | Err(_) => self.fallback.summarize(prefix_messages, cancel).await,
+            Ok(_) | Err(_) => {
+                self.fallback
+                    .summarize_with_options(prefix_messages, options, cancel)
+                    .await
+            }
         }
     }
 }
@@ -730,7 +1298,7 @@ pub async fn compact_if_needed(
 /// Compact `messages` when token usage hits `high_watermark_tokens()` or exceeds
 /// `config.context_window - output_reserve` (or when `force == true`), applying L1
 /// post-compaction shedding if the compacted output still exceeds the message budget.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub async fn compact_if_needed_with_reserve(
     messages: &[Message],
     system_and_tools_tokens: u64,
@@ -740,6 +1308,34 @@ pub async fn compact_if_needed_with_reserve(
     summarizer: &dyn CompactionSummarizer,
     cancel: CancellationToken,
     output_reserve: u64,
+) -> Result<CompactionOutcome, ContextError> {
+    compact_if_needed_with_options(
+        messages,
+        system_and_tools_tokens,
+        last_known_input_tokens,
+        force,
+        config,
+        summarizer,
+        cancel,
+        output_reserve,
+        &SummarizeOptions::default(),
+    )
+    .await
+}
+
+/// Compact `messages` with Span-based frozen prefix preservation, Tier-2 rollup,
+/// sticky hard-constraints ledger, [`SummarizeOptions`] focus guidance, and L1 shedding.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub async fn compact_if_needed_with_options(
+    messages: &[Message],
+    system_and_tools_tokens: u64,
+    last_known_input_tokens: Option<u64>,
+    force: bool,
+    config: &CompactionConfig,
+    summarizer: &dyn CompactionSummarizer,
+    cancel: CancellationToken,
+    output_reserve: u64,
+    options: &SummarizeOptions,
 ) -> Result<CompactionOutcome, ContextError> {
     let heuristic_total =
         system_and_tools_tokens.saturating_add(estimate_messages_tokens(messages));
@@ -814,12 +1410,16 @@ pub async fn compact_if_needed_with_reserve(
         return Err(ContextError::ClosureViolation(format!("{err:?}")));
     }
 
-    let mut summary = summarizer.summarize(prefix, cancel.clone()).await?;
+    let (mut ledger, mut frozen_spans, mut record_summary) =
+        summarize_prefix_with_frozen_spans(prefix, summarizer, options, cancel.clone()).await?;
     let mut compacted = Vec::with_capacity(1 + kept_tail.len());
-    compacted.push(Message::user(summary.render_markdown()));
+    compacted.push(Message::user(render_compaction_prefix(
+        &ledger,
+        &frozen_spans,
+    )));
     compacted.extend(kept_tail.iter().cloned());
 
-    shed_summary_to_fit(&mut summary, &mut compacted, message_budget);
+    shed_prefix_to_fit(&ledger, &mut frozen_spans, &mut compacted, message_budget);
 
     if estimate_messages_tokens(&compacted) > message_budget {
         let tail_budget = message_budget
@@ -835,11 +1435,15 @@ pub async fn compact_if_needed_with_reserve(
             if validate_tool_call_closure(new_tail).is_ok() {
                 prefix = new_prefix;
                 kept_tail = new_tail;
-                summary = summarizer.summarize(prefix, cancel).await?;
+                (ledger, frozen_spans, record_summary) =
+                    summarize_prefix_with_frozen_spans(prefix, summarizer, options, cancel).await?;
                 compacted = Vec::with_capacity(1 + kept_tail.len());
-                compacted.push(Message::user(summary.render_markdown()));
+                compacted.push(Message::user(render_compaction_prefix(
+                    &ledger,
+                    &frozen_spans,
+                )));
                 compacted.extend(kept_tail.iter().cloned());
-                shed_summary_to_fit(&mut summary, &mut compacted, message_budget);
+                shed_prefix_to_fit(&ledger, &mut frozen_spans, &mut compacted, message_budget);
             }
         }
     }
@@ -848,11 +1452,16 @@ pub async fn compact_if_needed_with_reserve(
         return Err(ContextError::ClosureViolation(format!("{err:?}")));
     }
 
+    if let Some(latest) = frozen_spans.last() {
+        record_summary = latest.summary.clone();
+    }
+    record_summary.hard_constraints = ledger.active_texts();
+
     let tokens_after = system_and_tools_tokens.saturating_add(estimate_messages_tokens(&compacted));
     Ok(CompactionOutcome::Compacted {
         messages: compacted,
         record: CompactionRecord {
-            summary,
+            summary: record_summary,
             compacted_message_count: prefix.len(),
             kept_message_count: kept_tail.len(),
             tokens_before: effective_tokens,
@@ -861,22 +1470,201 @@ pub async fn compact_if_needed_with_reserve(
     })
 }
 
-fn shed_summary_to_fit(
-    summary: &mut CompactionSummary,
+fn span_id_number_bounds(span_id: &str) -> Option<(usize, usize)> {
+    let mut min_n: Option<usize> = None;
+    let mut max_n: Option<usize> = None;
+    let mut rest = span_id;
+    while let Some(pos) = rest.find("span-") {
+        let after = &rest[pos + 5..];
+        let digits_len = after.bytes().take_while(u8::is_ascii_digit).count();
+        if digits_len > 0
+            && let Ok(num) = after[..digits_len].parse::<usize>()
+        {
+            min_n = Some(min_n.map_or(num, |m| m.min(num)));
+            max_n = Some(max_n.map_or(num, |m| m.max(num)));
+        }
+        rest = after;
+    }
+    min_n.zip(max_n)
+}
+
+async fn summarize_prefix_with_frozen_spans(
+    prefix: &[Message],
+    summarizer: &dyn CompactionSummarizer,
+    options: &SummarizeOptions,
+    cancel: CancellationToken,
+) -> Result<
+    (
+        StickyConstraintLedger,
+        Vec<FrozenSpanSummary>,
+        CompactionSummary,
+    ),
+    ContextError,
+> {
+    let (mut ledger, mut frozen_spans, active_prefix) = match prefix.first() {
+        Some(first) if is_compaction_summary_message(first) => {
+            let first_text = first.text_content();
+            if let Some((mut parsed_ledger, parsed_spans)) = parse_compaction_prefix(&first_text) {
+                if !first_text.contains(STICKY_LEDGER_HEADING) {
+                    for span in &parsed_spans {
+                        parsed_ledger.merge_active(&span.summary.hard_constraints, 0);
+                    }
+                }
+                (parsed_ledger, parsed_spans, &prefix[1..])
+            } else {
+                (StickyConstraintLedger::default(), Vec::new(), prefix)
+            }
+        }
+        _ => (StickyConstraintLedger::default(), Vec::new(), prefix),
+    };
+
+    let next_span_num = frozen_spans
+        .iter()
+        .filter_map(|s| span_id_number_bounds(&s.span_id).map(|(_, hi)| hi))
+        .max()
+        .unwrap_or(0)
+        + 1;
+
+    let latest_summary = if !active_prefix.is_empty() {
+        let new_summary = summarizer
+            .summarize_with_options(active_prefix, options, cancel)
+            .await?;
+        let deterministic_constraints = extract_hard_constraints(active_prefix);
+        ledger.merge_active(&deterministic_constraints, next_span_num);
+        ledger.merge_active(&new_summary.hard_constraints, next_span_num);
+        frozen_spans.push(FrozenSpanSummary {
+            span_id: format!("span-{next_span_num}"),
+            tier: 1,
+            covered_from_entry_id: None,
+            covered_to_entry_id: None,
+            label: truncate_inline(&new_summary.goal, 80),
+            summary: new_summary.clone(),
+            tokens_before: estimate_messages_tokens(active_prefix),
+            created_at_ms: current_unix_ms(),
+        });
+        new_summary
+    } else if let Some(last) = frozen_spans.last() {
+        last.summary.clone()
+    } else {
+        CompactionSummary::default()
+    };
+
+    while frozen_spans.len() > MAX_FROZEN_SPANS {
+        let oldest = frozen_spans.remove(0);
+        let second = frozen_spans.remove(0);
+        let tokens_before = oldest.tokens_before.saturating_add(second.tokens_before);
+        let covered_from = oldest
+            .covered_from_entry_id
+            .or(second.covered_from_entry_id);
+        let covered_to = second.covered_to_entry_id.or(oldest.covered_to_entry_id);
+        let span_id = match (
+            span_id_number_bounds(&oldest.span_id),
+            span_id_number_bounds(&second.span_id),
+        ) {
+            (Some((lo, _)), Some((_, hi))) => format!("rollup-span-{lo}..span-{hi}"),
+            _ => format!("rollup-{}", oldest.span_id),
+        };
+        let merged = merge_compaction_summaries(oldest.summary, second.summary);
+        let label = truncate_inline(&merged.goal, 80);
+        frozen_spans.insert(
+            0,
+            FrozenSpanSummary {
+                span_id,
+                tier: 2,
+                covered_from_entry_id: covered_from,
+                covered_to_entry_id: covered_to,
+                label,
+                summary: merged,
+                tokens_before,
+                created_at_ms: current_unix_ms(),
+            },
+        );
+    }
+
+    Ok((ledger, frozen_spans, latest_summary))
+}
+
+fn current_unix_ms() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis()),
+    )
+    .unwrap_or(u64::MAX)
+}
+
+fn shed_prefix_to_fit(
+    ledger: &StickyConstraintLedger,
+    frozen_spans: &mut [FrozenSpanSummary],
     compacted: &mut [Message],
     message_budget: u64,
 ) {
-    if estimate_messages_tokens(compacted) > message_budget
-        && !summary.recovered_snippets.is_empty()
-    {
-        summary.recovered_snippets.clear();
-        compacted[0] = Message::user(summary.render_markdown());
+    for i in 0..frozen_spans.len() {
+        if estimate_messages_tokens(compacted) <= message_budget {
+            return;
+        }
+        if !frozen_spans[i].summary.recovered_snippets.is_empty() {
+            frozen_spans[i].summary.recovered_snippets.clear();
+            compacted[0] = Message::user(render_compaction_prefix(ledger, frozen_spans));
+        }
     }
-    if estimate_messages_tokens(compacted) > message_budget && !summary.inspected_anchors.is_empty()
-    {
-        summary.inspected_anchors.clear();
-        compacted[0] = Message::user(summary.render_markdown());
+    for i in 0..frozen_spans.len() {
+        if estimate_messages_tokens(compacted) <= message_budget {
+            return;
+        }
+        if !frozen_spans[i].summary.inspected_anchors.is_empty() {
+            frozen_spans[i].summary.inspected_anchors.clear();
+            compacted[0] = Message::user(render_compaction_prefix(ledger, frozen_spans));
+        }
     }
+}
+
+/// DCP selective pruning: fold only `ToolResult` bodies matching `call_ids` in place
+/// without deleting messages or breaking `tool_call` closure.
+pub fn prune_tool_results_by_call_ids(
+    messages: &[Message],
+    call_ids: &[String],
+    reason: Option<&str>,
+) -> Option<(Vec<Message>, usize)> {
+    let target_ids: HashSet<&str> = call_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if target_ids.is_empty() {
+        return None;
+    }
+    let detail = reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("superseded exploration branch");
+
+    let mut out = messages.to_vec();
+    let mut pruned_count = 0usize;
+    for msg in &mut out {
+        for block in &mut msg.content {
+            if let ContentBlock::ToolResult {
+                tool_call_id,
+                content,
+                is_error,
+            } = block
+                && target_ids.contains(tool_call_id.as_str())
+                && !content.starts_with("[Pruned by compact(prune):")
+            {
+                let orig_bytes = content.len();
+                *content = format!(
+                    "[Pruned by compact(prune): {detail} ({orig_bytes} bytes omitted, err={is_error})]"
+                );
+                pruned_count += 1;
+            }
+        }
+    }
+
+    if pruned_count == 0 {
+        return None;
+    }
+    validate_tool_call_closure(&out).ok()?;
+    Some((out, pruned_count))
 }
 
 fn extract_modified_files(prefix_messages: &[Message]) -> Vec<String> {
@@ -1028,7 +1816,7 @@ pub fn is_compaction_summary_message(msg: &Message) -> bool {
         return false;
     }
     let text = msg.text_content();
-    let trimmed = text.trim_start();
+    let trimmed = strip_compaction_summary_wrapper(&text);
     trimmed.starts_with("[Compaction Summary]")
         || trimmed.starts_with("## Active Hard Constraints")
         || trimmed.starts_with("<!-- orangeagent:span ")
@@ -2376,11 +3164,11 @@ mod tests {
             prefix.extend(build_tool_round(i, 500));
         }
         let full_tokens = estimate_text_tokens(&render_prefix_for_summary(&prefix))
-            + estimate_text_tokens(&build_summary_prompt(""))
+            + estimate_text_tokens(&build_summary_prompt("", None))
             + estimate_text_tokens(COMPACTOR_SYSTEM_PROMPT);
         let half_tokens =
             estimate_text_tokens(&render_prefix_for_summary(&prefix[..prefix.len() / 2]))
-                + estimate_text_tokens(&build_summary_prompt(""))
+                + estimate_text_tokens(&build_summary_prompt("", None))
                 + estimate_text_tokens(COMPACTOR_SYSTEM_PROMPT);
         let target_max_input = u64::midpoint(half_tokens, full_tokens);
         let window = (target_max_input * 4) / 3 + 32;
@@ -2439,11 +3227,24 @@ mod tests {
             .summarize(&messages, CancellationToken::new())
             .await
             .expect("probe");
-        let full_summary_tokens = estimate_message_tokens(&Message::user(s.render_markdown()));
+        let wrap_probe = |sum: &CompactionSummary| {
+            let span = FrozenSpanSummary {
+                span_id: "span-1".into(),
+                tier: 1,
+                covered_from_entry_id: None,
+                covered_to_entry_id: None,
+                label: truncate_inline(&sum.goal, 80),
+                summary: sum.clone(),
+                tokens_before: 100_000,
+                created_at_ms: 1_700_000_000_000,
+            };
+            estimate_message_tokens(&Message::user(render_frozen_span(&span)))
+        };
+        let full_summary_tokens = wrap_probe(&s);
         s.recovered_snippets.clear();
-        let no_snippets_tokens = estimate_message_tokens(&Message::user(s.render_markdown()));
+        let no_snippets_tokens = wrap_probe(&s);
         s.inspected_anchors.clear();
-        let bare_summary_tokens = estimate_message_tokens(&Message::user(s.render_markdown()));
+        let bare_summary_tokens = wrap_probe(&s);
 
         let groups = partition_atomic_groups(&messages);
         let one_group_tail = estimate_messages_tokens(&messages[groups[groups.len() - 1].clone()]);
@@ -2687,5 +3488,352 @@ mod tests {
             panic!("expected ToolResult");
         };
         assert!(ptr_content.contains(&existing_file.display().to_string()));
+    }
+
+    #[tokio::test]
+    async fn llm_summarizer_injects_focus_reason_into_prompt() {
+        use std::sync::Mutex;
+
+        use orangeagent_ai::AiError;
+
+        struct RecordingProvider {
+            prompts: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl LlmProvider for RecordingProvider {
+            fn family(&self) -> ProviderFamily {
+                ProviderFamily::Anthropic
+            }
+
+            async fn stream(
+                &self,
+                request: ProviderRequest,
+                cancel: CancellationToken,
+            ) -> Result<orangeagent_ai::EventStream, AiError> {
+                let text = request
+                    .messages
+                    .first()
+                    .map_or_default(Message::text_content);
+                self.prompts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(text);
+                let json = r#"{"goal":"Focused summary","modified_files":[],"key_decisions":[],"hard_constraints":[],"pending_and_errors":[]}"#;
+                Ok(orangeagent_ai::stream_from_events(
+                    vec![
+                        Ok(StreamEvent::TextDelta {
+                            text: json.to_string(),
+                        }),
+                        Ok(StreamEvent::Done {
+                            reason: FinishReason::Stop,
+                        }),
+                    ],
+                    cancel,
+                ))
+            }
+        }
+
+        let provider = Arc::new(RecordingProvider {
+            prompts: Mutex::new(Vec::new()),
+        });
+        let summarizer =
+            LlmCompactionSummarizer::new(Arc::clone(&provider) as Arc<dyn LlmProvider>, "haiku");
+        let prefix = build_tool_round(1, 20);
+        let options = SummarizeOptions {
+            focus_reason: Some("retain auth.rs JWT expiry".into()),
+        };
+
+        let summary = summarizer
+            .summarize_with_options(&prefix, &options, CancellationToken::new())
+            .await
+            .expect("summarize with focus");
+        assert_eq!(summary.goal, "Focused summary");
+        let prompts = provider
+            .prompts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("retain auth.rs JWT expiry"));
+    }
+
+    #[test]
+    fn prune_tool_results_by_call_ids_folds_only_targets_and_preserves_closure() {
+        let mut messages = build_tool_round(1, 300);
+        messages.extend(build_tool_round(2, 300));
+
+        let (pruned, count) = prune_tool_results_by_call_ids(
+            &messages,
+            &["call_1_a".into()],
+            Some("superseded read"),
+        )
+        .expect("should prune call_1_a");
+        assert_eq!(count, 1);
+        assert_eq!(validate_tool_call_closure(&pruned), Ok(()));
+
+        let folded = match &pruned[2].content[0] {
+            ContentBlock::ToolResult { content, .. } => content.as_str(),
+            other => panic!("expected ToolResult, got {other:?}"),
+        };
+        assert!(folded.starts_with("[Pruned by compact(prune): superseded read"));
+
+        let untouched = match &pruned[7].content[0] {
+            ContentBlock::ToolResult { content, .. } => content.as_str(),
+            other => panic!("expected ToolResult, got {other:?}"),
+        };
+        assert!(untouched.contains("contents-2:"));
+
+        assert!(
+            prune_tool_results_by_call_ids(&pruned, &["call_1_a".into()], None).is_none(),
+            "re-pruning already pruned call_id should be a no-op"
+        );
+        assert!(prune_tool_results_by_call_ids(&messages, &["nonexistent".into()], None).is_none());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn span_freezing_skips_frozen_spans_preserves_sticky_constraints_and_rolls_up_past_four()
+    {
+        use std::sync::Mutex;
+
+        struct RecordingNoConstraintsSummarizer {
+            seen_prefixes: Mutex<Vec<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl CompactionSummarizer for RecordingNoConstraintsSummarizer {
+            async fn summarize(
+                &self,
+                prefix_messages: &[Message],
+                _cancel: CancellationToken,
+            ) -> Result<CompactionSummary, ContextError> {
+                let texts: Vec<String> =
+                    prefix_messages.iter().map(Message::text_content).collect();
+                self.seen_prefixes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(texts);
+                Ok(CompactionSummary {
+                    goal: format!("Span goal ({} msgs)", prefix_messages.len()),
+                    hard_constraints: Vec::new(),
+                    ..CompactionSummary::default()
+                })
+            }
+        }
+
+        let summarizer = RecordingNoConstraintsSummarizer {
+            seen_prefixes: Mutex::new(Vec::new()),
+        };
+        let cfg = CompactionConfig {
+            context_window: 100_000,
+            watermark_ratio: 0.75,
+            protected_tail_ratio: 0.05,
+            min_protected_groups: 1,
+        };
+
+        let mut messages = vec![
+            Message::user("MUST NEVER drop auth_token_ttl=300"),
+            Message::assistant_text("Noted auth_token_ttl=300."),
+        ];
+
+        for round in 1..=6 {
+            messages.extend(build_tool_round(round, 40));
+            messages.extend(build_tool_round(round + 100, 40));
+            let CompactionOutcome::Compacted {
+                messages: compacted,
+                ..
+            } = compact_if_needed(
+                &messages,
+                0,
+                None,
+                true,
+                &cfg,
+                &summarizer,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("compact round")
+            else {
+                panic!("expected Compacted at round {round}");
+            };
+            messages = compacted;
+
+            if round == 3 {
+                let (ledger, spans) =
+                    parse_compaction_prefix(&messages[0].text_content()).expect("parse v5 prefix");
+                assert_eq!(spans.len(), 3);
+                assert!(spans.iter().all(|s| s.tier == 1));
+                assert!(
+                    ledger
+                        .active_texts()
+                        .iter()
+                        .any(|t| t.contains("auth_token_ttl=300"))
+                );
+                assert!(
+                    messages[0]
+                        .text_content()
+                        .contains("MUST NEVER drop auth_token_ttl=300")
+                );
+            }
+        }
+
+        let seen = summarizer
+            .seen_prefixes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(seen.len(), 6);
+        assert!(seen[0].iter().any(|t| t.contains("auth_token_ttl=300")));
+        for later_prefix in &seen[1..] {
+            assert!(
+                !later_prefix
+                    .iter()
+                    .any(|t| t.contains("<!-- orangeagent:span ")
+                        || t.contains("auth_token_ttl=300")),
+                "frozen spans and Turn #0 must not be re-summarized"
+            );
+        }
+
+        let (final_ledger, final_spans) =
+            parse_compaction_prefix(&messages[0].text_content()).expect("parse final prefix");
+        assert_eq!(final_spans.len(), 4);
+        assert_eq!(final_spans[0].tier, 2);
+        assert_eq!(final_spans[0].span_id, "rollup-span-1..span-3");
+        assert!(final_spans[1..].iter().all(|s| s.tier == 1));
+        assert!(
+            final_ledger
+                .active_texts()
+                .iter()
+                .any(|t| t.contains("auth_token_ttl=300"))
+        );
+    }
+
+    #[test]
+    fn sticky_constraint_ledger_deduplicates_and_supersedes_explicitly() {
+        let mut ledger = StickyConstraintLedger::default();
+        let added = ledger.merge_active(
+            &[
+                "NEVER force-push main".into(),
+                "  never force-push main  ".into(),
+                "Keep port 8080".into(),
+                "   ".into(),
+            ],
+            1,
+        );
+        assert_eq!(added, 2);
+        assert_eq!(ledger.active_items().len(), 2);
+
+        assert!(ledger.supersede("c2", "c3", "Port changed to 9090"));
+        assert!(!ledger.supersede("nonexistent", "c3", "n/a"));
+        assert_eq!(ledger.active_items().len(), 1);
+        assert_eq!(ledger.items.len(), 2);
+        let md = ledger.render_markdown();
+        assert!(md.contains("NEVER force-push main"));
+        assert!(!md.contains("Keep port 8080"));
+    }
+
+    #[tokio::test]
+    async fn sticky_ledger_roundtrip_avoids_id_collision_and_resurrection() {
+        let mut ledger = StickyConstraintLedger::default();
+        ledger.merge_active(&["C1 old rule".into(), "C2 active rule".into()], 1);
+        assert!(ledger.supersede("c1", "c3", "obsolete"));
+
+        let span = FrozenSpanSummary {
+            span_id: "span-1".into(),
+            tier: 1,
+            covered_from_entry_id: None,
+            covered_to_entry_id: None,
+            label: "Phase 1".into(),
+            summary: CompactionSummary {
+                goal: "Phase 1".into(),
+                hard_constraints: vec!["C1 old rule".into(), "C2 active rule".into()],
+                ..CompactionSummary::default()
+            },
+            tokens_before: 500,
+            created_at_ms: 1,
+        };
+        let rendered = render_compaction_prefix(&ledger, &[span]);
+        let mut messages = vec![Message::user(rendered)];
+        messages.extend(build_tool_round(1, 20));
+        messages.push(Message::user("MUST NEVER break C3 new rule"));
+        messages.extend(build_tool_round(2, 20));
+
+        let cfg = CompactionConfig {
+            context_window: 100_000,
+            watermark_ratio: 0.75,
+            protected_tail_ratio: 0.05,
+            min_protected_groups: 1,
+        };
+        let CompactionOutcome::Compacted {
+            messages: compacted,
+            ..
+        } = compact_if_needed(
+            &messages,
+            0,
+            None,
+            true,
+            &cfg,
+            &DeterministicFallbackSummarizer,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("compact")
+        else {
+            panic!("expected Compacted");
+        };
+
+        let (parsed_ledger, _) =
+            parse_compaction_prefix(&compacted[0].text_content()).expect("parse");
+        let texts = parsed_ledger.active_texts();
+        assert!(!texts.iter().any(|t| t == "C1 old rule"));
+        assert!(texts.iter().any(|t| t == "C2 active rule"));
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("MUST NEVER break C3 new rule"))
+        );
+        let ids: Vec<&str> = parsed_ledger.items.iter().map(|i| i.id.as_str()).collect();
+        let unique: HashSet<&str> = ids.iter().copied().collect();
+        assert_eq!(ids.len(), unique.len(), "constraint IDs must be unique");
+        assert!(ids.contains(&"c3"));
+    }
+
+    #[test]
+    fn parse_compaction_prefix_ignores_span_markers_inside_fenced_snippets_and_unwraps_xml() {
+        let mut ledger = StickyConstraintLedger::default();
+        ledger.merge_active(&["NEVER drop fence test".into()], 1);
+        let span = FrozenSpanSummary {
+            span_id: "span-1".into(),
+            tier: 1,
+            covered_from_entry_id: Some("e1".into()),
+            covered_to_entry_id: Some("e4".into()),
+            label: "Inspect compaction.rs".into(),
+            summary: CompactionSummary {
+                goal: "Inspect compaction.rs".into(),
+                recovered_snippets: vec![
+                    "compaction.rs:1-5\n```rust\n<!-- orangeagent:span id=fake tier=9 -->\n```"
+                        .into(),
+                ],
+                ..CompactionSummary::default()
+            },
+            tokens_before: 1_200,
+            created_at_ms: 42,
+        };
+        let rendered = render_compaction_prefix(&ledger, &[span]);
+        let xml_wrapped = format!("<compaction_summary>\n{rendered}\n</compaction_summary>");
+        let msg = Message::user(xml_wrapped.clone());
+        assert!(is_compaction_summary_message(&msg));
+
+        let (parsed_ledger, parsed_spans) =
+            parse_compaction_prefix(&xml_wrapped).expect("parse xml-wrapped prefix");
+        assert_eq!(parsed_ledger.active_texts(), vec!["NEVER drop fence test"]);
+        assert_eq!(parsed_spans.len(), 1);
+        assert_eq!(parsed_spans[0].span_id, "span-1");
+        assert_eq!(parsed_spans[0].covered_from_entry_id.as_deref(), Some("e1"));
+        assert_eq!(parsed_spans[0].covered_to_entry_id.as_deref(), Some("e4"));
+        assert_eq!(parsed_spans[0].summary.recovered_snippets.len(), 1);
+        assert!(
+            parsed_spans[0].summary.recovered_snippets[0]
+                .contains("<!-- orangeagent:span id=fake tier=9 -->")
+        );
     }
 }

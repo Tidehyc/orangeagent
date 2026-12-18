@@ -1110,9 +1110,13 @@ pub(crate) fn persist_turn_with_compaction(
     assistant_checkpoint_sha: Option<&str>,
 ) -> Result<usize, String> {
     let mut persisted = 0usize;
-    let start_idx = if let Some(record) = compaction {
+    let start_idx = if let Some(record) = compaction
+        && messages
+            .first()
+            .is_some_and(orangeagent_context::is_compaction_summary_message)
+    {
         store
-            .append_compaction(record.summary.render_markdown(), None, record.tokens_before)
+            .append_compaction(messages[0].text_content(), None, record.tokens_before)
             .map_err(|err| format!("failed to persist compaction entry: {err}"))?;
         persisted += 1;
         // Skip the synthetic summary user message at index 0 when persisting post-compaction tail.

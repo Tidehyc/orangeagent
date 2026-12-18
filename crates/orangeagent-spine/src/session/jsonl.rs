@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use orangeagent_ai::{Message, TokenUsage};
+use orangeagent_core::StickyConstraint;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -58,13 +59,23 @@ pub enum EntryKind {
         checkpoint_sha: Option<String>,
     },
 
-    /// Context compaction boundary (Phase M2): replaces older history with a structured summary
-    /// while preserving the protected tail starting at `first_kept_entry_id`.
+    /// Context compaction boundary (Phase M2/M5.5): replaces older history with a structured
+    /// summary while preserving the protected tail starting at `first_kept_entry_id`.
     Compaction {
         summary: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         first_kept_entry_id: Option<String>,
         tokens_before: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        span_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tier: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        covered_from_entry_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        covered_to_entry_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sticky_constraints: Option<Vec<StickyConstraint>>,
     },
 
     /// Non-destructive branch switch marker (`/branch` or `/tree`).
@@ -92,6 +103,16 @@ pub struct SessionEntry {
     pub parent_id: Option<String>,
     pub timestamp_ms: u64,
     pub kind: EntryKind,
+}
+
+/// Optional `v5` span and sticky-constraints metadata attached to [`EntryKind::Compaction`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompactionSpanMeta {
+    pub span_id: Option<String>,
+    pub tier: Option<u8>,
+    pub covered_from_entry_id: Option<String>,
+    pub covered_to_entry_id: Option<String>,
+    pub sticky_constraints: Option<Vec<StickyConstraint>>,
 }
 
 /// Summary of opening a JSONL session file, including crash-recovery repair telemetry.
@@ -286,10 +307,36 @@ impl JsonlSessionStore {
         first_kept_entry_id: Option<String>,
         tokens_before: u64,
     ) -> Result<&SessionEntry, SessionStoreError> {
+        self.append_compaction_with_span(
+            summary,
+            first_kept_entry_id,
+            tokens_before,
+            CompactionSpanMeta::default(),
+        )
+    }
+
+    /// Append a `v5` compaction boundary node with optional span and sticky-constraint metadata.
+    pub fn append_compaction_with_span(
+        &mut self,
+        summary: impl Into<String>,
+        first_kept_entry_id: Option<String>,
+        tokens_before: u64,
+        span_meta: CompactionSpanMeta,
+    ) -> Result<&SessionEntry, SessionStoreError> {
         if let Some(ref kept_id) = first_kept_entry_id
             && !self.entries.contains_key(kept_id)
         {
             return Err(SessionStoreError::UnknownEntry(kept_id.clone()));
+        }
+        if let Some(ref from_id) = span_meta.covered_from_entry_id
+            && !self.entries.contains_key(from_id)
+        {
+            return Err(SessionStoreError::UnknownEntry(from_id.clone()));
+        }
+        if let Some(ref to_id) = span_meta.covered_to_entry_id
+            && !self.entries.contains_key(to_id)
+        {
+            return Err(SessionStoreError::UnknownEntry(to_id.clone()));
         }
 
         let parent_id = self.active_leaf_id.clone();
@@ -299,6 +346,11 @@ impl JsonlSessionStore {
                 summary: summary.into(),
                 first_kept_entry_id,
                 tokens_before,
+                span_id: span_meta.span_id,
+                tier: span_meta.tier,
+                covered_from_entry_id: span_meta.covered_from_entry_id,
+                covered_to_entry_id: span_meta.covered_to_entry_id,
+                sticky_constraints: span_meta.sticky_constraints,
             },
         )
     }
@@ -949,5 +1001,89 @@ mod tests {
             .branch_entries(Some("b"))
             .expect_err("must detect cycle");
         assert!(matches!(err, SessionStoreError::CycleDetected(_)));
+    }
+
+    #[test]
+    fn step44_legacy_jsonl_compaction_entry_without_v5_fields_loads_losslessly() {
+        use orangeagent_core::ConstraintStatus;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("legacy_v4.jsonl");
+        let header = r#"{"id":"e1","parent_id":null,"timestamp_ms":1,"kind":{"type":"session_header","schema_version":1,"session_id":"s_legacy","workspace_root":"/tmp"}}"#;
+        let legacy_compaction = r#"{"id":"e2","parent_id":"e1","timestamp_ms":2,"kind":{"type":"compaction","summary":"Legacy M2 summary","tokens_before":1200}}"#;
+        std::fs::write(&path, format!("{header}\n{legacy_compaction}\n")).expect("write");
+
+        let mut store = JsonlSessionStore::open(&path).expect("open legacy jsonl");
+        let entries = store.branch_entries(None).expect("branch entries");
+        assert_eq!(entries.len(), 2);
+        match &entries[1].kind {
+            EntryKind::Compaction {
+                summary,
+                tokens_before,
+                span_id,
+                tier,
+                sticky_constraints,
+                ..
+            } => {
+                assert_eq!(summary, "Legacy M2 summary");
+                assert_eq!(*tokens_before, 1200);
+                assert!(span_id.is_none());
+                assert!(tier.is_none());
+                assert!(sticky_constraints.is_none());
+            }
+            other => panic!("expected Compaction, got {other:?}"),
+        }
+
+        let constraint = StickyConstraint {
+            id: "c1".into(),
+            text: "NEVER drop auth_token_ttl=300".into(),
+            source_turn: 0,
+            status: ConstraintStatus::Active,
+        };
+        store
+            .append_compaction_with_span(
+                "v5 summary",
+                None,
+                2400,
+                CompactionSpanMeta {
+                    span_id: Some("span-2".into()),
+                    tier: Some(1),
+                    covered_from_entry_id: Some("e1".into()),
+                    covered_to_entry_id: Some("e2".into()),
+                    sticky_constraints: Some(vec![constraint.clone()]),
+                },
+            )
+            .expect("append v5 compaction");
+
+        let reopened = JsonlSessionStore::open(&path).expect("reopen");
+        let entries2 = reopened.branch_entries(None).expect("branch entries 2");
+        assert_eq!(entries2.len(), 3);
+        match &entries2[2].kind {
+            EntryKind::Compaction {
+                span_id,
+                tier,
+                covered_from_entry_id,
+                covered_to_entry_id,
+                sticky_constraints,
+                ..
+            } => {
+                assert_eq!(span_id.as_deref(), Some("span-2"));
+                assert_eq!(*tier, Some(1));
+                assert_eq!(covered_from_entry_id.as_deref(), Some("e1"));
+                assert_eq!(covered_to_entry_id.as_deref(), Some("e2"));
+                assert_eq!(sticky_constraints.as_deref(), Some(&[constraint][..]));
+            }
+            other => panic!("expected v5 Compaction, got {other:?}"),
+        }
+
+        store
+            .append_compaction("plain v4", None, 500)
+            .expect("append plain v4 compaction");
+        let raw_lines = std::fs::read_to_string(&path).expect("read raw jsonl");
+        let last_line = raw_lines.lines().last().expect("last line");
+        assert!(last_line.contains("\"plain v4\""));
+        assert!(!last_line.contains("span_id"));
+        assert!(!last_line.contains("\"tier\""));
+        assert!(!last_line.contains("sticky_constraints"));
     }
 }
