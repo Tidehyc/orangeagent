@@ -12,20 +12,24 @@
 
 ## English
 
-OrangeAgent is a terminal-first AI coding agent engineered for predictable performance, strict OS-level isolation, and multi-surface workflows. It compiles to a single `12.74 MB` binary with `8.64 ms` cold-start latency (P50, P95 10.88 ms, n=20, `orangeagent --help`) and `#![forbid(unsafe_code)]` across the entire workspace.
+OrangeAgent is a terminal-first AI coding agent engineered for predictable performance, strict OS-level isolation, and multi-surface workflows. On the M5.5 release baseline, it compiles to a single `13.88 MB` binary with `6.94 ms` cold-start latency (P50, P95 `7.92 ms`, n=20, `orangeagent --help`) and enforces `#![forbid(unsafe_code)]` across the entire workspace.
+
+> 📖 Interactive Course: [Learn OrangeAgent](https://tidehyc.github.io/learn-orangeagent/) — 13 lessons breaking down OrangeAgent's milestones alongside `codex-rs`.
 
 ### Features
 
-- **Inline Terminal UI**: Preserves native terminal scrollback (zero alternate-screen hijack) with streaming Markdown and diff rendering, collapsible tool cards, interactive approval prompts, and `/tree` conversation + Shadow-Git workspace time travel.
-- **Four LLM Wire Protocols**: Native streaming support for **Anthropic Messages** (with 4-breakpoint `cache_control` and `thinking.signature` passthrough), **OpenAI Chat Completions**, **OpenAI Responses**, and **Gemini**, alongside deterministic VCR record/replay for offline testing.
-- **Prompt-Cache-First Context Engine**: FNV-1a static prefix guarding, automatic spill-to-disk for oversized tool outputs (`> 30 KB` / `500` lines), and atomic `tool_call`/`tool_result` closure compaction.
-- **OS-Native Sandboxing**: Zero-`unsafe` process isolation via Linux **Landlock** + **Seccomp BPF** (and **Seatbelt** on macOS), `setrlimit` resource caps, credential env sanitization, process-group cleanup, and `CommandGuard` risk assessment.
-- **Concurrent & Recoverable Runtime**: Append-only tree-structured JSONL sessions, SQLite WAL + FTS5 full-text memory search (`memory_search`), foreground/background lane scheduling, and `git worktree`-isolated subagents.
+- **Inline Terminal UI**: Preserves native terminal scrollback (zero alternate-screen hijack) with streaming Markdown and diff rendering, adaptive terminal theming (`NO_COLOR` / ANSI256 / truecolor via `Theme::default()`), collapsible tool cards, interactive approval prompts, surfaced `AgentEvent::PrefixDrifted` warnings and `AgentEvent::ContextCompacted` telemetry, `/rename`, and `/tree` conversation + Shadow-Git workspace time travel.
+- **Four LLM Wire Protocols, Routing & Resilience**: Native streaming for **Anthropic Messages** (4-breakpoint `cache_control`, `thinking.signature` passthrough), **OpenAI Chat Completions**, **OpenAI Responses** (session-derived `prompt_cache_key`), and **Gemini**; cross-provider role routing (`explore`, `compactor`, `fallback`), provider tuning (`--thinking-budget`, `--reasoning-effort`, `--cache-ttl-1h`), layered `PricingCatalog` (`models.dev` refresh), `429`/`529` exponential backoff + jitter with automatic fallback after 3 consecutive `529`s, two-stage `max_tokens` recovery, stream error holdback, and deterministic VCR record/replay.
+- **Prompt-Cache-First Context Engine**: Static/dynamic system prompt boundary (`SYSTEM_PROMPT_DYNAMIC_BOUNDARY`), FNV-1a `PrefixGuard`, `> 30 KB` / `500`-line spill-to-disk (exempting `read` to prevent spill loops) with unchanged-file `FILE_UNCHANGED_STUB` deduplication, `200 KB` per-turn tool output budget, 60-minute cache-expiry time-triggered `micro_compact`, compaction circuit breaker, and the **M5.5 Compaction v5** pipeline: dynamic `available_message_budget` (deducting system/tools/output reserve and tracking fallback window switches), DCP `compact` (`full` / `micro` / `prune` with `reason` focus forwarding and `prune_call_ids`), Span-based frozen summaries with Tier-2 rollup, immutable `StickyConstraintLedger` (persisted via backward-compatible JSONL fields), read-only `expand_span` recall (decoupled via `SpanRecallSink`), and an L0–L4 overflow safety ladder (Map-Reduce pre-summary guard, post-compact shedding, summary-pinned middle truncation, in-place tail dehydration incl. oversized `read`, and `ContextUnrecoverable` fail-fast) preserving atomic `tool_call`/`tool_result` closure.
+- **Streaming Execution & Async Shell**: Per-argument `is_concurrency_safe` (parallelizing read-only `bash` commands), `StreamingToolExecutor` overlapping tool execution with streaming LLM output, and background `bash` (`run_in_background`) with `bash_task` control (`list`/`status`/`stop`) and a 45-second stall/interactive-prompt watchdog.
+- **Planning, Fork Subagents & Dual-Track Memory**: `todo_write` + persistent `.tasks/*.json` DAG (`flock` double-lock, preserved across compaction); `SubagentMode::Fork` (5-item prefix-cache alignment, cloned `read_tracker`, approval bubbling) + `git worktree`-isolated subagents + session-level `enter_worktree`/`exit_worktree`; structured `.orangeagent/memory/*.md` + `MEMORY.md` index with post-turn extraction and 4-layer gated `autoDream`, complementing SQLite WAL + FTS5 `memory_search`.
+- **OS-Native Sandboxing & Hook Safety**: Zero-`unsafe` process isolation via Linux **Landlock** + **Seccomp BPF** (and **Seatbelt** on macOS) with selectable `--sandbox` profiles (`workspace-offline`, `dependency-install`, `read-only`, `danger-full-access`), `setrlimit` resource caps, credential env sanitization, process-group cleanup, `CommandGuard`, fail-closed approval guard in headless `run` mode, and hook invariants (`allow` cannot override static `deny`/`ask`, `stopHookActive` loop guard, `updatedInput`, `preventContinuation`).
 - **Daemon, IDE & Automation**:
-  - `serve` / `attach`: Background UDS (`0600`) + HTTP/SSE daemon for multi-terminal session observation and `flock`-guarded cron jobs.
+  - `serve` / `attach`: Background UDS (`0600`) + HTTP/SSE daemon with elastic `OriginPools` (`6+2+2` server default), idle lane reaping, and runtime cron tools with deterministic jitter & 7-day expiry.
   - `acp`: Agent Client Protocol (`stdio` JSON-RPC 2.0) for native integration in **Zed** and **Neovim**.
-  - `doctor --probe`: Built-in diagnostics for workspace health, SQLite, OS sandbox enforcement, and live LLM connectivity.
-- **Extensible Harness**: Hierarchical `AGENTS.md` instructions, on-demand `SKILL.md` skills, shell/HTTP lifecycle hooks, native MCP client (`rmcp`) with BM25 lazy tool discovery, and optional post-write LSP diagnostics.
+  - `sessions`: Query indexed sessions, inspect token/cache/USD usage ledgers, rename, or rebuild `index.sqlite` from JSONL.
+  - `doctor --probe`: Built-in diagnostics for workspace health, SQLite, OS sandbox enforcement, `models.dev` pricing refresh, and live LLM connectivity.
+- **Extensible Harness**: Hierarchical `AGENTS.md` instructions, on-demand `SKILL.md` skills, shell/HTTP lifecycle hooks, native MCP client (`rmcp`) with BM25 lazy discovery + reconnect + `tools/list_changed` refresh + graceful shutdown, and optional post-write LSP diagnostics.
 
 ### Installation
 
@@ -55,30 +59,34 @@ export ANTHROPIC_API_KEY="sk-ant-..."            # or OPENAI_API_KEY / GEMINI_AP
 Launch OrangeAgent in your repository:
 
 ```bash
-# Interactive Inline TUI (default)
+# Interactive Inline TUI (default, workspace-offline sandbox)
 orangeagent -w /path/to/repo
 
-# Enable post-write LSP diagnostics
-orangeagent -w /path/to/repo --lsp
+# Enable post-write LSP diagnostics or select a sandbox profile
+orangeagent -w /path/to/repo --lsp --sandbox dependency-install
 ```
 
 ### CLI Reference
 
 | Command | Description |
 | :--- | :--- |
-| `orangeagent` | Start the interactive Inline Viewport TUI |
-| `orangeagent run "<prompt>"` | Execute a single non-interactive turn (`--json` emits JSONL events) |
-| `orangeagent serve` | Start the background UDS + HTTP/SSE daemon (with optional `--cron-config`) |
+| `orangeagent` | Start the interactive Inline Viewport TUI (`--sandbox`, `--lsp`, tuning & role routing flags) |
+| `orangeagent run "<prompt>"` | Execute a single non-interactive turn (`--json` emits JSONL events; fail-closed approval guard) |
+| `orangeagent serve` | Start the background UDS + HTTP/SSE daemon (`--cron-config`, elastic pool concurrency flags) |
 | `orangeagent attach [session_id]` | Attach an interactive TUI to a running daemon session |
 | `orangeagent acp` | Start an ACP `stdio` JSON-RPC 2.0 server for Zed / Neovim |
-| `orangeagent doctor [--probe]` | Verify workspace, SQLite index, OS sandbox, extensions, and LLM probe |
+| `orangeagent sessions <subcommand>` | `list`, `show`, `usage`, `rename`, or `rebuild` the local SQLite session index |
+| `orangeagent doctor [--probe] [--refresh-pricing]` | Verify workspace, SQLite index, OS sandbox, `models.dev` pricing cache, and LLM probe |
 
 <details>
 <summary>Environment Variables &amp; Project Extensions</summary>
 
-- **Provider overrides**: `ORANGEAGENT_PROVIDER`, `ORANGEAGENT_MODEL`, `ORANGEAGENT_EXPLORE_MODEL`, `ORANGEAGENT_BASE_URL`, `ORANGEAGENT_API_KEY`, `ORANGEAGENT_LSP`, `ORANGEAGENT_DATA_DIR`.
-- **Offline VCR**: `--vcr-record <file.jsonl>` / `--vcr-replay <file.jsonl>`.
-- **Workspace extensions**: Place `AGENTS.md` at repo root or subdirectories, skills under `.orangeagent/skills/<name>/SKILL.md`, lifecycle hooks in `hooks.json`, and MCP servers in `.mcp.json`.
+- **Core & sandbox**: `ORANGEAGENT_PROVIDER`, `ORANGEAGENT_MODEL`, `ORANGEAGENT_BASE_URL`, `ORANGEAGENT_API_KEY`, `ORANGEAGENT_SANDBOX`, `ORANGEAGENT_LSP`, `ORANGEAGENT_DATA_DIR`.
+- **Role routing overrides**: `ORANGEAGENT_EXPLORE_{MODEL,PROVIDER,BASE_URL,API_KEY}`, `ORANGEAGENT_COMPACTOR_{MODEL,PROVIDER,BASE_URL,API_KEY}`, `ORANGEAGENT_FALLBACK_{MODEL,PROVIDER,BASE_URL,API_KEY}`.
+- **Provider tuning**: `ORANGEAGENT_THINKING_BUDGET`, `ORANGEAGENT_REASONING_EFFORT`, `ORANGEAGENT_CACHE_TTL_1H`.
+- **Daemon & pricing**: `ORANGEAGENT_SOCKET`, `ORANGEAGENT_USER_CONCURRENCY`, `ORANGEAGENT_SYSTEM_CONCURRENCY`, `ORANGEAGENT_SHARED_CONCURRENCY`, `ORANGEAGENT_PRICING_URL`.
+- **Offline VCR**: `--vcr-record <file.jsonl>`, `--vcr-replay <file.jsonl>`, `--vcr-strict-hash`.
+- **Workspace extensions**: Place `AGENTS.md` at repo root or subdirectories, skills under `.orangeagent/skills/<name>/SKILL.md`, structured memory under `.orangeagent/memory/` (`MEMORY.md`), lifecycle hooks in `hooks.json`, and MCP servers in `.mcp.json`.
 
 </details>
 
@@ -86,20 +94,21 @@ orangeagent -w /path/to/repo --lsp
 
 ```text
 crates/
-├── orangeagent-cli       # CLI entrypoint, Inline TUI, Daemon runner, Cron scheduler, Doctor
-├── orangeagent-spine     # JSONL session tree, SQLite FTS5 index, scheduler, UDS/SSE Daemon, ACP
-├── orangeagent-harness   # Core tools, Shadow-Git snapshots, subagent/worktree, MCP, LSP, hooks
-├── orangeagent-sandbox   # Landlock/Seccomp/Seatbelt trampoline, ApprovalBroker, CommandGuard
-├── orangeagent-context   # Cache-safe prompt assembly, spill-to-disk, atomic compaction
-├── orangeagent-core      # ReAct AgentLoop, ToolRegistry, SteerQueue, Hook chain
-└── orangeagent-ai        # Streaming wire protocols, pricing catalog, role router, VCR
+├── orangeagent-cli       # CLI entrypoint, Inline TUI, Daemon runner, Sessions CLI, Cron, Doctor
+├── orangeagent-spine     # JSONL session tree & read-only span recall, SQLite FTS5, tasks/memory dir, scheduler, Daemon, ACP
+├── orangeagent-harness   # Core tools, Shadow-Git snapshots, subagent/fork/worktree, MCP, LSP, hooks
+├── orangeagent-sandbox   # Landlock/Seccomp/Seatbelt trampoline, SandboxProfile, ApprovalBroker, CommandGuard
+├── orangeagent-context   # Cache-safe prompt assembly, spill-to-disk, v5 span-frozen compaction, Sticky Ledger, L0–L4 ladder
+├── orangeagent-core      # ReAct AgentLoop, StreamingToolExecutor, recovery, SteerQueue, SpanRecallSink, Hook chain
+└── orangeagent-ai        # Four wire protocols, layered PricingCatalog, role router, VCR
 ```
 
 ### Security & Sandboxing
 
 - `#![forbid(unsafe_code)]` enforced across all workspace crates.
-- Untrusted shell commands execute inside a single-threaded sandbox trampoline (`WorkspaceOffline` by default, blocking network access and host writes outside the workspace).
-- Sensitive credential paths (e.g., `~/.ssh`, `~/.aws`, `~/.gnupg`) and destructive commands require explicit interactive approval via `ApprovalBroker`.
+- Untrusted shell commands execute inside a single-threaded sandbox trampoline with four selectable `--sandbox` profiles: `workspace-offline` (default, blocks network access and host writes outside the workspace), `dependency-install`, `read-only`, and `danger-full-access`.
+- Sensitive credential paths (e.g., `~/.ssh`, `~/.aws`, `~/.gnupg`) and destructive commands are checked by `CommandGuard` and require explicit interactive approval via `ApprovalBroker` (headless `run` mode installs a fail-closed auto-deny approval guard).
+- External hooks enforce strict safety invariants: a hook `allow` decision cannot override static `deny` or `ask` rules, and `stopHookActive` prevents infinite `Stop` hook loops.
 
 ### Development
 
@@ -107,33 +116,36 @@ crates/
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p orangeagent-ai -p orangeagent-core -p orangeagent-context -p orangeagent-sandbox -p orangeagent-spine -p orangeagent-harness -p orangeagent-cli
-cargo run -p orangeagent-bench --bin m4-eval -- --binary target/release/orangeagent --runs 10
+cargo test -p orangeagent-bench --test m5_5_compaction_v5 -- --nocapture
+cargo run --release -p orangeagent-bench --bin m4-eval -- --binary target/release/orangeagent --runs 20
 ```
 
 ### License
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+Dual-licensed under MIT or Apache-2.0, at your option.
 
 ---
 
 ## 中文
 
-OrangeAgent 是一个完全基于纯 Rust 打造的终端原生 AI Coding Agent。它将整个运行时编译为单个 **`12.74 MB`** 可执行文件，冷启动 P50 **`8.64 ms`**（P95 10.88 ms，n=20，`orangeagent --help`），全仓启用 `#![forbid(unsafe_code)]`，兼顾极简交互体验与生产级 OS 沙箱、并发调度及多端接入能力。
+OrangeAgent 是一个完全基于纯 Rust 打造的终端原生 AI Coding Agent。在 M5.5 发布基线上，它将整个运行时编译为单个 **`13.88 MB`** 可执行文件，冷启动 P50 **`6.94 ms`**（P95 `7.92 ms`，n=20，`orangeagent --help`），全仓启用 `#![forbid(unsafe_code)]`，兼顾极简交互体验与生产级 OS 沙箱、并发调度及多端接入能力。
 
-> 📖 交互式教程：[Learn OrangeAgent](https://tidehyc.github.io/learn-orangeagent/) —— 13 节课逐个拆解本仓的里程碑机制，并对照 codex-rs 实现。
+> 📖 交互式教程：[Learn OrangeAgent](https://tidehyc.github.io/learn-orangeagent/) —— 13 节课逐个拆解本仓的里程碑机制，并对照 `codex-rs` 实现。
 
 ### 核心特性
 
-- **原生内联终端界面（Inline TUI）**：不接管 Alternate Screen，完整保留终端原生滚轮与历史输出；支持流式 Markdown 与 Diff 渲染、可折叠工具卡片、交互式审批弹窗，以及 `/tree` 会话分支与 Shadow-Git 工作区时光机回滚。
-- **四协议原生流式引擎**：支持 **Anthropic Messages**（显式 4 断点 `cache_control` 与 `thinking.signature` 透传）、**OpenAI Chat Completions**、**OpenAI Responses** 与 **Gemini**，内置确定性 VCR 流量录制与离线回放。
-- **Prompt Cache 优先上下文引擎**：FNV-1a 静态前缀保护、超大工具输出（`> 30 KB` / `500` 行）自动落盘引用，以及保持 `tool_call`/`tool_result` 完整配对的原子压缩。
-- **零 `unsafe` 原生 OS 沙箱**：基于 Linux **Landlock + Seccomp BPF**（macOS **Seatbelt**）实现无外部依赖的进程隔离，结合 `setrlimit` 资源限制、敏感环境变量净化、进程组级联强杀与 `CommandGuard` 高危命令守卫。
-- **可恢复存储与并发调度**：树状 Append-only JSONL 会话存储、SQLite WAL + FTS5 全文记忆检索（`memory_search`）、前后台隔离调度池，以及基于 `git worktree` 的并发写隔离 Subagent。
+- **原生内联终端界面（Inline TUI）**：不接管 Alternate Screen，完整保留终端原生滚轮与历史输出；支持流式 Markdown 与 Diff 渲染、自适应终端配色（`NO_COLOR` / ANSI256 / truecolor）、可折叠工具卡片、交互式审批弹窗、`AgentEvent::PrefixDrifted` 前缀漂移告警与 `AgentEvent::ContextCompacted` 压缩观测、`/rename` 重命名，以及 `/tree` 会话分支与 Shadow-Git 工作区时光机回滚。
+- **四协议原生流式、角色路由与韧性恢复**：支持 **Anthropic Messages**（显式 4 断点 `cache_control` 与 `thinking.signature` 透传）、**OpenAI Chat Completions**、**OpenAI Responses**（会话级 `prompt_cache_key`）与 **Gemini**；支持跨 Provider 角色路由（`explore` / `compactor` / `fallback`）、推理与缓存调优（`--thinking-budget`、`--reasoning-effort`、`--cache-ttl-1h`）、分层 `PricingCatalog`（支持 `models.dev` 刷新）、`429`/`529` 指数退避 + Jitter 与连续 3 次 `529` 自动切备模、`max_tokens` 两段恢复、流式可恢复错误扣留，以及确定性 VCR 录制/回放。
+- **Prompt Cache 优先上下文引擎**：`SYSTEM_PROMPT_DYNAMIC_BOUNDARY` 动静系统提示词边界、FNV-1a `PrefixGuard`、超大工具输出（`> 30 KB` / `500` 行）自动落盘（豁免 `read` 防落盘死循环）+ 未变文件 `FILE_UNCHANGED_STUB` 去重、单轮 `200 KB` 工具输出总预算、60 分钟缓存过期触发型 `micro_compact`、压缩熔断，以及 **M5.5 上下文压缩 v5** 全链路：动态 `available_message_budget`（扣除系统提示词/工具/输出预留并随 Fallback 模型窗口刷新）、DCP 定向 `compact`（支持 `full` / `micro` / `prune`、`reason` 焦点透传与 `prune_call_ids`）、Span 分段冻结摘要 + Tier-2 Rollup、不可衰减外置 `StickyConstraintLedger`（向后兼容 JSONL 持久化）、基于 `SpanRecallSink` 解耦的只读 `expand_span` 原始片段回查，以及 L0–L4 五级溢出保底阶梯（摘要器 Map-Reduce 防爆窗、压缩后逐级瘦身、钉住摘要中段截断、尾部单组超大输出含 `read` 原地脱水、`ContextUnrecoverable` 诊断 Fail-Fast），全程保持 `tool_call`/`tool_result` 原子闭包。
+- **流式并发执行与异步 Shell**：参数级 `is_concurrency_safe`（支持只读 `bash` 命令并发）、`StreamingToolExecutor` 流式边下边执行，以及后台 `bash`（`run_in_background`）配合 `bash_task` 控制（`list`/`status`/`stop`）和 45 秒无输出/交互卡死看门狗。
+- **持久化规划、Fork 子智能体与双轨记忆**：`todo_write` + 落盘 `.tasks/*.json` 任务图（`flock` 双锁防竞态，跨压缩保留未完成任务）；`SubagentMode::Fork`（5 项前缀对齐复用父级缓存、克隆 `read_tracker`、审批冒泡）+ `git worktree` 写隔离子智能体 + 主会话 `enter_worktree`/`exit_worktree`；结构化 `.orangeagent/memory/*.md` + `MEMORY.md` 索引（Turn 后异步抽取 + 4 层门控 `autoDream`），与 SQLite WAL + FTS5 `memory_search` 互补。
+- **零 `unsafe` 原生 OS 沙箱与 Hook 安全不变量**：基于 Linux **Landlock + Seccomp BPF**（macOS **Seatbelt**）实现无外部依赖的进程隔离，支持 4 档 `--sandbox` 策略（`workspace-offline`、`dependency-install`、`read-only`、`danger-full-access`），结合 `setrlimit` 资源限制、凭据环境变量净化、进程组级联强杀、`CommandGuard`、无头 `run` 模式 Fail-Closed 审批守卫，以及 Hook 安全不变量（`allow` 不可覆写静态 `deny`/`ask`、`stopHookActive` 防循环锁、`updatedInput` / `preventContinuation`）。
 - **Daemon、IDE 与自动化支持**：
-  - `serve` / `attach`：UDS（`0600`）+ HTTP/SSE 后台守护进程，支持多终端同时观测同一运行中会话及 `flock` 防重入定时任务。
+  - `serve` / `attach`：UDS（`0600`）+ HTTP/SSE 后台守护进程，默认启用 `OriginPools(6+2+2)` 弹性调度池、空闲 Lane 回收与带防惊群 Jitter / 7 天过期的运行时 Cron 工具。
   - `acp`：实现 Agent Client Protocol（`stdio` JSON-RPC 2.0），可在 **Zed** 与 **Neovim** 中作为原生 Agent 直接拉起。
-  - `doctor --probe`：一键体检工作区、SQLite 索引、OS 沙箱状态与模型首包连通性。
-- **可扩展工程脚手架**：层级 `AGENTS.md` 规则发现、`SKILL.md` 按需技能披露、Shell/HTTP 生命周期 Hooks、原生 MCP 客户端（`rmcp` + BM25 工具懒披露）与可选写后 LSP 诊断。
+  - `sessions`：查询会话索引、统计 Token / 缓存命中与 USD 成本账本、重命名会话或从 JSONL 重建 `index.sqlite`。
+  - `doctor --probe`：一键体检工作区、SQLite 索引、OS 沙箱隔离、`models.dev` 定价缓存刷新与模型首包连通性。
+- **可扩展工程脚手架**：层级 `AGENTS.md` 规则发现、`SKILL.md` 按需技能披露、Shell/HTTP 生命周期 Hooks、原生 MCP 客户端（`rmcp` + BM25 懒披露 + 断连重连 + `tools/list_changed` 目录刷新 + 优雅退出）与可选写后 LSP 诊断。
 
 ### 安装
 
@@ -163,30 +175,34 @@ export ANTHROPIC_API_KEY="sk-ant-..."            # 或 OPENAI_API_KEY / GEMINI_A
 在目标项目目录下启动：
 
 ```bash
-# 启动默认交互式 Inline TUI
+# 启动默认交互式 Inline TUI（默认 workspace-offline 沙箱）
 orangeagent -w /path/to/repo
 
-# 开启写后 LSP 诊断（<=300ms 超时）
-orangeagent -w /path/to/repo --lsp
+# 开启写后 LSP 诊断并按需切换沙箱策略
+orangeagent -w /path/to/repo --lsp --sandbox dependency-install
 ```
 
 ### 常用命令
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `orangeagent` | 启动交互式 Inline Viewport TUI |
-| `orangeagent run "<prompt>"` | 非交互执行单轮任务（加 `--json` 输出 JSONL 事件流） |
-| `orangeagent serve` | 启动后台 UDS + HTTP/SSE Daemon（支持 `--cron-config`） |
+| `orangeagent` | 启动交互式 Inline Viewport TUI（支持 `--sandbox`、`--lsp`、调优与角色路由参数） |
+| `orangeagent run "<prompt>"` | 非交互执行单轮任务（`--json` 输出 JSONL 事件流；内置 Fail-Closed 审批守卫） |
+| `orangeagent serve` | 启动后台 UDS + HTTP/SSE Daemon（支持 `--cron-config` 与弹性池并发参数） |
 | `orangeagent attach [session_id]` | 将终端 TUI 无感附着到运行中的 Daemon 会话 |
 | `orangeagent acp` | 启动面向 Zed / Neovim 的 ACP `stdio` 服务 |
-| `orangeagent doctor [--probe]` | 检查工作区、SQLite、沙箱隔离与 LLM 在线连通性 |
+| `orangeagent sessions <subcommand>` | `list` / `show` / `usage` / `rename` / `rebuild` 本地 SQLite 会话与成本索引 |
+| `orangeagent doctor [--probe] [--refresh-pricing]` | 检查工作区、SQLite、沙箱隔离、刷新 `models.dev` 定价缓存与 LLM 连通性 |
 
 <details>
 <summary>环境变量与项目扩展配置</summary>
 
-- **环境变量覆盖**：`ORANGEAGENT_PROVIDER`、`ORANGEAGENT_MODEL`、`ORANGEAGENT_EXPLORE_MODEL`、`ORANGEAGENT_BASE_URL`、`ORANGEAGENT_API_KEY`、`ORANGEAGENT_LSP`、`ORANGEAGENT_DATA_DIR`。
-- **离线录制回放**：`--vcr-record <file.jsonl>` / `--vcr-replay <file.jsonl>`。
-- **项目级扩展**：支持根目录与子目录 `AGENTS.md`、`.orangeagent/skills/<name>/SKILL.md`、`hooks.json` 外部钩子与 `.mcp.json` MCP 服务配置。
+- **核心与沙箱**：`ORANGEAGENT_PROVIDER`、`ORANGEAGENT_MODEL`、`ORANGEAGENT_BASE_URL`、`ORANGEAGENT_API_KEY`、`ORANGEAGENT_SANDBOX`、`ORANGEAGENT_LSP`、`ORANGEAGENT_DATA_DIR`。
+- **角色路由覆盖**：`ORANGEAGENT_EXPLORE_{MODEL,PROVIDER,BASE_URL,API_KEY}`、`ORANGEAGENT_COMPACTOR_{MODEL,PROVIDER,BASE_URL,API_KEY}`、`ORANGEAGENT_FALLBACK_{MODEL,PROVIDER,BASE_URL,API_KEY}`。
+- **推理与缓存调优**：`ORANGEAGENT_THINKING_BUDGET`、`ORANGEAGENT_REASONING_EFFORT`、`ORANGEAGENT_CACHE_TTL_1H`。
+- **守护进程与定价**：`ORANGEAGENT_SOCKET`、`ORANGEAGENT_USER_CONCURRENCY`、`ORANGEAGENT_SYSTEM_CONCURRENCY`、`ORANGEAGENT_SHARED_CONCURRENCY`、`ORANGEAGENT_PRICING_URL`。
+- **离线录制回放**：`--vcr-record <file.jsonl>`、`--vcr-replay <file.jsonl>`、`--vcr-strict-hash`。
+- **项目级扩展**：支持根目录与子目录 `AGENTS.md`、`.orangeagent/skills/<name>/SKILL.md`、`.orangeagent/memory/`（`MEMORY.md`）结构化记忆、`hooks.json` 外部钩子与 `.mcp.json` MCP 服务配置。
 
 </details>
 
@@ -194,20 +210,21 @@ orangeagent -w /path/to/repo --lsp
 
 ```text
 crates/
-├── orangeagent-cli       # CLI 入口、Inline TUI、Daemon 宿主、Cron 调度、Doctor 体检
-├── orangeagent-spine     # JSONL 会话树、SQLite FTS5 索引、并发调度器、UDS/SSE Daemon、ACP
-├── orangeagent-harness   # 核心工具集、Shadow-Git 快照、Subagent/Worktree、MCP、LSP、Hooks
-├── orangeagent-sandbox   # Landlock/Seccomp/Seatbelt 沙箱、ApprovalBroker、CommandGuard
-├── orangeagent-context   # 缓存安全上下文装配、大输出落盘、原子闭包压缩
-├── orangeagent-core      # ReAct AgentLoop、ToolRegistry、SteerQueue、Hook 拦截链
-└── orangeagent-ai        # 四协议流式引擎、模型计价表、角色路由、VCR 录制回放
+├── orangeagent-cli       # CLI 入口、Inline TUI、Daemon 宿主、Sessions CLI、Cron 调度、Doctor 体检
+├── orangeagent-spine     # JSONL 会话树与只读 Span 回查、SQLite FTS5、任务图与结构化记忆、调度器、Daemon、ACP
+├── orangeagent-harness   # 核心工具集、Shadow-Git 快照、Subagent/Fork/Worktree、MCP、LSP、Hooks
+├── orangeagent-sandbox   # Landlock/Seccomp/Seatbelt 沙箱、SandboxProfile、ApprovalBroker、CommandGuard
+├── orangeagent-context   # 缓存安全上下文装配、大输出落盘、v5 分段冻结压缩、Sticky 账本、L0–L4 保底阶梯
+├── orangeagent-core      # ReAct AgentLoop、StreamingToolExecutor、韧性恢复、SteerQueue、SpanRecallSink、Hook 拦截链
+└── orangeagent-ai        # 四协议流式引擎、分层 PricingCatalog、角色路由、VCR 录制回放
 ```
 
 ### 安全与沙箱
 
 - 全仓强制启用 `#![forbid(unsafe_code)]`。
-- Shell 命令默认运行在 `WorkspaceOffline` 沙箱中，阻止未授权外网访问与工作区外写操作。
-- 涉及敏感凭据目录（如 `~/.ssh`、`~/.aws`、`~/.gnupg`）或高危操作时，通过 `ApprovalBroker` 挂起并等待显式授权。
+- Shell 命令运行在隔离沙箱中，提供 4 档可选 `--sandbox` 策略：`workspace-offline`（默认，阻断外网与工作区外写入）、`dependency-install`、`read-only` 与 `danger-full-access`。
+- 涉及敏感凭据目录（如 `~/.ssh`、`~/.aws`、`~/.gnupg`）或高危操作时，经 `CommandGuard` 评估并通过 `ApprovalBroker` 挂起等待授权；无头 `run` 模式默认挂载 Fail-Closed 自动拒绝审批守卫。
+- 外部生命周期 Hooks 强制遵守安全不变量：`allow` 返回不得覆写静态 `deny`/`ask` 规则，且通过 `stopHookActive` 防止 `Stop` Hook 自纠死循环。
 
 ### 开发与测试
 
@@ -215,7 +232,8 @@ crates/
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p orangeagent-ai -p orangeagent-core -p orangeagent-context -p orangeagent-sandbox -p orangeagent-spine -p orangeagent-harness -p orangeagent-cli
-cargo run -p orangeagent-bench --bin m4-eval -- --binary target/release/orangeagent --runs 10
+cargo test -p orangeagent-bench --test m5_5_compaction_v5 -- --nocapture
+cargo run --release -p orangeagent-bench --bin m4-eval -- --binary target/release/orangeagent --runs 20
 ```
 
 ### 开源协议
