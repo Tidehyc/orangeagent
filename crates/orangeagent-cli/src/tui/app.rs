@@ -11,14 +11,15 @@ use futures::StreamExt as _;
 use orangeagent_ai::{LlmProvider, Message, PricingCatalog};
 use orangeagent_context::CompactionRecord;
 use orangeagent_core::{
-    AgentEvent, AgentLoop, CompositeHook, LoopConfig, SteerQueue, ToolRegistry, TurnOutcome,
+    AgentEvent, AgentLoop, CompositeHook, LoopConfig, SpanRecallSink, SteerQueue, ToolRegistry,
+    TurnOutcome,
 };
 use orangeagent_harness::{
     AskUserBroker, AskUserId, AskUserRequest, AskUserTool, BackgroundSubagentReport,
-    BackgroundSubagentSink, CompactTool, DEFAULT_MCP_LAZY_THRESHOLD, ExternalHooksRunner,
-    LspDiagnosticsHook, LspManager, McpClientManager, PendingQuestion, QuestionOption,
-    SubagentRuntimeConfig, SubagentTool, WorkspaceContext, WorkspaceExtensions, WorktreeManager,
-    register_agent_tools, register_mcp_tools,
+    BackgroundSubagentSink, CompactTool, DEFAULT_MCP_LAZY_THRESHOLD, ExpandSpanTool,
+    ExternalHooksRunner, LspDiagnosticsHook, LspManager, McpClientManager, PendingQuestion,
+    QuestionOption, SubagentRuntimeConfig, SubagentTool, WorkspaceContext, WorkspaceExtensions,
+    WorktreeManager, register_agent_tools, register_mcp_tools,
 };
 use orangeagent_sandbox::{
     ApprovalBroker, ApprovalDecision, ApprovalId, ApprovalRequest, OsSandbox, PendingApproval,
@@ -29,8 +30,8 @@ use orangeagent_spine::transport::{
     PendingQuestionInfo, QuestionReply,
 };
 use orangeagent_spine::{
-    BusyPolicy, MemorySearchTool, OriginPools, PoolConfig, SqliteSessionIndex, TaskGraphTool,
-    TaskStore,
+    BusyPolicy, JsonlSpanRecallSink, MemorySearchTool, OriginPools, PoolConfig, SqliteSessionIndex,
+    TaskGraphTool, TaskStore,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::text::{Line, Span};
@@ -224,6 +225,9 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), String> {
             bg_bash_tx,
             todo_tracker,
             context_governance,
+            span_recall: Some(Arc::new(JsonlSpanRecallSink::new(
+                time_machine.session_path(),
+            ))),
             pricing,
             sandbox_profile: args.sandbox.guard_profile(),
             os_sandbox,
@@ -321,6 +325,7 @@ struct EventLoopCtx {
     bg_bash_tx: mpsc::UnboundedSender<String>,
     todo_tracker: orangeagent_harness::TodoTracker,
     context_governance: orangeagent_core::ContextGovernance,
+    span_recall: Option<Arc<dyn SpanRecallSink>>,
     pricing: PricingCatalog,
     sandbox_profile: orangeagent_sandbox::SandboxProfile,
     os_sandbox: Option<Arc<OsSandbox>>,
@@ -789,6 +794,7 @@ fn spawn_turn_task(
     let bg_bash_tx = ctx.bg_bash_tx.clone();
     let todo_tracker = ctx.todo_tracker.clone();
     let context_governance = ctx.context_governance.clone();
+    let span_recall = ctx.span_recall.clone();
     let sandbox_profile = ctx.sandbox_profile;
     let os_sandbox = ctx.os_sandbox.clone();
     let memory_index = ctx.memory_index.clone();
@@ -828,6 +834,9 @@ fn spawn_turn_task(
         registry.register(Arc::new(CompactTool::new(
             context_governance.compaction_trigger(),
         )));
+        if let Some(sink) = span_recall {
+            registry.register(Arc::new(ExpandSpanTool::new(sink)));
+        }
         registry.register(Arc::new(TaskGraphTool::new(TaskStore::new(
             workspace.root().join(".tasks"),
         ))));
@@ -1390,6 +1399,7 @@ mod tests {
             bg_bash_tx,
             todo_tracker: orangeagent_harness::TodoTracker::new(),
             context_governance,
+            span_recall: None,
             pricing: PricingCatalog::builtin(),
             sandbox_profile: orangeagent_sandbox::SandboxProfile::WorkspaceOffline,
             os_sandbox: None,

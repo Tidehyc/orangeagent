@@ -11,9 +11,10 @@ use orangeagent_core::{
 };
 use orangeagent_harness::{
     AskUserAnswer, AskUserBroker, AskUserTool, ChannelSubagentSink, CompactTool,
-    DEFAULT_MCP_LAZY_THRESHOLD, ExternalHooksRunner, LspDiagnosticsHook, LspManager,
-    McpClientManager, PendingQuestion, SubagentRuntimeConfig, SubagentTool, WorkspaceContext,
-    WorkspaceExtensions, WorktreeManager, register_agent_tools, register_mcp_tools,
+    DEFAULT_MCP_LAZY_THRESHOLD, ExpandSpanTool, ExternalHooksRunner, LspDiagnosticsHook,
+    LspManager, McpClientManager, PendingQuestion, SubagentRuntimeConfig, SubagentTool,
+    WorkspaceContext, WorkspaceExtensions, WorktreeManager, register_agent_tools,
+    register_mcp_tools,
 };
 use orangeagent_sandbox::{ApprovalBroker, ApprovalDecision, OsSandbox, PendingApproval};
 use orangeagent_spine::transport::{
@@ -23,8 +24,9 @@ use orangeagent_spine::transport::{
     SessionSnapshot, SessionSummary, SubmitTurnRequest, SubmitTurnResponse, serve_acp_stdio,
 };
 use orangeagent_spine::{
-    JsonlSessionStore, MemorySearchTool, PoolConfig, SchedulerConfig, SpineScheduler,
-    SqliteSessionIndex, TaskGraphTool, TaskStore, TurnContext, TurnExecutor, TurnRequest,
+    JsonlSessionStore, JsonlSpanRecallSink, MemorySearchTool, PoolConfig, SchedulerConfig,
+    SpineScheduler, SqliteSessionIndex, TaskGraphTool, TaskStore, TurnContext, TurnExecutor,
+    TurnRequest,
 };
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -300,6 +302,13 @@ impl TurnExecutor for DaemonTurnExecutor {
         registry.register(Arc::new(CompactTool::new(
             context_governance.compaction_trigger(),
         )));
+        let session_path = {
+            let store = session.store.lock().expect("session store mutex poisoned");
+            store.path().to_path_buf()
+        };
+        registry.register(Arc::new(ExpandSpanTool::new(Arc::new(
+            JsonlSpanRecallSink::new(session_path),
+        ))));
         registry.register(Arc::new(TaskGraphTool::new(TaskStore::new(
             self.runtime.workspace.root().join(".tasks"),
         ))));

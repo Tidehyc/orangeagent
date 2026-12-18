@@ -8,6 +8,7 @@ pub mod hook;
 pub mod loop_runner;
 pub mod outcome;
 pub mod recovery;
+pub mod span_recall;
 pub mod streaming_executor;
 pub mod tool;
 
@@ -17,8 +18,12 @@ pub use loop_runner::{
     AgentLoop, CompactionRequest, CompactionRequestMode, CompactionTrigger, ContextGovernance,
     ForkParentSnapshot, ForkSnapshotHandle, LoopConfig, SteerQueue,
 };
-pub use orangeagent_context::{ConstraintStatus, StickyConstraint};
+pub use orangeagent_context::{
+    ConstraintStatus, FrozenSpanSummary, STICKY_LEDGER_HEADING, StickyConstraint,
+    parse_compaction_prefix,
+};
 pub use outcome::TurnOutcome;
 pub use recovery::{RecoveryConfig, RecoveryState, TransientDecision, parse_tool_arguments};
+pub use span_recall::{RecalledSpan, RecalledSpanEntry, SpanRecallSink};
 pub use streaming_executor::StreamingToolExecutor;
 pub use tool::{ConcurrencyMode, Tool, ToolContext, ToolOutput, ToolRegistry};

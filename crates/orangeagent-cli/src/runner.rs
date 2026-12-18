@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -12,20 +13,23 @@ use orangeagent_ai::{
 };
 use orangeagent_context::{
     CompactionConfig, CompactionRecord, ResilientCompactionSummarizer, SpillConfig,
+    is_compaction_summary_message, parse_compaction_prefix, render_compaction_prefix,
 };
 use orangeagent_core::{
-    AgentLoop, CompositeHook, ContextGovernance, LoopConfig, SteerQueue, ToolRegistry, TurnOutcome,
+    AgentLoop, CompositeHook, ConstraintStatus, ContextGovernance, LoopConfig, SteerQueue,
+    StickyConstraint, ToolRegistry, TurnOutcome,
 };
 use orangeagent_harness::{
     AskUserBroker, AskUserTool, ChannelSubagentSink, CompactTool, DEFAULT_MCP_LAZY_THRESHOLD,
-    LspConfig, LspDiagnosticsHook, LspManager, McpClientManager, McpConfig, ShadowCheckpoint,
-    ShadowGit, ShadowGitConfig, SnapshotOutcome, SubagentHooksFactory, SubagentRuntimeConfig,
-    SubagentTool, WorkspaceContext, WorkspaceExtensions, WorktreeManager, register_agent_tools,
-    register_mcp_tools,
+    ExpandSpanTool, LspConfig, LspDiagnosticsHook, LspManager, McpClientManager, McpConfig,
+    ShadowCheckpoint, ShadowGit, ShadowGitConfig, SnapshotOutcome, SubagentHooksFactory,
+    SubagentRuntimeConfig, SubagentTool, WorkspaceContext, WorkspaceExtensions, WorktreeManager,
+    register_agent_tools, register_mcp_tools,
 };
 use orangeagent_sandbox::{ApprovalBroker, OsSandbox, SandboxProfile};
 use orangeagent_spine::{
-    EntryKind, JsonlSessionStore, MemorySearchTool, SqliteSessionIndex, TaskGraphTool, TaskStore,
+    CompactionSpanMeta, EntryKind, JsonlSessionStore, JsonlSpanRecallSink, MemorySearchTool,
+    SqliteSessionIndex, TaskGraphTool, TaskStore,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -243,6 +247,11 @@ where
     );
     orangeagent_harness::register_worktree_tools(&mut registry, Arc::clone(&wt_manager));
     registry.register(Arc::new(CompactTool::new(context_gov.compaction_trigger())));
+    if let Some(store) = &session_store {
+        registry.register(Arc::new(ExpandSpanTool::new(Arc::new(
+            JsonlSpanRecallSink::new(store.path()),
+        ))));
+    }
     registry.register(Arc::new(TaskGraphTool::new(TaskStore::new(
         workspace.root().join(".tasks"),
     ))));
@@ -1098,7 +1107,7 @@ pub(crate) async fn capture_post_turn_checkpoint(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn persist_turn_with_compaction(
     store: &mut JsonlSessionStore,
     messages: &[Message],
@@ -1111,13 +1120,114 @@ pub(crate) fn persist_turn_with_compaction(
 ) -> Result<usize, String> {
     let mut persisted = 0usize;
     let start_idx = if let Some(record) = compaction
-        && messages
-            .first()
-            .is_some_and(orangeagent_context::is_compaction_summary_message)
+        && messages.first().is_some_and(is_compaction_summary_message)
     {
-        store
-            .append_compaction(messages[0].text_content(), None, record.tokens_before)
-            .map_err(|err| format!("failed to persist compaction entry: {err}"))?;
+        let chain = store
+            .branch_entries(None)
+            .map_err(|err| format!("failed to inspect branch entries: {err}"))?;
+        let mut existing_span_bounds: HashMap<String, (Option<String>, Option<String>)> =
+            HashMap::new();
+        for entry in &chain {
+            if let EntryKind::Compaction {
+                summary,
+                span_id,
+                covered_from_entry_id,
+                covered_to_entry_id,
+                ..
+            } = &entry.kind
+            {
+                if let Some(sid) = span_id
+                    && (covered_from_entry_id.is_some() || covered_to_entry_id.is_some())
+                {
+                    existing_span_bounds.insert(
+                        sid.clone(),
+                        (covered_from_entry_id.clone(), covered_to_entry_id.clone()),
+                    );
+                }
+                if let Some((_, parsed_spans)) = parse_compaction_prefix(summary) {
+                    for s in parsed_spans {
+                        if s.covered_from_entry_id.is_some() || s.covered_to_entry_id.is_some() {
+                            existing_span_bounds.insert(
+                                s.span_id,
+                                (s.covered_from_entry_id, s.covered_to_entry_id),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let prior_sticky = store
+            .latest_sticky_constraints(None)
+            .map_err(|err| format!("failed to load prior sticky constraints: {err}"))?;
+
+        if let Some((ledger, mut spans)) = parse_compaction_prefix(&messages[0].text_content()) {
+            for span in &mut spans {
+                if (span.covered_from_entry_id.is_none() || span.covered_to_entry_id.is_none())
+                    && let Some((bf_from, bf_to)) = existing_span_bounds.get(&span.span_id)
+                {
+                    if span.covered_from_entry_id.is_none() {
+                        span.covered_from_entry_id.clone_from(bf_from);
+                    }
+                    if span.covered_to_entry_id.is_none() {
+                        span.covered_to_entry_id.clone_from(bf_to);
+                    }
+                }
+                if (span.covered_from_entry_id.is_none() || span.covered_to_entry_id.is_none())
+                    && let Some((lo, hi)) = parse_rollup_span_range(&span.span_id)
+                {
+                    let (bf_from, bf_to) =
+                        resolve_rollup_bounds_from_map(&existing_span_bounds, lo, hi);
+                    if span.covered_from_entry_id.is_none() {
+                        span.covered_from_entry_id = bf_from;
+                    }
+                    if span.covered_to_entry_id.is_none() {
+                        span.covered_to_entry_id = bf_to;
+                    }
+                }
+            }
+
+            if let Some(latest) = spans.last_mut()
+                && !existing_span_bounds.contains_key(&latest.span_id)
+                && latest.covered_from_entry_id.is_none()
+                && latest.covered_to_entry_id.is_none()
+            {
+                let (had_prior, uncompacted_ids) = store
+                    .active_message_entry_ids_since_last_compaction(None)
+                    .map_err(|err| format!("failed to inspect active entry IDs: {err}"))?;
+                let compacted_raw = record
+                    .compacted_message_count
+                    .saturating_sub(usize::from(had_prior));
+                let covered_count = compacted_raw.min(uncompacted_ids.len());
+                if covered_count > 0 {
+                    latest.covered_from_entry_id = Some(uncompacted_ids[0].clone());
+                    latest.covered_to_entry_id = Some(uncompacted_ids[covered_count - 1].clone());
+                }
+            }
+
+            let merged_sticky =
+                merge_sticky_constraints_for_persistence(&prior_sticky, &ledger.items);
+            let span_meta = match spans.last() {
+                Some(latest) => CompactionSpanMeta {
+                    span_id: Some(latest.span_id.clone()),
+                    tier: Some(latest.tier),
+                    covered_from_entry_id: latest.covered_from_entry_id.clone(),
+                    covered_to_entry_id: latest.covered_to_entry_id.clone(),
+                    sticky_constraints: (!merged_sticky.is_empty()).then_some(merged_sticky),
+                },
+                None => CompactionSpanMeta {
+                    sticky_constraints: (!merged_sticky.is_empty()).then_some(merged_sticky),
+                    ..CompactionSpanMeta::default()
+                },
+            };
+            let summary_text = render_compaction_prefix(&ledger, &spans);
+            store
+                .append_compaction_with_span(summary_text, None, record.tokens_before, span_meta)
+                .map_err(|err| format!("failed to persist v5 compaction entry: {err}"))?;
+        } else {
+            store
+                .append_compaction(messages[0].text_content(), None, record.tokens_before)
+                .map_err(|err| format!("failed to persist compaction entry: {err}"))?;
+        }
         persisted += 1;
         // Skip the synthetic summary user message at index 0 when persisting post-compaction tail.
         usize::from(!messages.is_empty()).min(messages.len())
@@ -1134,6 +1244,67 @@ pub(crate) fn persist_turn_with_compaction(
         assistant_checkpoint_sha,
     )?;
     Ok(persisted)
+}
+
+fn parse_rollup_span_range(span_id: &str) -> Option<(usize, usize)> {
+    let rest = span_id.strip_prefix("rollup-span-")?;
+    let (lo_str, hi_str) = rest.split_once("..span-")?;
+    Some((lo_str.parse().ok()?, hi_str.parse().ok()?))
+}
+
+fn resolve_rollup_bounds_from_map(
+    bounds: &HashMap<String, (Option<String>, Option<String>)>,
+    lo: usize,
+    hi: usize,
+) -> (Option<String>, Option<String>) {
+    let mut min_k: Option<(usize, String)> = None;
+    let mut max_k: Option<(usize, String)> = None;
+    for (sid, (from, to)) in bounds {
+        let Some(k) = sid
+            .strip_prefix("span-")
+            .and_then(|n| n.parse::<usize>().ok())
+        else {
+            continue;
+        };
+        if k < lo || k > hi {
+            continue;
+        }
+        if let Some(f) = from
+            && min_k.as_ref().is_none_or(|(mk, _)| k < *mk)
+        {
+            min_k = Some((k, f.clone()));
+        }
+        if let Some(t) = to
+            && max_k.as_ref().is_none_or(|(mk, _)| k >= *mk)
+        {
+            max_k = Some((k, t.clone()));
+        }
+    }
+    (min_k.map(|(_, id)| id), max_k.map(|(_, id)| id))
+}
+
+fn merge_sticky_constraints_for_persistence(
+    prior: &[StickyConstraint],
+    current: &[StickyConstraint],
+) -> Vec<StickyConstraint> {
+    let prior_source_turns: HashMap<&str, usize> = prior
+        .iter()
+        .filter(|c| matches!(c.status, ConstraintStatus::Active))
+        .map(|c| (c.id.as_str(), c.source_turn))
+        .collect();
+    let mut merged: Vec<StickyConstraint> = prior
+        .iter()
+        .filter(|c| !matches!(c.status, ConstraintStatus::Active))
+        .cloned()
+        .collect();
+    for item in current {
+        let mut cloned = item.clone();
+        if let Some(&turn) = prior_source_turns.get(cloned.id.as_str()) {
+            cloned.source_turn = turn;
+        }
+        merged.push(cloned);
+    }
+    merged
 }
 
 pub(crate) fn persist_turn_messages(
@@ -2285,5 +2456,130 @@ mod tests {
                 "unexpected error when cross-provider key is omitted: {key_err}"
             );
         }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn step45_persist_turn_with_compaction_writes_span_bounds_and_recalls_via_expand_span() {
+        use orangeagent_context::{
+            CompactionConfig, CompactionOutcome, CompactionSummary,
+            DeterministicFallbackSummarizer, compact_if_needed,
+        };
+        use orangeagent_core::{Tool, ToolContext};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("step45_persist.jsonl");
+        let mut store =
+            JsonlSessionStore::create(&path, "sess-45", dir.path().display().to_string(), None)
+                .expect("create");
+
+        let m1 = Message::user("MUST keep JWT expiry at 300s.");
+        let m2 = Message::assistant_text("Checked src/auth.rs.");
+        let m3 = Message::user("Next inspect src/db.rs.");
+        let m4 = Message::assistant_text("Checked src/db.rs.");
+
+        for m in [&m1, &m2, &m3, &m4] {
+            store
+                .append_message(m.clone(), None, None, None)
+                .expect("append");
+        }
+        let messages = vec![m1, m2, m3, m4];
+        let CompactionOutcome::Compacted {
+            messages: compacted_msgs,
+            record,
+        } = compact_if_needed(
+            &messages,
+            0,
+            None,
+            true,
+            &CompactionConfig {
+                context_window: 100_000,
+                watermark_ratio: 0.75,
+                protected_tail_ratio: 0.25,
+                min_protected_groups: 1,
+            },
+            &DeterministicFallbackSummarizer,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("compact")
+        else {
+            panic!("expected compacted outcome");
+        };
+
+        persist_turn_with_compaction(
+            &mut store,
+            &compacted_msgs,
+            0,
+            Some(&record),
+            "gpt-4o",
+            TokenUsage::default(),
+            None,
+            None,
+        )
+        .expect("persist v5 compaction");
+
+        let recalled = store
+            .recall_span("span-1", 20)
+            .expect("recall")
+            .expect("span-1 present");
+        assert_eq!(recalled.total_entries, record.compacted_message_count);
+        assert!(
+            recalled
+                .entries
+                .iter()
+                .any(|e| e.message.text_content().contains("JWT expiry at 300s"))
+        );
+
+        // Subsequent micro-compaction persistence must preserve span-1's original bounds.
+        let micro_record = CompactionRecord {
+            summary: CompactionSummary {
+                goal: "Micro-compacted".into(),
+                ..Default::default()
+            },
+            compacted_message_count: 1,
+            kept_message_count: 1,
+            tokens_before: 500,
+            tokens_after: 300,
+        };
+        persist_turn_with_compaction(
+            &mut store,
+            &compacted_msgs,
+            1,
+            Some(&micro_record),
+            "gpt-4o",
+            TokenUsage::default(),
+            None,
+            None,
+        )
+        .expect("persist micro");
+
+        let recalled_after_micro = store
+            .recall_span("span-1", 20)
+            .expect("recall after micro")
+            .expect("span-1 still present");
+        assert_eq!(
+            recalled_after_micro.covered_from_entry_id,
+            recalled.covered_from_entry_id
+        );
+        assert_eq!(
+            recalled_after_micro.covered_to_entry_id,
+            recalled.covered_to_entry_id
+        );
+
+        // End-to-end ExpandSpanTool + JsonlSpanRecallSink check
+        let tool = ExpandSpanTool::new(Arc::new(JsonlSpanRecallSink::new(&path)));
+        let tool_out = tool
+            .execute(
+                serde_json::json!({ "span_id": "span-1" }),
+                &ToolContext {
+                    turn_id: "t1".into(),
+                    call_id: "c1".into(),
+                    cancel: CancellationToken::new(),
+                },
+            )
+            .await;
+        assert!(!tool_out.is_error);
+        assert!(tool_out.content.contains("JWT expiry at 300s"));
     }
 }

@@ -48,6 +48,7 @@ pub use tools::bash::{
 };
 pub use tools::compact::CompactTool;
 pub use tools::edit::EditTool;
+pub use tools::expand_span::ExpandSpanTool;
 pub use tools::glob::GlobTool;
 pub use tools::grep::GrepTool;
 pub use tools::read::ReadTool;

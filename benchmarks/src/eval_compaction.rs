@@ -3,13 +3,18 @@ use std::fs::File;
 use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
+use async_trait::async_trait;
 use orangeagent_ai::{ContentBlock, Message, PricingCatalog, Role};
 use orangeagent_context::{
-    ClosureViolation, CompactionConfig, CompactionOutcome, CompactionSummarizer,
-    DeterministicFallbackSummarizer, SpillConfig, compact_if_needed, estimate_text_tokens,
-    spill_tool_output, validate_tool_call_closure,
+    ClosureViolation, CompactionConfig, CompactionOutcome, CompactionSummarizer, CompactionSummary,
+    ContextError, DeterministicFallbackSummarizer, SpillConfig, SummarizeOptions,
+    compact_if_needed, compact_if_needed_with_options, dehydrate_tail_group_for_ptl,
+    estimate_messages_tokens, estimate_text_tokens, find_atomic_split_index,
+    is_compaction_summary_message, spill_tool_output, truncate_head_for_ptl_retry,
+    validate_tool_call_closure,
 };
 use orangeagent_core::{Tool, ToolContext};
 use orangeagent_spine::session::jsonl::SESSION_SCHEMA_VERSION;
@@ -1132,6 +1137,575 @@ const ENGLISH_STOPWORDS: &[&str] = &[
 
 fn is_stopword(word: &str) -> bool {
     ENGLISH_STOPWORDS.binary_search(&word).is_ok()
+}
+
+/// Per-round constraint survival metrics for the 3-round compaction decay benchmark.
+#[derive(Debug, Clone, Serialize)]
+pub struct RoundSurvivalMetrics {
+    pub round: usize,
+    pub constraints_retained: usize,
+    pub constraints_total: usize,
+    pub survival_pct: f64,
+}
+
+/// Aggregated metrics for one strategy arm across all cases and 3 compaction rounds.
+#[derive(Debug, Clone, Serialize)]
+pub struct MultiRoundDecayStrategyReport {
+    pub strategy: String,
+    pub rounds: Vec<RoundSurvivalMetrics>,
+    pub round_1_to_3_delta_pp: f64,
+    pub summarizer_calls: usize,
+    pub summarizer_input_tokens: u64,
+    pub frozen_spans_rewritten: usize,
+    pub closure_violations: usize,
+}
+
+/// 3-round consecutive compaction decay benchmark comparing `v4` flat recompaction vs `v5`
+/// Span-frozen + Sticky Ledger across `compaction_constraints_probe.jsonl`.
+#[derive(Debug, Clone, Serialize)]
+pub struct MultiRoundDecayReport {
+    pub dataset_path: String,
+    pub cases_evaluated: usize,
+    pub total_constraints: usize,
+    pub v4_flat_lossy: MultiRoundDecayStrategyReport,
+    pub v5_span_sticky_lossy: MultiRoundDecayStrategyReport,
+    pub v4_flat_fallback: MultiRoundDecayStrategyReport,
+    pub v5_span_sticky_fallback: MultiRoundDecayStrategyReport,
+}
+
+struct LossyRecompactionSummarizer {
+    case_constraints: Vec<String>,
+    calls: AtomicUsize,
+    input_tokens: AtomicU64,
+    frozen_spans_rewritten: AtomicUsize,
+}
+
+impl LossyRecompactionSummarizer {
+    fn new(case_constraints: Vec<String>) -> Self {
+        Self {
+            case_constraints,
+            calls: AtomicUsize::new(0),
+            input_tokens: AtomicU64::new(0),
+            frozen_spans_rewritten: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl CompactionSummarizer for LossyRecompactionSummarizer {
+    async fn summarize(
+        &self,
+        prefix_messages: &[Message],
+        cancel: CancellationToken,
+    ) -> Result<CompactionSummary, ContextError> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.input_tokens
+            .fetch_add(estimate_messages_tokens(prefix_messages), Ordering::Relaxed);
+
+        let contains_prior_summary = prefix_messages.iter().any(|m| {
+            let text = m.text_content();
+            text.contains("[Compaction Summary]") || text.contains("<!-- orangeagent:span ")
+        });
+        if contains_prior_summary {
+            self.frozen_spans_rewritten.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let mut summary = DeterministicFallbackSummarizer
+            .summarize(prefix_messages, cancel)
+            .await?;
+
+        // Realistic LLM simulation: Round 1 captures all Turn #0 constraints accurately,
+        // while subsequent flat re-summarizations or later-turn batches forget earlier rules.
+        let has_turn0_raw = !contains_prior_summary
+            && prefix_messages
+                .iter()
+                .any(|m| !m.text_content().starts_with("Exploration round "));
+        if has_turn0_raw {
+            summary.hard_constraints.clone_from(&self.case_constraints);
+        } else {
+            summary.hard_constraints.clear();
+        }
+        Ok(summary)
+    }
+}
+
+struct CountingFallbackSummarizer {
+    calls: AtomicUsize,
+    input_tokens: AtomicU64,
+    frozen_spans_rewritten: AtomicUsize,
+}
+
+impl CountingFallbackSummarizer {
+    fn new() -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            input_tokens: AtomicU64::new(0),
+            frozen_spans_rewritten: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl CompactionSummarizer for CountingFallbackSummarizer {
+    async fn summarize(
+        &self,
+        prefix_messages: &[Message],
+        cancel: CancellationToken,
+    ) -> Result<CompactionSummary, ContextError> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.input_tokens
+            .fetch_add(estimate_messages_tokens(prefix_messages), Ordering::Relaxed);
+        if prefix_messages.iter().any(|m| {
+            let text = m.text_content();
+            text.contains("[Compaction Summary]") || text.contains("<!-- orangeagent:span ")
+        }) {
+            self.frozen_spans_rewritten.fetch_add(1, Ordering::Relaxed);
+        }
+        DeterministicFallbackSummarizer
+            .summarize(prefix_messages, cancel)
+            .await
+    }
+}
+
+fn build_probe_initial_messages(turns: &[crate::eval_compaction_judge::ProbeTurn]) -> Vec<Message> {
+    turns
+        .iter()
+        .map(|t| match t.role.as_str() {
+            "assistant" => Message::assistant_text(&t.content),
+            "system" => Message::system(&t.content),
+            _ => Message::user(&t.content),
+        })
+        .collect()
+}
+
+fn append_filler_exploration_turn(history: &mut Vec<Message>, round: usize) {
+    let call_id = format!("decay_read_r{round}");
+    history.push(Message::user(format!(
+        "Exploration round {round}: inspect src/module_{round}.rs and verify build."
+    )));
+    history.push(Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::ToolCall {
+            id: call_id.clone(),
+            name: "read".to_owned(),
+            arguments: json!({ "path": format!("src/module_{round}.rs") }),
+        }],
+    });
+    history.push(Message::tool_result(
+        call_id,
+        format!(
+            "fn module_{round}_helper() {{ /* {} */ }}",
+            "log_line ".repeat(24)
+        ),
+        false,
+    ));
+    history.push(Message::assistant_text(format!(
+        "Inspected src/module_{round}.rs; continuing to next step."
+    )));
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn finalize_decay_strategy(
+    strategy: &str,
+    retained_per_round: [usize; 3],
+    total_constraints: usize,
+    calls: usize,
+    input_tokens: u64,
+    frozen_spans_rewritten: usize,
+    closure_violations: usize,
+) -> MultiRoundDecayStrategyReport {
+    let rounds: Vec<RoundSurvivalMetrics> = (0..3)
+        .map(|idx| {
+            let retained = retained_per_round[idx];
+            let pct = if total_constraints == 0 {
+                0.0
+            } else {
+                (retained as f64) * 100.0 / (total_constraints as f64)
+            };
+            RoundSurvivalMetrics {
+                round: idx + 1,
+                constraints_retained: retained,
+                constraints_total: total_constraints,
+                survival_pct: pct,
+            }
+        })
+        .collect();
+    let delta = rounds[2].survival_pct - rounds[0].survival_pct;
+    MultiRoundDecayStrategyReport {
+        strategy: strategy.to_owned(),
+        rounds,
+        round_1_to_3_delta_pp: delta,
+        summarizer_calls: calls,
+        summarizer_input_tokens: input_tokens,
+        frozen_spans_rewritten,
+        closure_violations,
+    }
+}
+
+/// Run the 3-round consecutive compaction decay benchmark against
+/// `benchmarks/data/compaction_constraints_probe.jsonl`.
+pub async fn run_multi_round_decay_bench_default() -> Result<MultiRoundDecayReport, String> {
+    let path = crate::eval_compaction_judge::default_constraints_probe_path();
+    run_multi_round_decay_bench(&path).await
+}
+
+/// Run the 3-round consecutive compaction decay benchmark from an explicit probe path.
+#[allow(clippy::too_many_lines)]
+pub async fn run_multi_round_decay_bench(
+    probe_path: &Path,
+) -> Result<MultiRoundDecayReport, String> {
+    let cases = crate::eval_compaction_judge::load_constraint_probe_cases(probe_path)?;
+    let total_constraints: usize = cases.iter().map(|c| c.constraints.len()).sum();
+
+    let mut v4_lossy_retained = [0usize; 3];
+    let mut v4_lossy_calls = 0usize;
+    let mut v4_lossy_tokens = 0u64;
+    let mut v4_lossy_rewrites = 0usize;
+    let mut v4_lossy_violations = 0usize;
+
+    let mut v5_lossy_retained = [0usize; 3];
+    let mut v5_lossy_calls = 0usize;
+    let mut v5_lossy_tokens = 0u64;
+    let mut v5_lossy_rewrites = 0usize;
+    let mut v5_lossy_violations = 0usize;
+
+    let mut v4_fb_retained = [0usize; 3];
+    let mut v4_fb_calls = 0usize;
+    let mut v4_fb_tokens = 0u64;
+    let mut v4_fb_rewrites = 0usize;
+    let mut v4_fb_violations = 0usize;
+
+    let mut v5_fb_retained = [0usize; 3];
+    let mut v5_fb_calls = 0usize;
+    let mut v5_fb_tokens = 0u64;
+    let mut v5_fb_rewrites = 0usize;
+    let mut v5_fb_violations = 0usize;
+
+    let cfg = CompactionConfig {
+        context_window: 100_000,
+        watermark_ratio: 0.75,
+        protected_tail_ratio: 0.10,
+        min_protected_groups: 1,
+    };
+
+    for case in &cases {
+        let initial = build_probe_initial_messages(&case.turns);
+        let gt_texts: Vec<String> = case.constraints.iter().map(|c| c.text.clone()).collect();
+
+        // 1. v4 flat recompaction (lossy LLM simulation)
+        {
+            let mut history = initial.clone();
+            let summarizer = LossyRecompactionSummarizer::new(gt_texts.clone());
+            for (round, slot) in v4_lossy_retained.iter_mut().enumerate() {
+                append_filler_exploration_turn(&mut history, round + 1);
+                let split_idx = find_atomic_split_index(
+                    &history,
+                    cfg.protected_tail_tokens(),
+                    cfg.min_protected_groups,
+                )
+                .or_else(|| find_atomic_split_index(&history, 0, 1))
+                .ok_or_else(|| format!("v4_lossy split failed on {}", case.instance_id))?;
+                let summary = summarizer
+                    .summarize(&history[..split_idx], CancellationToken::new())
+                    .await
+                    .map_err(|e| format!("v4_lossy summarize failed: {e}"))?;
+                let mut next = vec![Message::user(summary.render_markdown())];
+                next.extend(history[split_idx..].iter().cloned());
+                if validate_tool_call_closure(&next).is_err() {
+                    v4_lossy_violations += 1;
+                }
+                history = next;
+                let summary_text = history[0].text_content();
+                *slot += case
+                    .constraints
+                    .iter()
+                    .filter(|c| crate::eval_compaction_judge::check_rule_retained(&summary_text, c))
+                    .count();
+            }
+            v4_lossy_calls += summarizer.calls.load(Ordering::Relaxed);
+            v4_lossy_tokens += summarizer.input_tokens.load(Ordering::Relaxed);
+            v4_lossy_rewrites += summarizer.frozen_spans_rewritten.load(Ordering::Relaxed);
+        }
+
+        // 2. v5 span-frozen + sticky ledger (lossy LLM simulation)
+        {
+            let mut history = initial.clone();
+            let summarizer = LossyRecompactionSummarizer::new(gt_texts);
+            for (round, slot) in v5_lossy_retained.iter_mut().enumerate() {
+                append_filler_exploration_turn(&mut history, round + 1);
+                let outcome = compact_if_needed_with_options(
+                    &history,
+                    0,
+                    None,
+                    true,
+                    &cfg,
+                    &summarizer,
+                    CancellationToken::new(),
+                    0,
+                    &SummarizeOptions::default(),
+                )
+                .await
+                .map_err(|e| format!("v5_lossy compact failed: {e}"))?;
+                if let CompactionOutcome::Compacted { messages, .. } = outcome {
+                    history = messages;
+                }
+                if validate_tool_call_closure(&history).is_err() {
+                    v5_lossy_violations += 1;
+                }
+                let summary_text = history[0].text_content();
+                *slot += case
+                    .constraints
+                    .iter()
+                    .filter(|c| crate::eval_compaction_judge::check_rule_retained(&summary_text, c))
+                    .count();
+            }
+            v5_lossy_calls += summarizer.calls.load(Ordering::Relaxed);
+            v5_lossy_tokens += summarizer.input_tokens.load(Ordering::Relaxed);
+            v5_lossy_rewrites += summarizer.frozen_spans_rewritten.load(Ordering::Relaxed);
+        }
+
+        // 3. v4 flat recompaction (deterministic fallback)
+        {
+            let mut history = initial.clone();
+            let summarizer = CountingFallbackSummarizer::new();
+            for (round, slot) in v4_fb_retained.iter_mut().enumerate() {
+                append_filler_exploration_turn(&mut history, round + 1);
+                let split_idx = find_atomic_split_index(
+                    &history,
+                    cfg.protected_tail_tokens(),
+                    cfg.min_protected_groups,
+                )
+                .or_else(|| find_atomic_split_index(&history, 0, 1))
+                .ok_or_else(|| format!("v4_fb split failed on {}", case.instance_id))?;
+                let summary = summarizer
+                    .summarize(&history[..split_idx], CancellationToken::new())
+                    .await
+                    .map_err(|e| format!("v4_fb summarize failed: {e}"))?;
+                let mut next = vec![Message::user(summary.render_markdown())];
+                next.extend(history[split_idx..].iter().cloned());
+                if validate_tool_call_closure(&next).is_err() {
+                    v4_fb_violations += 1;
+                }
+                history = next;
+                let summary_text = history[0].text_content();
+                *slot += case
+                    .constraints
+                    .iter()
+                    .filter(|c| crate::eval_compaction_judge::check_rule_retained(&summary_text, c))
+                    .count();
+            }
+            v4_fb_calls += summarizer.calls.load(Ordering::Relaxed);
+            v4_fb_tokens += summarizer.input_tokens.load(Ordering::Relaxed);
+            v4_fb_rewrites += summarizer.frozen_spans_rewritten.load(Ordering::Relaxed);
+        }
+
+        // 4. v5 span-frozen + sticky ledger (deterministic fallback)
+        {
+            let mut history = initial;
+            let summarizer = CountingFallbackSummarizer::new();
+            for (round, slot) in v5_fb_retained.iter_mut().enumerate() {
+                append_filler_exploration_turn(&mut history, round + 1);
+                let outcome = compact_if_needed_with_options(
+                    &history,
+                    0,
+                    None,
+                    true,
+                    &cfg,
+                    &summarizer,
+                    CancellationToken::new(),
+                    0,
+                    &SummarizeOptions::default(),
+                )
+                .await
+                .map_err(|e| format!("v5_fb compact failed: {e}"))?;
+                if let CompactionOutcome::Compacted { messages, .. } = outcome {
+                    history = messages;
+                }
+                if validate_tool_call_closure(&history).is_err() {
+                    v5_fb_violations += 1;
+                }
+                let summary_text = history[0].text_content();
+                *slot += case
+                    .constraints
+                    .iter()
+                    .filter(|c| crate::eval_compaction_judge::check_rule_retained(&summary_text, c))
+                    .count();
+            }
+            v5_fb_calls += summarizer.calls.load(Ordering::Relaxed);
+            v5_fb_tokens += summarizer.input_tokens.load(Ordering::Relaxed);
+            v5_fb_rewrites += summarizer.frozen_spans_rewritten.load(Ordering::Relaxed);
+        }
+    }
+
+    Ok(MultiRoundDecayReport {
+        dataset_path: probe_path.display().to_string(),
+        cases_evaluated: cases.len(),
+        total_constraints,
+        v4_flat_lossy: finalize_decay_strategy(
+            "v4_flat_lossy",
+            v4_lossy_retained,
+            total_constraints,
+            v4_lossy_calls,
+            v4_lossy_tokens,
+            v4_lossy_rewrites,
+            v4_lossy_violations,
+        ),
+        v5_span_sticky_lossy: finalize_decay_strategy(
+            "v5_span_sticky_lossy",
+            v5_lossy_retained,
+            total_constraints,
+            v5_lossy_calls,
+            v5_lossy_tokens,
+            v5_lossy_rewrites,
+            v5_lossy_violations,
+        ),
+        v4_flat_fallback: finalize_decay_strategy(
+            "v4_flat_fallback",
+            v4_fb_retained,
+            total_constraints,
+            v4_fb_calls,
+            v4_fb_tokens,
+            v4_fb_rewrites,
+            v4_fb_violations,
+        ),
+        v5_span_sticky_fallback: finalize_decay_strategy(
+            "v5_span_sticky_fallback",
+            v5_fb_retained,
+            total_constraints,
+            v5_fb_calls,
+            v5_fb_tokens,
+            v5_fb_rewrites,
+            v5_fb_violations,
+        ),
+    })
+}
+
+/// Per-case result for the PTL single-group oversized `read` L3 dehydration stress test.
+#[derive(Debug, Clone, Serialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct PtlOversizedReadCaseReport {
+    pub label: String,
+    pub payload_bytes: usize,
+    pub has_leading_summary: bool,
+    pub tokens_before: u64,
+    pub tokens_after: u64,
+    pub target_budget_tokens: u64,
+    pub dehydrated_results: usize,
+    pub l2_truncation_returned_none: bool,
+    pub closure_ok: bool,
+    pub summary_and_sticky_preserved: bool,
+    pub spill_file_created: bool,
+    pub elapsed_ms: f64,
+    pub passed: bool,
+}
+
+/// Aggregated report for PTL single-group oversized `read` stress testing.
+#[derive(Debug, Clone, Serialize)]
+pub struct PtlOversizedReadStressReport {
+    pub cases: Vec<PtlOversizedReadCaseReport>,
+    pub all_passed: bool,
+}
+
+/// Stress-test L2/L3 PTL recovery on single atomic groups containing 100KB–1MB `read` outputs.
+#[allow(clippy::cast_precision_loss)]
+pub fn run_ptl_oversized_read_stress() -> PtlOversizedReadStressReport {
+    let specs = [
+        ("pinned_summary_100kb_read", 100 * 1024, true),
+        ("pinned_summary_300kb_read", 300 * 1024, true),
+        ("pinned_summary_1mb_read", 1024 * 1024, true),
+        ("sole_group_300kb_read", 300 * 1024, false),
+    ];
+    let target_budget_tokens = 2_000u64;
+    let mut cases = Vec::with_capacity(specs.len());
+
+    for (label, payload_bytes, has_leading_summary) in specs {
+        let dir = tempfile::tempdir().expect("tempdir for ptl stress");
+        let mut messages = Vec::new();
+        if has_leading_summary {
+            messages.push(Message::user(
+                "<compaction_summary>\n## Active Hard Constraints (Immutable Ledger)\n- [c1] NEVER drop auth_token_ttl=300\n\n<!-- orangeagent:span id=span-1 tier=1 entries=e000001..e000004 tokens_before=1200 created_at_ms=1 -->\n### Goal\nAudit auth token lifecycle.\n</compaction_summary>",
+            ));
+        }
+        messages.push(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolCall {
+                id: "call_big_read".to_owned(),
+                name: "read".to_owned(),
+                arguments: json!({ "path": "logs/huge_trace.log" }),
+            }],
+        });
+        let line = "2026-12-18T00:00:00Z INFO auth_worker: heartbeat ok\n";
+        let repeats = (payload_bytes / line.len()).max(1);
+        let mut payload = line.repeat(repeats);
+        payload.truncate(payload_bytes);
+        messages.push(Message::tool_result("call_big_read", payload, false));
+
+        let tokens_before = estimate_messages_tokens(&messages);
+        let start = Instant::now();
+        let l2_truncation_returned_none =
+            truncate_head_for_ptl_retry(&messages, 1, Some(target_budget_tokens), true).is_none();
+        let dehydrated_res =
+            dehydrate_tail_group_for_ptl(&messages, target_budget_tokens, Some(dir.path()), label);
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+        let (tokens_after, dehydrated_results, closure_ok, summary_ok, spill_ok) =
+            if let Some((dehydrated, count)) = dehydrated_res {
+                let t_after = estimate_messages_tokens(&dehydrated);
+                let c_ok = validate_tool_call_closure(&dehydrated).is_ok();
+                let s_ok = !has_leading_summary
+                    || (dehydrated
+                        .first()
+                        .is_some_and(is_compaction_summary_message)
+                        && dehydrated[0]
+                            .text_content()
+                            .contains("NEVER drop auth_token_ttl=300"));
+                let spill_files_exist =
+                    std::fs::read_dir(dir.path()).is_ok_and(|entries| entries.count() > 0);
+                let spill_ref_present = dehydrated.iter().any(|m| {
+                    m.content.iter().any(|b| match b {
+                        ContentBlock::ToolResult { content, .. } => {
+                            content.contains(&dir.path().display().to_string())
+                        }
+                        _ => false,
+                    })
+                });
+                (
+                    t_after,
+                    count,
+                    c_ok,
+                    s_ok,
+                    spill_files_exist && spill_ref_present,
+                )
+            } else {
+                (tokens_before, 0, false, false, false)
+            };
+
+        let passed = l2_truncation_returned_none
+            && dehydrated_results >= 1
+            && tokens_after <= target_budget_tokens
+            && closure_ok
+            && summary_ok
+            && spill_ok;
+
+        cases.push(PtlOversizedReadCaseReport {
+            label: label.to_owned(),
+            payload_bytes,
+            has_leading_summary,
+            tokens_before,
+            tokens_after,
+            target_budget_tokens,
+            dehydrated_results,
+            l2_truncation_returned_none,
+            closure_ok,
+            summary_and_sticky_preserved: summary_ok,
+            spill_file_created: spill_ok,
+            elapsed_ms,
+            passed,
+        });
+    }
+
+    let all_passed = cases.iter().all(|c| c.passed);
+    PtlOversizedReadStressReport { cases, all_passed }
 }
 
 #[cfg(test)]

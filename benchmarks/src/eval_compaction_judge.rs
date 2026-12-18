@@ -546,7 +546,7 @@ pub fn load_constraint_probe_cases(path: &Path) -> Result<Vec<ConstraintProbeCas
     Ok(cases)
 }
 
-fn check_rule_retained(summary_text: &str, c: &ProbeConstraint) -> bool {
+pub fn check_rule_retained(summary_text: &str, c: &ProbeConstraint) -> bool {
     let lower = summary_text.to_ascii_lowercase();
     let req_ok = c.required_any.is_empty()
         || c.required_any

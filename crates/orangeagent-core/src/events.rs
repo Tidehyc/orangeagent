@@ -47,6 +47,18 @@ pub enum AgentEvent {
         system_changed: bool,
         tools_changed: bool,
     },
+    /// Structured telemetry emitted whenever context compaction rewrites or trims history.
+    ContextCompacted {
+        mode: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        span_id: Option<String>,
+        tokens_before: u64,
+        tokens_after: u64,
+        compacted_messages: usize,
+        kept_messages: usize,
+        active_sticky_constraints: usize,
+        frozen_span_count: usize,
+    },
     TurnFinished {
         outcome: TurnOutcome,
     },

@@ -19,10 +19,12 @@ pub use bench_scheduler::{
 };
 pub use bench_tools_io::{ToolsIoBenchReport, run_tools_io_bench};
 pub use eval_compaction::{
-    CompactionEvalReport, LongMemEvalRetrievalReport, OpenHandsCompactionReport,
-    QuestionTypeRetrievalMetrics, default_longmemeval_sample_path,
-    default_openhands_trajectories_path, run_compaction_eval, run_compaction_eval_from_paths,
-    run_compaction_mechanism_checks,
+    CompactionEvalReport, LongMemEvalRetrievalReport, MultiRoundDecayReport,
+    MultiRoundDecayStrategyReport, OpenHandsCompactionReport, PtlOversizedReadCaseReport,
+    PtlOversizedReadStressReport, QuestionTypeRetrievalMetrics, RoundSurvivalMetrics,
+    default_longmemeval_sample_path, default_openhands_trajectories_path, run_compaction_eval,
+    run_compaction_eval_from_paths, run_compaction_mechanism_checks, run_multi_round_decay_bench,
+    run_multi_round_decay_bench_default, run_ptl_oversized_read_stress,
 };
 pub use eval_recovery_drift::{RecoveryDriftEvalReport, run_recovery_drift_eval};
 pub use eval_security::{

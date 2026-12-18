@@ -2,6 +2,7 @@ pub mod ask_user;
 pub mod bash;
 pub mod compact;
 pub mod edit;
+pub mod expand_span;
 pub mod glob;
 pub mod grep;
 pub mod read;

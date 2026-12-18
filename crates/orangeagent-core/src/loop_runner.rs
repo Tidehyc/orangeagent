@@ -15,7 +15,8 @@ use orangeagent_context::{
     CompactionConfig, CompactionRecord, CompactionSummarizer, ContextAssembler, ContextError,
     DEFAULT_OUTPUT_RESERVE_TOKENS, PrefixCheck, SpillConfig, SummarizeOptions, TurnToolOutputItem,
     dehydrate_tail_group_for_ptl, estimate_messages_tokens, estimate_system_tokens,
-    estimate_tools_tokens, truncate_head_for_ptl_retry,
+    estimate_tools_tokens, is_compaction_summary_message, parse_compaction_prefix,
+    truncate_head_for_ptl_retry,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
@@ -1106,6 +1107,7 @@ impl AgentLoop {
                     ),
                 },
             );
+            emit_context_compacted(events, "overflow", messages, &record);
             if ptl_target.is_none_or(|b| estimate_messages_tokens(messages) <= b) {
                 return OverflowRecovery::Recovered;
             }
@@ -1371,7 +1373,7 @@ impl AgentLoop {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn prepare_governance_before_model(
         &self,
         iterations: usize,
@@ -1404,6 +1406,21 @@ impl AgentLoop {
         }
         let last_input = (total_usage.input_tokens > 0).then_some(total_usage.input_tokens);
         let requested = gov.take_requested_compaction();
+        let mode_label = match &requested {
+            Some(CompactionRequest {
+                mode: CompactionRequestMode::Micro,
+                ..
+            }) => "micro",
+            Some(CompactionRequest {
+                mode: CompactionRequestMode::Prune,
+                ..
+            }) => "prune",
+            Some(CompactionRequest {
+                mode: CompactionRequestMode::Full,
+                ..
+            }) => "full",
+            None => "auto",
+        };
         let compacted = match requested {
             Some(CompactionRequest {
                 mode: CompactionRequestMode::Micro,
@@ -1470,6 +1487,7 @@ impl AgentLoop {
                     ),
                 },
             );
+            emit_context_compacted(events, mode_label, messages, &record);
         }
         Ok(())
     }
@@ -1996,6 +2014,40 @@ impl AgentLoop {
         );
         outcome
     }
+}
+
+fn emit_context_compacted(
+    events: Option<&EventSink>,
+    mode: &str,
+    messages: &[Message],
+    record: &CompactionRecord,
+) {
+    let (span_id, active_sticky_constraints, frozen_span_count) = messages
+        .first()
+        .filter(|msg| is_compaction_summary_message(msg))
+        .and_then(|msg| parse_compaction_prefix(&msg.text_content()))
+        .map_or(
+            (None, record.summary.hard_constraints.len(), 0),
+            |(ledger, spans)| {
+                let latest_span = spans.last().map(|s| s.span_id.clone());
+                let active = ledger.active_items().len();
+                let count = spans.len();
+                (latest_span, active, count)
+            },
+        );
+    emit(
+        events,
+        AgentEvent::ContextCompacted {
+            mode: mode.to_owned(),
+            span_id,
+            tokens_before: record.tokens_before,
+            tokens_after: record.tokens_after,
+            compacted_messages: record.compacted_message_count,
+            kept_messages: record.kept_message_count,
+            active_sticky_constraints,
+            frozen_span_count,
+        },
+    );
 }
 
 enum OverflowRecovery {
@@ -6321,5 +6373,101 @@ mod tests {
             .expect("c_old ToolResult should be present in prefix");
         assert!(pruned_c_old.starts_with("[Pruned by compact(prune): old search"));
         assert!(!pruned_c_old.contains("verbose verbose"));
+    }
+
+    #[tokio::test]
+    async fn step45_emits_context_compacted_event_with_span_and_sticky_counts() {
+        let provider = Arc::new(VcrProvider::from_interactions(
+            ProviderFamily::OpenAiChat,
+            vec![VcrInteraction {
+                request_hash: "ignored".into(),
+                model: "gpt-4o".into(),
+                initial_error: None,
+                items: vec![
+                    VcrItem::Event {
+                        event: StreamEvent::TextDelta {
+                            text: "Compaction observed.".into(),
+                        },
+                    },
+                    VcrItem::Event {
+                        event: StreamEvent::Done {
+                            reason: FinishReason::Stop,
+                        },
+                    },
+                ],
+            }],
+            false,
+        ));
+        let summarizer = Arc::new(orangeagent_context::DeterministicFallbackSummarizer);
+        let gov = ContextGovernance::new(
+            CompactionConfig {
+                context_window: 100_000,
+                watermark_ratio: 0.75,
+                protected_tail_ratio: 0.25,
+                min_protected_groups: 1,
+            },
+            SpillConfig::default(),
+            summarizer,
+            None,
+        );
+        let mut config = LoopConfig::new("gpt-4o");
+        config.force_compaction_at_iter = Some(1);
+
+        let agent = AgentLoop::new(provider, ToolRegistry::new(), CompositeHook::new(), config)
+            .with_context_governance(gov);
+
+        let mut messages = vec![
+            Message::user("MUST keep JWT expiry at 300s and never touch Cargo.lock."),
+            Message::assistant_text("Understood, checking config."),
+            Message::user("Now inspect the next module."),
+        ];
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = agent
+            .run_turn(
+                "turn_step45_event",
+                &mut messages,
+                &SteerQueue::new(),
+                Some(&tx),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        drop(tx);
+
+        let mut compacted_events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            if let AgentEvent::ContextCompacted {
+                mode,
+                span_id,
+                tokens_before,
+                tokens_after,
+                compacted_messages,
+                kept_messages,
+                active_sticky_constraints,
+                frozen_span_count,
+            } = ev
+            {
+                compacted_events.push((
+                    mode,
+                    span_id,
+                    tokens_before,
+                    tokens_after,
+                    compacted_messages,
+                    kept_messages,
+                    active_sticky_constraints,
+                    frozen_span_count,
+                ));
+            }
+        }
+        assert_eq!(compacted_events.len(), 1);
+        let (mode, span_id, before, after, compacted, kept, sticky, spans) = &compacted_events[0];
+        assert_eq!(mode, "auto");
+        assert_eq!(span_id.as_deref(), Some("span-1"));
+        assert!(*before > 0);
+        assert!(*after > 0);
+        assert!(*compacted >= 1);
+        assert!(*kept >= 1);
+        assert!(*sticky >= 1);
+        assert_eq!(*spans, 1);
     }
 }

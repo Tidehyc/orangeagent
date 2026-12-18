@@ -114,6 +114,25 @@ fn render_human_event<WOut: Write, WErr: Write>(
             )?;
             stderr.flush()?;
         }
+        AgentEvent::ContextCompacted {
+            mode,
+            span_id,
+            tokens_before,
+            tokens_after,
+            active_sticky_constraints,
+            frozen_span_count,
+            ..
+        } => {
+            close_open_streams(stdout, stderr, text_started, thinking_open)?;
+            let span_part = span_id
+                .as_deref()
+                .map_or_else(String::new, |sid| format!(" span={sid}"));
+            writeln!(
+                stderr,
+                "[compact] mode={mode}{span_part} tokens={tokens_before}->{tokens_after} spans={frozen_span_count} sticky={active_sticky_constraints}"
+            )?;
+            stderr.flush()?;
+        }
         AgentEvent::TurnFinished { outcome } => {
             close_open_streams(stdout, stderr, text_started, thinking_open)?;
             render_outcome_footer(outcome, stderr)?;
@@ -184,4 +203,44 @@ fn render_outcome_footer<WErr: Write>(
         }
     }
     stderr.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step45_renders_context_compacted_in_human_and_jsonl_modes() {
+        let ev = AgentEvent::ContextCompacted {
+            mode: "auto".into(),
+            span_id: Some("span-2".into()),
+            tokens_before: 12_000,
+            tokens_after: 3_400,
+            compacted_messages: 8,
+            kept_messages: 2,
+            active_sticky_constraints: 4,
+            frozen_span_count: 2,
+        };
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut text_started = false;
+        let mut thinking_open = false;
+        render_human_event(
+            &ev,
+            &mut stdout,
+            &mut stderr,
+            &mut text_started,
+            &mut thinking_open,
+        )
+        .expect("human render");
+        let err_str = String::from_utf8(stderr).expect("utf8");
+        assert!(
+            err_str.contains("[compact] mode=auto span=span-2 tokens=12000->3400 spans=2 sticky=4")
+        );
+
+        let json_str = serde_json::to_string(&ev).expect("json serialize");
+        assert!(json_str.contains("\"type\":\"context_compacted\""));
+        assert!(json_str.contains("\"span_id\":\"span-2\""));
+    }
 }

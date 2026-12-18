@@ -488,6 +488,7 @@ impl TuiState {
     }
 
     /// Process an [`AgentEvent`] emitted by `AgentLoop`.
+    #[allow(clippy::too_many_lines)]
     pub fn on_agent_event(&mut self, event: AgentEvent) {
         match event {
             AgentEvent::TurnStarted { turn_id } => {
@@ -570,6 +571,29 @@ impl TuiState {
                             "[prefix-drift] static prefix changed (system_changed={system_changed}, tools_changed={tools_changed}); prompt cache will miss"
                         ),
                         self.theme.warning_style(),
+                    ),
+                ]));
+            }
+            AgentEvent::ContextCompacted {
+                mode,
+                span_id,
+                tokens_before,
+                tokens_after,
+                active_sticky_constraints,
+                frozen_span_count,
+                ..
+            } => {
+                self.flush_markdown_to_scrollback();
+                let span_part = span_id
+                    .as_deref()
+                    .map_or_else(String::new, |sid| format!(" span={sid}"));
+                self.pending_scrollback.push(Line::from(vec![
+                    Span::styled("◈ ".to_owned(), self.theme.info_style()),
+                    Span::styled(
+                        format!(
+                            "[compact] mode={mode}{span_part} tokens={tokens_before}->{tokens_after} spans={frozen_span_count} sticky={active_sticky_constraints}"
+                        ),
+                        self.theme.info_style(),
                     ),
                 ]));
             }
@@ -1361,6 +1385,10 @@ fn summarize_tool_args(name: &str, args: &serde_json::Value) -> String {
             .get("query")
             .and_then(serde_json::Value::as_str)
             .map_or_else(String::new, |q| truncate_chars(q, 44)),
+        "expand_span" => args
+            .get("span_id")
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(String::new, |s| truncate_chars(s, 44)),
         "tool_call" => args
             .get("tool")
             .and_then(serde_json::Value::as_str)
@@ -1763,6 +1791,30 @@ mod tests {
                 .status_notice
                 .as_deref()
                 .is_some_and(|msg| msg.contains("Usage: /rename"))
+        );
+    }
+
+    #[test]
+    fn step45_tui_state_renders_context_compacted_event_to_scrollback() {
+        let mut state = TuiState::new("claude-sonnet-4-6", "/ws", None);
+        state.on_agent_event(AgentEvent::ContextCompacted {
+            mode: "full".into(),
+            span_id: Some("span-1".into()),
+            tokens_before: 9_000,
+            tokens_after: 2_100,
+            compacted_messages: 6,
+            kept_messages: 2,
+            active_sticky_constraints: 3,
+            frozen_span_count: 1,
+        });
+        let lines = state.drain_scrollback();
+        let rendered: String = lines
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("[compact] mode=full span=span-1 tokens=9000->2100 spans=1 sticky=3")
         );
     }
 }

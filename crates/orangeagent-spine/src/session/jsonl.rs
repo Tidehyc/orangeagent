@@ -4,8 +4,12 @@ use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use async_trait::async_trait;
 use orangeagent_ai::{Message, TokenUsage};
-use orangeagent_core::StickyConstraint;
+use orangeagent_core::{
+    ConstraintStatus, RecalledSpan, RecalledSpanEntry, STICKY_LEDGER_HEADING, SpanRecallSink,
+    StickyConstraint, parse_compaction_prefix,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -191,6 +195,19 @@ impl JsonlSessionStore {
 
     /// Open an existing JSONL session file, automatically repairing a crash-truncated last line.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, SessionStoreError> {
+        Self::open_with_repair(path, true)
+    }
+
+    /// Open an existing JSONL session file strictly read-only without truncating or modifying
+    /// the underlying file on disk.
+    pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self, SessionStoreError> {
+        Self::open_with_repair(path, false)
+    }
+
+    fn open_with_repair(
+        path: impl AsRef<Path>,
+        repair_tail: bool,
+    ) -> Result<Self, SessionStoreError> {
         let path = path.as_ref().to_path_buf();
         let mut raw = Vec::new();
         File::open(&path)?.read_to_end(&mut raw)?;
@@ -208,7 +225,7 @@ impl JsonlSessionStore {
         };
 
         let parsed = parse_jsonl_with_tail_recovery(&raw)?;
-        if parsed.repaired {
+        if parsed.repaired && repair_tail {
             truncate_file(&path, parsed.valid_prefix_bytes)?;
         }
 
@@ -448,16 +465,24 @@ impl JsonlSessionStore {
                     EntryKind::Compaction {
                         summary,
                         first_kept_entry_id,
+                        sticky_constraints,
                         ..
-                    } => Some((idx, summary.as_str(), first_kept_entry_id.as_deref())),
+                    } => Some((
+                        idx,
+                        summary.as_str(),
+                        first_kept_entry_id.as_deref(),
+                        sticky_constraints.as_deref(),
+                    )),
                     _ => None,
                 });
 
         let mut messages = Vec::new();
 
-        if let Some((compaction_idx, summary, first_kept)) = latest_compaction {
+        if let Some((compaction_idx, summary, first_kept, sticky_constraints)) = latest_compaction {
+            let rendered_summary =
+                render_compaction_with_sticky_ledger(summary, sticky_constraints);
             messages.push(Message::user(format!(
-                "<compaction_summary>\n{summary}\n</compaction_summary>"
+                "<compaction_summary>\n{rendered_summary}\n</compaction_summary>"
             )));
 
             if let Some(kept_id) = first_kept
@@ -486,6 +511,199 @@ impl JsonlSessionStore {
             }
         }
         Ok(messages)
+    }
+
+    /// Return `(had_prior_compaction, entry_ids)` for all active `EntryKind::Message` nodes
+    /// since the latest [`EntryKind::Compaction`] on `leaf_id` (or `active_leaf_id`).
+    pub fn active_message_entry_ids_since_last_compaction(
+        &self,
+        leaf_id: Option<&str>,
+    ) -> Result<(bool, Vec<String>), SessionStoreError> {
+        let chain = self.branch_entries(leaf_id)?;
+        let latest_compaction =
+            chain
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(idx, entry)| match &entry.kind {
+                    EntryKind::Compaction {
+                        first_kept_entry_id,
+                        ..
+                    } => Some((idx, first_kept_entry_id.as_deref())),
+                    _ => None,
+                });
+
+        let mut ids = Vec::new();
+        if let Some((compaction_idx, first_kept)) = latest_compaction {
+            if let Some(kept_id) = first_kept
+                && let Some(kept_idx) = chain[..compaction_idx]
+                    .iter()
+                    .position(|entry| entry.id == kept_id)
+            {
+                for entry in &chain[kept_idx..compaction_idx] {
+                    if matches!(entry.kind, EntryKind::Message { .. }) {
+                        ids.push(entry.id.clone());
+                    }
+                }
+            }
+            for entry in &chain[compaction_idx + 1..] {
+                if matches!(entry.kind, EntryKind::Message { .. }) {
+                    ids.push(entry.id.clone());
+                }
+            }
+            return Ok((true, ids));
+        }
+
+        for entry in chain {
+            if matches!(entry.kind, EntryKind::Message { .. }) {
+                ids.push(entry.id.clone());
+            }
+        }
+        Ok((false, ids))
+    }
+
+    /// Return the latest persisted `sticky_constraints` from [`EntryKind::Compaction`] along
+    /// `leaf_id` (or `active_leaf_id`).
+    pub fn latest_sticky_constraints(
+        &self,
+        leaf_id: Option<&str>,
+    ) -> Result<Vec<StickyConstraint>, SessionStoreError> {
+        let chain = self.branch_entries(leaf_id)?;
+        Ok(chain
+            .iter()
+            .rev()
+            .find_map(|entry| match &entry.kind {
+                EntryKind::Compaction {
+                    sticky_constraints: Some(items),
+                    ..
+                } => Some(items.clone()),
+                _ => None,
+            })
+            .unwrap_or_default())
+    }
+
+    /// Recall the raw persisted messages covered by `span_id` along the active branch.
+    #[allow(clippy::too_many_lines)]
+    pub fn recall_span(
+        &self,
+        span_id: &str,
+        max_entries: usize,
+    ) -> Result<Option<RecalledSpan>, SessionStoreError> {
+        let chain = self.branch_entries(None)?;
+
+        let mut resolved: Option<(u8, Option<String>, Option<String>)> =
+            chain.iter().rev().find_map(|entry| match &entry.kind {
+                EntryKind::Compaction {
+                    span_id: Some(sid),
+                    tier,
+                    covered_from_entry_id,
+                    covered_to_entry_id,
+                    ..
+                } if sid == span_id => Some((
+                    tier.unwrap_or(1),
+                    covered_from_entry_id.clone(),
+                    covered_to_entry_id.clone(),
+                )),
+                _ => None,
+            });
+
+        if resolved.is_none() {
+            resolved = chain.iter().rev().find_map(|entry| match &entry.kind {
+                EntryKind::Compaction { summary, .. } => {
+                    let (_, spans) = parse_compaction_prefix(summary)?;
+                    spans
+                        .into_iter()
+                        .find(|s| s.span_id == span_id)
+                        .map(|s| (s.tier, s.covered_from_entry_id, s.covered_to_entry_id))
+                }
+                _ => None,
+            });
+        }
+
+        if let Some((lo, hi)) = parse_rollup_span_bounds(span_id) {
+            let needs_backfill = resolved
+                .as_ref()
+                .is_none_or(|(_, from, to)| from.is_none() || to.is_none());
+            if needs_backfill {
+                let (bf_from, bf_to) = resolve_rollup_bounds_from_chain(&chain, lo, hi);
+                match &mut resolved {
+                    Some((tier, from, to)) => {
+                        *tier = 2;
+                        if from.is_none() {
+                            *from = bf_from;
+                        }
+                        if to.is_none() {
+                            *to = bf_to;
+                        }
+                    }
+                    None if bf_from.is_some() || bf_to.is_some() => {
+                        resolved = Some((2, bf_from, bf_to));
+                    }
+                    None => {}
+                }
+            }
+        }
+
+        let Some((tier, covered_from, covered_to)) = resolved else {
+            return Ok(None);
+        };
+
+        if covered_from.is_none() && covered_to.is_none() {
+            return Ok(Some(RecalledSpan {
+                span_id: span_id.to_owned(),
+                tier,
+                covered_from_entry_id: None,
+                covered_to_entry_id: None,
+                entries: Vec::new(),
+                total_entries: 0,
+                truncated: false,
+            }));
+        }
+
+        let from_idx = match &covered_from {
+            Some(id) => chain
+                .iter()
+                .position(|e| e.id == *id)
+                .ok_or_else(|| SessionStoreError::UnknownEntry(id.clone()))?,
+            None => 0,
+        };
+        let to_idx = match &covered_to {
+            Some(id) => chain
+                .iter()
+                .position(|e| e.id == *id)
+                .ok_or_else(|| SessionStoreError::UnknownEntry(id.clone()))?,
+            None => chain.len().saturating_sub(1),
+        };
+        if from_idx > to_idx {
+            return Err(SessionStoreError::InvalidOperation(format!(
+                "span `{span_id}` has inverted entry bounds ({from_idx} > {to_idx})"
+            )));
+        }
+
+        let mut entries: Vec<RecalledSpanEntry> = chain[from_idx..=to_idx]
+            .iter()
+            .filter_map(|entry| match &entry.kind {
+                EntryKind::Message { message, .. } => Some(RecalledSpanEntry {
+                    entry_id: entry.id.clone(),
+                    timestamp_ms: entry.timestamp_ms,
+                    message: message.clone(),
+                }),
+                _ => None,
+            })
+            .collect();
+        let total_entries = entries.len();
+        let truncated = total_entries > max_entries;
+        entries.truncate(max_entries);
+
+        Ok(Some(RecalledSpan {
+            span_id: span_id.to_owned(),
+            tier,
+            covered_from_entry_id: covered_from,
+            covered_to_entry_id: covered_to,
+            entries,
+            total_entries,
+            truncated,
+        }))
     }
 
     /// Return all direct content children (`Message` / `Compaction`) of `parent_id`.
@@ -586,6 +804,142 @@ impl JsonlSessionStore {
             self.order.push(id.clone());
         }
         self.entries.insert(id, entry);
+    }
+}
+
+fn render_compaction_with_sticky_ledger(
+    summary: &str,
+    sticky_constraints: Option<&[StickyConstraint]>,
+) -> String {
+    let Some(items) = sticky_constraints else {
+        return summary.to_owned();
+    };
+    if summary.contains(STICKY_LEDGER_HEADING) {
+        return summary.to_owned();
+    }
+    let active: Vec<&StickyConstraint> = items
+        .iter()
+        .filter(|it| matches!(it.status, ConstraintStatus::Active) && !it.text.trim().is_empty())
+        .collect();
+    if active.is_empty() {
+        return summary.to_owned();
+    }
+    let mut header = String::from(STICKY_LEDGER_HEADING);
+    for item in active {
+        header.push_str("\n- [");
+        header.push_str(&item.id);
+        header.push_str("] ");
+        header.push_str(item.text.trim());
+    }
+    if summary.trim().is_empty() {
+        header
+    } else {
+        format!("{header}\n\n{summary}")
+    }
+}
+
+fn parse_rollup_span_bounds(span_id: &str) -> Option<(usize, usize)> {
+    let rest = span_id.strip_prefix("rollup-span-")?;
+    let (lo_str, hi_str) = rest.split_once("..span-")?;
+    let lo = lo_str.parse::<usize>().ok()?;
+    let hi = hi_str.parse::<usize>().ok()?;
+    Some((lo, hi))
+}
+
+fn parse_raw_span_num(span_id: &str) -> Option<usize> {
+    span_id.strip_prefix("span-")?.parse::<usize>().ok()
+}
+
+fn resolve_rollup_bounds_from_chain(
+    chain: &[&SessionEntry],
+    lo: usize,
+    hi: usize,
+) -> (Option<String>, Option<String>) {
+    let mut min_k: Option<(usize, String)> = None;
+    let mut max_k: Option<(usize, String)> = None;
+
+    let mut consider = |k: usize, from: Option<&str>, to: Option<&str>| {
+        if k < lo || k > hi {
+            return;
+        }
+        if let Some(f) = from
+            && min_k.as_ref().is_none_or(|(mk, _)| k < *mk)
+        {
+            min_k = Some((k, f.to_owned()));
+        }
+        if let Some(t) = to
+            && max_k.as_ref().is_none_or(|(mk, _)| k >= *mk)
+        {
+            max_k = Some((k, t.to_owned()));
+        }
+    };
+
+    for entry in chain {
+        if let EntryKind::Compaction {
+            summary,
+            span_id,
+            covered_from_entry_id,
+            covered_to_entry_id,
+            ..
+        } = &entry.kind
+        {
+            if let Some(sid) = span_id
+                && let Some(k) = parse_raw_span_num(sid)
+            {
+                consider(
+                    k,
+                    covered_from_entry_id.as_deref(),
+                    covered_to_entry_id.as_deref(),
+                );
+            }
+            if let Some((_, spans)) = parse_compaction_prefix(summary) {
+                for span in spans {
+                    if let Some(k) = parse_raw_span_num(&span.span_id) {
+                        consider(
+                            k,
+                            span.covered_from_entry_id.as_deref(),
+                            span.covered_to_entry_id.as_deref(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    (min_k.map(|(_, id)| id), max_k.map(|(_, id)| id))
+}
+
+/// Read-only [`SpanRecallSink`] backed by [`JsonlSessionStore::open_readonly`].
+#[derive(Debug, Clone)]
+pub struct JsonlSpanRecallSink {
+    path: PathBuf,
+}
+
+impl JsonlSpanRecallSink {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+}
+
+#[async_trait]
+impl SpanRecallSink for JsonlSpanRecallSink {
+    async fn recall_span(
+        &self,
+        span_id: &str,
+        max_entries: usize,
+    ) -> Result<Option<RecalledSpan>, String> {
+        let path = self.path.clone();
+        let span_id = span_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let store = JsonlSessionStore::open_readonly(&path).map_err(|err| {
+                format!("failed to open session store `{}`: {err}", path.display())
+            })?;
+            store
+                .recall_span(&span_id, max_entries)
+                .map_err(|err| format!("failed to recall span `{span_id}`: {err}"))
+        })
+        .await
+        .map_err(|err| format!("span recall task panicked: {err}"))?
     }
 }
 
@@ -1085,5 +1439,236 @@ mod tests {
         assert!(!last_line.contains("span_id"));
         assert!(!last_line.contains("\"tier\""));
         assert!(!last_line.contains("sticky_constraints"));
+    }
+
+    #[test]
+    fn step45_open_readonly_does_not_truncate_corrupted_tail() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("readonly_crash.jsonl");
+
+        let mut store = JsonlSessionStore::create(&path, "sess-ro", "/repo", None).expect("create");
+        store
+            .append_message(Message::user("valid line"), None, None, None)
+            .expect("append");
+        drop(store);
+
+        let mut file = OpenOptions::new().append(true).open(&path).expect("open");
+        file.write_all(b"{\"id\":\"e000099\",\"broken\":")
+            .expect("write partial");
+        drop(file);
+        let size_before = std::fs::metadata(&path).expect("meta").len();
+
+        let ro = JsonlSessionStore::open_readonly(&path).expect("open_readonly");
+        assert!(ro.load_report().repaired);
+        assert_eq!(ro.branch_messages(None).expect("msgs").len(), 1);
+        let size_after = std::fs::metadata(&path).expect("meta after").len();
+        assert_eq!(
+            size_before, size_after,
+            "open_readonly must not mutate disk"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn step45_recall_span_respects_bounds_truncation_rollup_and_branch_isolation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("recall.jsonl");
+
+        let mut store =
+            JsonlSessionStore::create(&path, "sess-recall", "/repo", None).expect("create");
+        let m1 = store
+            .append_message(Message::user("turn 1 user"), None, None, None)
+            .expect("m1")
+            .id
+            .clone();
+        let m2 = store
+            .append_message(
+                Message::assistant_text("turn 1 assistant"),
+                None,
+                None,
+                None,
+            )
+            .expect("m2")
+            .id
+            .clone();
+        let m3 = store
+            .append_message(Message::user("turn 2 user"), None, None, None)
+            .expect("m3")
+            .id
+            .clone();
+
+        let c1_id = store
+            .append_compaction_with_span(
+                "<!-- orangeagent:span id=span-1 tier=1 entries=e000002..e000004 tokens_before=100 created_at_ms=1 -->\n### Goal\nPhase 1",
+                None,
+                100,
+                CompactionSpanMeta {
+                    span_id: Some("span-1".into()),
+                    tier: Some(1),
+                    covered_from_entry_id: Some(m1.clone()),
+                    covered_to_entry_id: Some(m3.clone()),
+                    sticky_constraints: None,
+                },
+            )
+            .expect("c1")
+            .id
+            .clone();
+
+        let m4 = store
+            .append_message(Message::user("turn 3 user"), None, None, None)
+            .expect("m4")
+            .id
+            .clone();
+        store
+            .append_compaction_with_span(
+                "<!-- orangeagent:span id=span-1 tier=1 entries=e000002..e000004 tokens_before=100 created_at_ms=1 -->\n### Goal\nPhase 1\n\n<!-- orangeagent:span id=span-2 tier=1 entries=e000006..e000006 tokens_before=50 created_at_ms=2 -->\n### Goal\nPhase 2",
+                None,
+                150,
+                CompactionSpanMeta {
+                    span_id: Some("span-2".into()),
+                    tier: Some(1),
+                    covered_from_entry_id: Some(m4.clone()),
+                    covered_to_entry_id: Some(m4.clone()),
+                    sticky_constraints: None,
+                },
+            )
+            .expect("c2");
+
+        // Rollup entry referencing span-1..span-2 without explicit covered_from/to on top-level
+        store
+            .append_compaction_with_span(
+                "<!-- orangeagent:span id=rollup-span-1..span-2 tier=2 entries=-..- tokens_before=150 created_at_ms=3 -->\n### Goal\nRolled up",
+                None,
+                200,
+                CompactionSpanMeta {
+                    span_id: Some("rollup-span-1..span-2".into()),
+                    tier: Some(2),
+                    covered_from_entry_id: None,
+                    covered_to_entry_id: None,
+                    sticky_constraints: None,
+                },
+            )
+            .expect("c_rollup");
+
+        let recalled = store
+            .recall_span("span-1", 10)
+            .expect("recall")
+            .expect("some");
+        assert_eq!(recalled.total_entries, 3);
+        assert!(!recalled.truncated);
+        assert_eq!(recalled.entries[0].entry_id, m1);
+        assert_eq!(recalled.entries[1].entry_id, m2);
+        assert_eq!(recalled.entries[2].entry_id, m3);
+
+        let truncated = store
+            .recall_span("span-1", 2)
+            .expect("trunc")
+            .expect("some");
+        assert_eq!(truncated.total_entries, 3);
+        assert!(truncated.truncated);
+        assert_eq!(truncated.entries.len(), 2);
+
+        let rollup = store
+            .recall_span("rollup-span-1..span-2", 20)
+            .expect("rollup")
+            .expect("some");
+        assert_eq!(rollup.tier, 2);
+        assert_eq!(rollup.covered_from_entry_id.as_deref(), Some(m1.as_str()));
+        assert_eq!(rollup.covered_to_entry_id.as_deref(), Some(m4.as_str()));
+        assert_eq!(rollup.total_entries, 4);
+
+        assert!(
+            store
+                .recall_span("span-999", 10)
+                .expect("unknown")
+                .is_none()
+        );
+
+        // Fork back to c1 and verify span-2 is not leaked on the new branch while span-1 remains
+        store
+            .switch_branch(&c1_id, Some("fork".into()))
+            .expect("switch");
+        assert!(store.recall_span("span-2", 10).expect("forked").is_none());
+
+        // Verify JsonlSpanRecallSink async wrapper works read-only
+        let sink = JsonlSpanRecallSink::new(&path);
+        let via_sink = sink
+            .recall_span("span-1", 10)
+            .await
+            .expect("sink ok")
+            .expect("span-1");
+        assert_eq!(via_sink.total_entries, 3);
+    }
+
+    #[test]
+    fn step45_branch_messages_restores_sticky_constraints_without_duplication() {
+        use orangeagent_core::ConstraintStatus;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("sticky.jsonl");
+        let mut store =
+            JsonlSessionStore::create(&path, "sess-sticky", "/repo", None).expect("create");
+        store
+            .append_message(Message::user("hi"), None, None, None)
+            .expect("m1");
+
+        let c1 = StickyConstraint {
+            id: "c1".into(),
+            text: "NEVER drop auth_token_ttl=300".into(),
+            source_turn: 1,
+            status: ConstraintStatus::Active,
+        };
+        let c2 = StickyConstraint {
+            id: "c2".into(),
+            text: "Obsolete rule".into(),
+            source_turn: 1,
+            status: ConstraintStatus::Superseded {
+                by_id: "c1".into(),
+                reason: "replaced".into(),
+            },
+        };
+
+        // Summary without STICKY_LEDGER_HEADING -> branch_messages should prepend active items
+        store
+            .append_compaction_with_span(
+                "### Goal\nKeep auth working",
+                None,
+                500,
+                CompactionSpanMeta {
+                    span_id: Some("span-1".into()),
+                    tier: Some(1),
+                    covered_from_entry_id: None,
+                    covered_to_entry_id: None,
+                    sticky_constraints: Some(vec![c1.clone(), c2.clone()]),
+                },
+            )
+            .expect("compaction 1");
+        let msgs = store.branch_messages(None).expect("msgs 1");
+        let text = msgs[0].text_content();
+        assert!(text.contains(STICKY_LEDGER_HEADING));
+        assert!(text.contains("- [c1] NEVER drop auth_token_ttl=300"));
+        assert!(!text.contains("Obsolete rule"));
+
+        // Summary already containing STICKY_LEDGER_HEADING -> must not duplicate
+        let already = format!(
+            "{STICKY_LEDGER_HEADING}\n- [c1] NEVER drop auth_token_ttl=300\n\n### Goal\nKeep auth working"
+        );
+        store
+            .append_compaction_with_span(
+                already,
+                None,
+                600,
+                CompactionSpanMeta {
+                    span_id: Some("span-1".into()),
+                    tier: Some(1),
+                    covered_from_entry_id: None,
+                    covered_to_entry_id: None,
+                    sticky_constraints: Some(vec![c1]),
+                },
+            )
+            .expect("compaction 2");
+        let msgs2 = store.branch_messages(None).expect("msgs 2");
+        let text2 = msgs2[0].text_content();
+        assert_eq!(text2.matches(STICKY_LEDGER_HEADING).count(), 1);
     }
 }
