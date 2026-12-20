@@ -20,7 +20,7 @@ pub use loop_runner::{
 };
 pub use orangeagent_context::{
     ConstraintStatus, FrozenSpanSummary, STICKY_LEDGER_HEADING, StickyConstraint,
-    parse_compaction_prefix,
+    StickyConstraintLedger, parse_compaction_prefix,
 };
 pub use outcome::TurnOutcome;
 pub use recovery::{RecoveryConfig, RecoveryState, TransientDecision, parse_tool_arguments};

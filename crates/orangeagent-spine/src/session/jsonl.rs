@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use orangeagent_ai::{Message, TokenUsage};
 use orangeagent_core::{
-    ConstraintStatus, RecalledSpan, RecalledSpanEntry, STICKY_LEDGER_HEADING, SpanRecallSink,
-    StickyConstraint, parse_compaction_prefix,
+    RecalledSpan, RecalledSpanEntry, STICKY_LEDGER_HEADING, SpanRecallSink, StickyConstraint,
+    StickyConstraintLedger, parse_compaction_prefix,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -814,22 +814,16 @@ fn render_compaction_with_sticky_ledger(
     let Some(items) = sticky_constraints else {
         return summary.to_owned();
     };
-    if summary.contains(STICKY_LEDGER_HEADING) {
+    if summary.contains(STICKY_LEDGER_HEADING) || summary.contains("<!-- orangeagent:ledger ") {
         return summary.to_owned();
     }
-    let active: Vec<&StickyConstraint> = items
-        .iter()
-        .filter(|it| matches!(it.status, ConstraintStatus::Active) && !it.text.trim().is_empty())
-        .collect();
-    if active.is_empty() {
+    let ledger = StickyConstraintLedger {
+        items: items.to_vec(),
+        min_next_id: 0,
+    };
+    let header = ledger.render_markdown();
+    if header.is_empty() {
         return summary.to_owned();
-    }
-    let mut header = String::from(STICKY_LEDGER_HEADING);
-    for item in active {
-        header.push_str("\n- [");
-        header.push_str(&item.id);
-        header.push_str("] ");
-        header.push_str(item.text.trim());
     }
     if summary.trim().is_empty() {
         header

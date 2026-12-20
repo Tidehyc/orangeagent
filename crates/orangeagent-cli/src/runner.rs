@@ -13,11 +13,11 @@ use orangeagent_ai::{
 };
 use orangeagent_context::{
     CompactionConfig, CompactionRecord, ResilientCompactionSummarizer, SpillConfig,
-    is_compaction_summary_message, parse_compaction_prefix, render_compaction_prefix,
+    StickyConstraintLedger, is_compaction_summary_message, parse_compaction_prefix,
+    render_compaction_prefix,
 };
 use orangeagent_core::{
-    AgentLoop, CompositeHook, ConstraintStatus, ContextGovernance, LoopConfig, SteerQueue,
-    StickyConstraint, ToolRegistry, TurnOutcome,
+    AgentLoop, CompositeHook, ContextGovernance, LoopConfig, SteerQueue, ToolRegistry, TurnOutcome,
 };
 use orangeagent_harness::{
     AskUserBroker, AskUserTool, ChannelSubagentSink, CompactTool, DEFAULT_MCP_LAZY_THRESHOLD,
@@ -1204,22 +1204,25 @@ pub(crate) fn persist_turn_with_compaction(
                 }
             }
 
-            let merged_sticky =
-                merge_sticky_constraints_for_persistence(&prior_sticky, &ledger.items);
+            let effective_ledger = record.sticky_ledger.as_ref().unwrap_or(&ledger);
+            let merged_ledger =
+                StickyConstraintLedger::merge_for_persistence(&prior_sticky, effective_ledger);
             let span_meta = match spans.last() {
                 Some(latest) => CompactionSpanMeta {
                     span_id: Some(latest.span_id.clone()),
                     tier: Some(latest.tier),
                     covered_from_entry_id: latest.covered_from_entry_id.clone(),
                     covered_to_entry_id: latest.covered_to_entry_id.clone(),
-                    sticky_constraints: (!merged_sticky.is_empty()).then_some(merged_sticky),
+                    sticky_constraints: (!merged_ledger.items.is_empty())
+                        .then_some(merged_ledger.items.clone()),
                 },
                 None => CompactionSpanMeta {
-                    sticky_constraints: (!merged_sticky.is_empty()).then_some(merged_sticky),
+                    sticky_constraints: (!merged_ledger.items.is_empty())
+                        .then_some(merged_ledger.items.clone()),
                     ..CompactionSpanMeta::default()
                 },
             };
-            let summary_text = render_compaction_prefix(&ledger, &spans);
+            let summary_text = render_compaction_prefix(&merged_ledger, &spans);
             store
                 .append_compaction_with_span(summary_text, None, record.tokens_before, span_meta)
                 .map_err(|err| format!("failed to persist v5 compaction entry: {err}"))?;
@@ -1281,30 +1284,6 @@ fn resolve_rollup_bounds_from_map(
         }
     }
     (min_k.map(|(_, id)| id), max_k.map(|(_, id)| id))
-}
-
-fn merge_sticky_constraints_for_persistence(
-    prior: &[StickyConstraint],
-    current: &[StickyConstraint],
-) -> Vec<StickyConstraint> {
-    let prior_source_turns: HashMap<&str, usize> = prior
-        .iter()
-        .filter(|c| matches!(c.status, ConstraintStatus::Active))
-        .map(|c| (c.id.as_str(), c.source_turn))
-        .collect();
-    let mut merged: Vec<StickyConstraint> = prior
-        .iter()
-        .filter(|c| !matches!(c.status, ConstraintStatus::Active))
-        .cloned()
-        .collect();
-    for item in current {
-        let mut cloned = item.clone();
-        if let Some(&turn) = prior_source_turns.get(cloned.id.as_str()) {
-            cloned.source_turn = turn;
-        }
-        merged.push(cloned);
-    }
-    merged
 }
 
 pub(crate) fn persist_turn_messages(
@@ -2541,6 +2520,7 @@ mod tests {
             kept_message_count: 1,
             tokens_before: 500,
             tokens_after: 300,
+            sticky_ledger: None,
         };
         persist_turn_with_compaction(
             &mut store,
@@ -2581,5 +2561,126 @@ mod tests {
             .await;
         assert!(!tool_out.is_error);
         assert!(tool_out.content.contains("JWT expiry at 300s"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn persist_turn_with_compaction_preserves_superseded_audit_and_source_turn_in_jsonl() {
+        use orangeagent_context::{CompactionSummary, ConstraintStatus, FrozenSpanSummary};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("session.jsonl");
+        let mut store = JsonlSessionStore::create(
+            &path,
+            "test-supersede",
+            temp.path().display().to_string(),
+            None,
+        )
+        .expect("create");
+
+        // Turn 1: c1 active with source_turn = 1
+        let mut ledger1 = StickyConstraintLedger::default();
+        ledger1.merge_active(&["MUST use timeout 30s".into()], 1);
+        let span1 = FrozenSpanSummary {
+            span_id: "span-1".into(),
+            tier: 1,
+            covered_from_entry_id: None,
+            covered_to_entry_id: None,
+            label: "Turn 1".into(),
+            summary: CompactionSummary {
+                goal: "Turn 1".into(),
+                ..Default::default()
+            },
+            tokens_before: 200,
+            created_at_ms: 1,
+        };
+        let msgs1 = vec![
+            Message::user(render_compaction_prefix(
+                &ledger1,
+                std::slice::from_ref(&span1),
+            )),
+            Message::user("Continue"),
+        ];
+        let rec1 = CompactionRecord {
+            summary: span1.summary.clone(),
+            compacted_message_count: 1,
+            kept_message_count: 1,
+            tokens_before: 200,
+            tokens_after: 100,
+            sticky_ledger: Some(ledger1.clone()),
+        };
+        persist_turn_with_compaction(
+            &mut store,
+            &msgs1,
+            0,
+            Some(&rec1),
+            "gpt-4o",
+            TokenUsage::default(),
+            None,
+            None,
+        )
+        .expect("persist turn 1");
+
+        // Turn 2: c1 superseded by c2, c2 active
+        let mut ledger2 = ledger1;
+        ledger2.merge_active(&["MUST use timeout 60s".into()], 2);
+        assert!(ledger2.supersede("c1", "c2", "raised timeout to 60s"));
+        let span2 = FrozenSpanSummary {
+            span_id: "span-2".into(),
+            tier: 1,
+            covered_from_entry_id: None,
+            covered_to_entry_id: None,
+            label: "Turn 2".into(),
+            summary: CompactionSummary {
+                goal: "Turn 2".into(),
+                ..Default::default()
+            },
+            tokens_before: 300,
+            created_at_ms: 2,
+        };
+        let msgs2 = vec![
+            Message::user(render_compaction_prefix(&ledger2, &[span1, span2.clone()])),
+            Message::user("Next"),
+        ];
+        let rec2 = CompactionRecord {
+            summary: span2.summary,
+            compacted_message_count: 2,
+            kept_message_count: 1,
+            tokens_before: 300,
+            tokens_after: 120,
+            sticky_ledger: Some(ledger2),
+        };
+        persist_turn_with_compaction(
+            &mut store,
+            &msgs2,
+            1,
+            Some(&rec2),
+            "gpt-4o",
+            TokenUsage::default(),
+            None,
+            None,
+        )
+        .expect("persist turn 2");
+
+        let persisted = store
+            .latest_sticky_constraints(None)
+            .expect("latest sticky");
+        assert_eq!(persisted.len(), 2);
+        assert_eq!(persisted[0].id, "c1");
+        assert_eq!(persisted[0].source_turn, 1);
+        assert_eq!(
+            persisted[0].status,
+            ConstraintStatus::Superseded {
+                by_id: "c2".into(),
+                reason: "raised timeout to 60s".into(),
+            }
+        );
+        assert_eq!(persisted[1].id, "c2");
+        assert_eq!(persisted[1].status, ConstraintStatus::Active);
+
+        let reconstructed = store.branch_messages(None).expect("reconstruct");
+        let head = reconstructed[0].text_content();
+        assert!(head.contains("MUST use timeout 60s"));
+        assert!(!head.contains("MUST use timeout 30s"));
     }
 }

@@ -13,10 +13,10 @@ use orangeagent_ai::{
 };
 use orangeagent_context::{
     CompactionConfig, CompactionRecord, CompactionSummarizer, ContextAssembler, ContextError,
-    DEFAULT_OUTPUT_RESERVE_TOKENS, PrefixCheck, SpillConfig, SummarizeOptions, TurnToolOutputItem,
-    dehydrate_tail_group_for_ptl, estimate_messages_tokens, estimate_system_tokens,
-    estimate_tools_tokens, is_compaction_summary_message, parse_compaction_prefix,
-    truncate_head_for_ptl_retry,
+    DEFAULT_OUTPUT_RESERVE_TOKENS, PrefixCheck, SpillConfig, StickyConstraintLedger,
+    SummarizeOptions, TurnToolOutputItem, dehydrate_tail_group_for_ptl, estimate_messages_tokens,
+    estimate_system_tokens, estimate_tools_tokens, is_compaction_summary_message,
+    parse_compaction_prefix, truncate_head_for_ptl_retry,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
@@ -92,6 +92,10 @@ pub struct LoopConfig {
     /// Optional 1-based ReAct iteration at which [`ContextGovernance`] forces a single
     /// mid-turn compaction (used for continuation Pass@1 A/B benchmarks).
     pub force_compaction_at_iter: Option<usize>,
+    /// Enable `StreamingToolExecutor` to pre-dispatch contiguous opening concurrency-safe
+    /// tool calls while the SSE stream is still generating (defaults to `true`; can be set
+    /// to `false` for post-stream vs streaming A/B benchmarks).
+    pub streaming_tool_execution: bool,
 }
 
 impl LoopConfig {
@@ -107,6 +111,7 @@ impl LoopConfig {
             output_preview_chars: 200,
             recovery: RecoveryConfig::default(),
             force_compaction_at_iter: None,
+            streaming_tool_execution: true,
         }
     }
 
@@ -125,6 +130,12 @@ impl LoopConfig {
     #[must_use]
     pub fn with_recovery(mut self, recovery: RecoveryConfig) -> Self {
         self.recovery = recovery;
+        self
+    }
+
+    #[must_use]
+    pub fn with_streaming_tool_execution(mut self, enabled: bool) -> Self {
+        self.streaming_tool_execution = enabled;
         self
     }
 }
@@ -433,6 +444,24 @@ impl ContextGovernance {
             .take()
     }
 
+    fn record_last_compaction(&self, mut record: CompactionRecord) {
+        let mut slot = self
+            .last_compaction
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(prev) = slot.take()
+            && let Some(prev_ledger) = prev.sticky_ledger
+        {
+            record.sticky_ledger = Some(match record.sticky_ledger {
+                Some(new_ledger) => {
+                    StickyConstraintLedger::merge_for_persistence(&prev_ledger.items, &new_ledger)
+                }
+                None => prev_ledger,
+            });
+        }
+        *slot = Some(record);
+    }
+
     async fn maybe_spill(
         &self,
         turn_id: &str,
@@ -482,10 +511,7 @@ impl ContextGovernance {
         let record = assembled.compaction_record?;
         *messages = assembled.messages;
         self.notify_compaction();
-        *self
-            .last_compaction
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(record.clone());
+        self.record_last_compaction(record.clone());
         Some(record)
     }
 
@@ -548,6 +574,7 @@ impl ContextGovernance {
     ) -> Option<CompactionRecord> {
         let options = SummarizeOptions {
             focus_reason: focus_reason.map(str::to_owned),
+            active_constraints: Vec::new(),
         };
         let mut guard = self.assembler.lock().await;
         let assembled = guard
@@ -570,10 +597,7 @@ impl ContextGovernance {
         let record = assembled.compaction_record?;
         *messages = assembled.messages;
         self.notify_compaction();
-        *self
-            .last_compaction
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(record.clone());
+        self.record_last_compaction(record.clone());
         Some(record)
     }
 }
@@ -1644,13 +1668,16 @@ impl AgentLoop {
         let mut pending_calls: BTreeMap<usize, StreamedCallBuffer> = BTreeMap::new();
         let mut active_call_index: Option<usize> = None;
         let mut finish_reason: Option<FinishReason> = None;
-        let mut executor =
-            StreamingToolExecutor::new(self.tool_exec_env(), turn_id, events.cloned(), &cancel);
+        let mut executor = self.config.streaming_tool_execution.then(|| {
+            StreamingToolExecutor::new(self.tool_exec_env(), turn_id, events.cloned(), &cancel)
+        });
 
         loop {
             let next_item = tokio::select! {
                 () = cancel.cancelled() => {
-                    executor.abort_all().await;
+                    if let Some(exec) = executor.as_mut() {
+                        exec.abort_all().await;
+                    }
                     return Err(AiError::Cancelled);
                 }
                 item = stream.next() => item,
@@ -1661,7 +1688,9 @@ impl AgentLoop {
             let event = match item {
                 Ok(ev) => ev,
                 Err(err) => {
-                    executor.abort_all().await;
+                    if let Some(exec) = executor.as_mut() {
+                        exec.abort_all().await;
+                    }
                     return Err(err);
                 }
             };
@@ -1684,8 +1713,9 @@ impl AgentLoop {
                 StreamEvent::ToolCallStart { index, id, name } => {
                     if let Some(prev_idx) = active_call_index
                         && prev_idx != index
+                        && let Some(exec) = executor.as_mut()
                     {
-                        executor.mark_completed_and_advance(prev_idx, &pending_calls);
+                        exec.mark_completed_and_advance(prev_idx, &pending_calls);
                     }
                     pending_calls.insert(
                         index,
@@ -1703,8 +1733,10 @@ impl AgentLoop {
                 } => {
                     if let Some(call) = pending_calls.get_mut(&index) {
                         call.raw_args.push_str(&json_fragment);
-                        if StreamingToolExecutor::is_complete_json_object(&call.raw_args) {
-                            executor.mark_completed_and_advance(index, &pending_calls);
+                        if StreamingToolExecutor::is_complete_json_object(&call.raw_args)
+                            && let Some(exec) = executor.as_mut()
+                        {
+                            exec.mark_completed_and_advance(index, &pending_calls);
                         }
                     }
                 }
@@ -1716,8 +1748,9 @@ impl AgentLoop {
                     finish_reason = Some(reason);
                     if !is_max_tokens_finish(finish_reason.as_ref())
                         && let Some(idx) = active_call_index
+                        && let Some(exec) = executor.as_mut()
                     {
-                        executor.mark_completed_and_advance(idx, &pending_calls);
+                        exec.mark_completed_and_advance(idx, &pending_calls);
                     }
                 }
             }
@@ -1725,8 +1758,9 @@ impl AgentLoop {
 
         if !is_max_tokens_finish(finish_reason.as_ref())
             && let Some(idx) = active_call_index
+            && let Some(exec) = executor.as_mut()
         {
-            executor.mark_completed_and_advance(idx, &pending_calls);
+            exec.mark_completed_and_advance(idx, &pending_calls);
         }
 
         let tool_calls = pending_calls
@@ -1744,7 +1778,7 @@ impl AgentLoop {
             text,
             tool_calls,
             finish_reason,
-            streaming_executor: (!executor.is_empty()).then_some(executor),
+            streaming_executor: executor.filter(|exec| !exec.is_empty()),
         })
     }
 
@@ -6469,5 +6503,70 @@ mod tests {
         assert!(*kept >= 1);
         assert!(*sticky >= 1);
         assert_eq!(*spans, 1);
+    }
+
+    #[tokio::test]
+    async fn context_governance_accumulates_superseded_ledger_across_intra_turn_compactions() {
+        use orangeagent_context::{
+            CompactionSummary, ConstraintStatus, SpillConfig, StickyConstraint,
+            StickyConstraintLedger,
+        };
+
+        let mut ledger1 = StickyConstraintLedger::default();
+        ledger1.items.push(StickyConstraint {
+            id: "c1".into(),
+            text: "OLD".into(),
+            source_turn: 1,
+            status: ConstraintStatus::Superseded {
+                by_id: "c2".into(),
+                reason: "updated".into(),
+            },
+        });
+        ledger1.items.push(StickyConstraint {
+            id: "c2".into(),
+            text: "NEW".into(),
+            source_turn: 2,
+            status: ConstraintStatus::Active,
+        });
+
+        let gov = ContextGovernance::new(
+            orangeagent_context::CompactionConfig::default(),
+            SpillConfig::default(),
+            Arc::new(orangeagent_context::DeterministicFallbackSummarizer),
+            None,
+        );
+        gov.record_last_compaction(CompactionRecord {
+            summary: CompactionSummary {
+                goal: "Full".into(),
+                ..CompactionSummary::default()
+            },
+            compacted_message_count: 2,
+            kept_message_count: 1,
+            tokens_before: 1000,
+            tokens_after: 200,
+            sticky_ledger: Some(ledger1),
+        });
+
+        // Subsequent micro-compaction with sticky_ledger: None must preserve the full ledger.
+        gov.record_last_compaction(CompactionRecord {
+            summary: CompactionSummary {
+                goal: "Micro".into(),
+                ..CompactionSummary::default()
+            },
+            compacted_message_count: 1,
+            kept_message_count: 1,
+            tokens_before: 200,
+            tokens_after: 150,
+            sticky_ledger: None,
+        });
+
+        let final_rec = gov.take_last_compaction().expect("last_compaction");
+        let final_ledger = final_rec.sticky_ledger.expect("preserved sticky_ledger");
+        assert_eq!(final_ledger.items.len(), 2);
+        assert!(matches!(
+            final_ledger.items[0].status,
+            ConstraintStatus::Superseded { .. }
+        ));
+        assert_eq!(final_ledger.items[1].status, ConstraintStatus::Active);
     }
 }

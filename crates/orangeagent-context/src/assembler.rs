@@ -170,6 +170,7 @@ impl ContextAssembler {
                     kept_message_count: kept_count,
                     tokens_before,
                     tokens_after,
+                    sticky_ledger: None,
                 }),
                 estimated_tokens: tokens_after,
             });
@@ -211,6 +212,7 @@ impl ContextAssembler {
                     kept_message_count: messages.len(),
                     tokens_before,
                     tokens_after,
+                    sticky_ledger: None,
                 }),
                 estimated_tokens: tokens_after,
             });

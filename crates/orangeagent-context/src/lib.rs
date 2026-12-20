@@ -17,7 +17,7 @@ pub use compaction::{
     DEFAULT_WATERMARK_RATIO, DeterministicFallbackSummarizer, FrozenSpanSummary,
     LlmCompactionSummarizer, MAX_CONSECUTIVE_COMPACTION_FAILURES, MAX_FROZEN_SPANS,
     ResilientCompactionSummarizer, STICKY_LEDGER_HEADING, StickyConstraint, StickyConstraintLedger,
-    SummarizeOptions, compact_if_needed, compact_if_needed_with_options,
+    SummarizeOptions, SupersededConstraintRef, compact_if_needed, compact_if_needed_with_options,
     compact_if_needed_with_reserve, dehydrate_tail_group_for_ptl, find_atomic_split_index,
     is_compaction_summary_message, merge_deterministic_compaction_artifacts,
     merge_deterministic_modified_files, micro_compact_if_cache_expired, micro_compact_messages,

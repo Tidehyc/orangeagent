@@ -35,6 +35,7 @@ pub const MAX_CONSECUTIVE_COMPACTION_FAILURES: usize = 3;
 pub const MAX_FROZEN_SPANS: usize = 4;
 /// Markdown heading anchoring the immutable sticky hard-constraints ledger.
 pub const STICKY_LEDGER_HEADING: &str = "## Active Hard Constraints (Immutable Ledger)";
+const LEDGER_META_PREFIX: &str = "<!-- orangeagent:ledger ";
 
 const COMPACTOR_SYSTEM_PROMPT: &str =
     "You compress coding agent transcripts accurately without inventing file paths.";
@@ -92,6 +93,15 @@ impl CompactionConfig {
     }
 }
 
+/// Structured reference to a previously active constraint superseded by new context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupersededConstraintRef {
+    pub target_id: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_by: Option<String>,
+}
+
 /// Structured summary produced by a [`CompactionSummarizer`] replacing compacted history.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionSummary {
@@ -110,6 +120,8 @@ pub struct CompactionSummary {
     pub inspected_anchors: Vec<String>,
     #[serde(default)]
     pub recovered_snippets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub superseded_constraints: Vec<SupersededConstraintRef>,
 }
 
 impl CompactionSummary {
@@ -307,6 +319,7 @@ pub fn find_atomic_split_index(
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SummarizeOptions {
     pub focus_reason: Option<String>,
+    pub active_constraints: Vec<StickyConstraint>,
 }
 
 /// Lifecycle state of an item in [`StickyConstraintLedger`].
@@ -327,22 +340,33 @@ pub struct StickyConstraint {
     pub status: ConstraintStatus,
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 /// Append-and-supersede ledger preventing multi-round summarization decay of hard constraints.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StickyConstraintLedger {
     #[serde(default)]
     pub items: Vec<StickyConstraint>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub min_next_id: usize,
 }
 
 impl StickyConstraintLedger {
-    fn next_id(&self) -> String {
+    pub fn next_id_num(&self) -> usize {
         let max_num = self
             .items
             .iter()
             .filter_map(|it| it.id.strip_prefix('c')?.parse::<usize>().ok())
             .max()
             .unwrap_or(0);
-        format!("c{}", max_num + 1)
+        (max_num + 1).max(self.min_next_id.max(1))
+    }
+
+    fn next_id(&self) -> String {
+        format!("c{}", self.next_id_num())
     }
 
     /// Append new non-empty constraints as [`ConstraintStatus::Active`], deduplicating
@@ -416,14 +440,74 @@ impl StickyConstraintLedger {
             .collect()
     }
 
+    /// Merge prior persisted constraints with the latest ledger state, preserving prior
+    /// `source_turn` and `Superseded` audit records while propagating newly superseded items.
+    pub fn merge_for_persistence(
+        prior: &[StickyConstraint],
+        latest: &StickyConstraintLedger,
+    ) -> StickyConstraintLedger {
+        let mut merged_items = prior.to_vec();
+        let mut index_by_id: HashMap<String, usize> = merged_items
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| (item.id.clone(), idx))
+            .collect();
+
+        for item in &latest.items {
+            if let Some(&idx) = index_by_id.get(&item.id) {
+                let existing = &mut merged_items[idx];
+                if existing.source_turn == 0 && item.source_turn > 0 {
+                    existing.source_turn = item.source_turn;
+                }
+                if existing.text.trim().is_empty() && !item.text.trim().is_empty() {
+                    existing.text.clone_from(&item.text);
+                }
+                if matches!(existing.status, ConstraintStatus::Active)
+                    && matches!(item.status, ConstraintStatus::Superseded { .. })
+                {
+                    existing.status = item.status.clone();
+                }
+            } else {
+                index_by_id.insert(item.id.clone(), merged_items.len());
+                merged_items.push(item.clone());
+            }
+        }
+
+        let prior_max_num = prior
+            .iter()
+            .filter_map(|it| it.id.strip_prefix('c')?.parse::<usize>().ok())
+            .max()
+            .unwrap_or(0);
+        let min_next_id = latest.next_id_num().max(prior_max_num + 1);
+        StickyConstraintLedger {
+            items: merged_items,
+            min_next_id,
+        }
+    }
+
     pub fn render_markdown(&self) -> String {
         let active = self.active_items();
-        if active.is_empty() {
+        let active_max_num = active
+            .iter()
+            .filter_map(|it| it.id.strip_prefix('c')?.parse::<usize>().ok())
+            .max()
+            .unwrap_or(0);
+        let next_num = self.next_id_num();
+        let needs_watermark = next_num > active_max_num + 1;
+
+        if active.is_empty() && !needs_watermark {
             return String::new();
         }
-        let mut out = format!("{STICKY_LEDGER_HEADING}\n");
-        for item in active {
-            let _ = writeln!(out, "- [{}] {}", item.id, item.text.trim());
+
+        let mut out = String::new();
+        if needs_watermark {
+            let _ = writeln!(out, "{LEDGER_META_PREFIX}next_id={next_num} -->");
+        }
+        if !active.is_empty() {
+            let _ = writeln!(out, "{STICKY_LEDGER_HEADING}");
+            for item in active {
+                let _ = writeln!(out, "- [{}] {}", item.id, item.text.trim());
+            }
         }
         out.trim_end().to_string()
     }
@@ -544,9 +628,29 @@ pub fn parse_compaction_prefix(
 
     let ledger_slice = match span_markers.first() {
         Some((start, _, _)) => &trimmed[..*start],
-        None if trimmed.contains(STICKY_LEDGER_HEADING) => trimmed,
+        None if trimmed.contains(STICKY_LEDGER_HEADING) || trimmed.contains(LEDGER_META_PREFIX) => {
+            trimmed
+        }
         None => "",
     };
+    let mut scan_fence_len: Option<usize> = None;
+    for raw_line in ledger_slice.lines() {
+        let line_trimmed = raw_line.trim();
+        if scan_fence_len.is_none()
+            && let Some(after_open) = line_trimmed.strip_prefix(LEDGER_META_PREFIX)
+            && let Some(meta) = after_open.strip_suffix("-->")
+        {
+            for token in meta.split_whitespace() {
+                if let Some(val) = token.strip_prefix("next_id=")
+                    && let Ok(n) = val.parse::<usize>()
+                {
+                    ledger.min_next_id = ledger.min_next_id.max(n);
+                }
+            }
+        } else {
+            update_fence_state(raw_line.trim_start(), &mut scan_fence_len);
+        }
+    }
     if let Some(heading_idx) = ledger_slice.find(STICKY_LEDGER_HEADING) {
         let body = &ledger_slice[heading_idx + STICKY_LEDGER_HEADING.len()..];
         for line in body.lines() {
@@ -593,7 +697,7 @@ pub fn parse_compaction_prefix(
         });
     }
 
-    if ledger.items.is_empty() && spans.is_empty() {
+    if ledger.items.is_empty() && ledger.min_next_id <= 1 && spans.is_empty() {
         return None;
     }
     Some((ledger, spans))
@@ -846,6 +950,7 @@ impl CompactionSummarizer for DeterministicFallbackSummarizer {
             pending_tasks: extract_pending_tasks(prefix_messages),
             inspected_anchors,
             recovered_snippets,
+            superseded_constraints: Vec::new(),
         })
     }
 }
@@ -901,8 +1006,14 @@ impl LlmCompactionSummarizer {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        self.summarize_recursive(prefix_messages, 0, focus, cancel)
-            .await
+        self.summarize_recursive(
+            prefix_messages,
+            0,
+            focus,
+            &options.active_constraints,
+            cancel,
+        )
+        .await
     }
 
     fn summarize_recursive<'a>(
@@ -910,6 +1021,7 @@ impl LlmCompactionSummarizer {
         prefix_messages: &'a [Message],
         depth: usize,
         focus_reason: Option<&'a str>,
+        active_constraints: &'a [StickyConstraint],
         cancel: CancellationToken,
     ) -> SummaryTelemetryFuture<'a> {
         Box::pin(async move {
@@ -920,7 +1032,7 @@ impl LlmCompactionSummarizer {
             let Some(window) = self.context_window else {
                 return self
                     .invoke_summary_prompt(
-                        build_summary_prompt(&transcript, focus_reason),
+                        build_summary_prompt(&transcript, focus_reason, active_constraints),
                         4_096,
                         cancel,
                     )
@@ -930,7 +1042,7 @@ impl LlmCompactionSummarizer {
             let reserve = DEFAULT_OUTPUT_RESERVE_TOKENS.min(window / 4).max(1);
             let max_input = window.saturating_sub(reserve);
             let sys_tokens = estimate_text_tokens(COMPACTOR_SYSTEM_PROMPT);
-            let prompt = build_summary_prompt(&transcript, focus_reason);
+            let prompt = build_summary_prompt(&transcript, focus_reason, active_constraints);
 
             if sys_tokens.saturating_add(estimate_text_tokens(&prompt)) <= max_input {
                 let max_out = u32::try_from(reserve).unwrap_or(4_096);
@@ -947,19 +1059,20 @@ impl LlmCompactionSummarizer {
                         max_input,
                         reserve,
                         focus_reason,
+                        active_constraints,
                         cancel,
                     )
                     .await;
             }
 
             let boilerplate_tokens = sys_tokens.saturating_add(estimate_text_tokens(
-                &build_summary_prompt("", focus_reason),
+                &build_summary_prompt("", focus_reason, active_constraints),
             ));
             let allowed_transcript_tokens = max_input.saturating_sub(boilerplate_tokens).max(64);
             let truncated = truncate_transcript_to_fit(&transcript, allowed_transcript_tokens);
             let max_out = u32::try_from(reserve).unwrap_or(4_096);
             self.invoke_summary_prompt(
-                build_summary_prompt(&truncated, focus_reason),
+                build_summary_prompt(&truncated, focus_reason, active_constraints),
                 max_out,
                 cancel,
             )
@@ -976,6 +1089,7 @@ impl LlmCompactionSummarizer {
         max_input: u64,
         reserve: u64,
         focus_reason: Option<&str>,
+        active_constraints: &[StickyConstraint],
         cancel: CancellationToken,
     ) -> Result<(CompactionSummary, TokenUsage, bool), ContextError> {
         let mid = find_balanced_group_midpoint(prefix_messages, groups);
@@ -985,6 +1099,7 @@ impl LlmCompactionSummarizer {
                 &prefix_messages[..split_msg_idx],
                 depth + 1,
                 focus_reason,
+                active_constraints,
                 cancel.clone(),
             )
             .await?;
@@ -993,6 +1108,7 @@ impl LlmCompactionSummarizer {
                 &prefix_messages[split_msg_idx..],
                 depth + 1,
                 focus_reason,
+                active_constraints,
                 cancel.clone(),
             )
             .await?;
@@ -1001,7 +1117,8 @@ impl LlmCompactionSummarizer {
         total_usage.accumulate(&right_usage);
 
         let sys_tokens = estimate_text_tokens(COMPACTOR_SYSTEM_PROMPT);
-        let reduce_prompt = build_reduce_summary_prompt(&left_sum, &right_sum, focus_reason);
+        let reduce_prompt =
+            build_reduce_summary_prompt(&left_sum, &right_sum, focus_reason, active_constraints);
         if sys_tokens.saturating_add(estimate_text_tokens(&reduce_prompt)) <= max_input {
             let max_out = u32::try_from(reserve).unwrap_or(4_096);
             let (reduced, reduce_usage, reduce_strict) = self
@@ -1065,17 +1182,60 @@ fn format_focus_clause(focus_reason: Option<&str>) -> String {
     }
 }
 
-fn build_summary_prompt(transcript: &str, focus_reason: Option<&str>) -> String {
+fn format_active_constraints_clause(active: &[StickyConstraint]) -> String {
+    let items: Vec<&StickyConstraint> = active
+        .iter()
+        .filter(|c| matches!(c.status, ConstraintStatus::Active) && !c.text.trim().is_empty())
+        .collect();
+    if items.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "\n\nExisting Active Hard Constraints (ONLY mark one in `superseded_constraints` if this new transcript EXPLICITLY overrides, modifies, or revokes it; NEVER supersede merely because a constraint is not mentioned again. Output format: `superseded_constraints`: [{\"target_id\": \"c1\", \"reason\": \"...\", \"replaced_by\": \"optional new constraint text\"}]):",
+    );
+    for item in items {
+        let _ = write!(out, "\n- [{}] {}", item.id, item.text.trim());
+    }
+    out
+}
+
+fn format_superseded_refs_section(
+    left: &[SupersededConstraintRef],
+    right: &[SupersededConstraintRef],
+) -> String {
+    let mut merged = Vec::new();
+    merge_superseded_dedup(&mut merged, left.to_vec());
+    merge_superseded_dedup(&mut merged, right.to_vec());
+    if merged.is_empty() {
+        return String::new();
+    }
+    let json = serde_json::to_string(&merged).unwrap_or_else(|_| "[]".to_owned());
+    format!(
+        "\n\nCandidate `superseded_constraints` identified across segments (preserve in merged JSON output): {json}"
+    )
+}
+
+fn build_summary_prompt(
+    transcript: &str,
+    focus_reason: Option<&str>,
+    active_constraints: &[StickyConstraint],
+) -> String {
     let focus_clause = format_focus_clause(focus_reason);
+    let active_clause = format_active_constraints_clause(active_constraints);
+    let supersede_key = if active_clause.is_empty() {
+        ""
+    } else {
+        ", and optional `superseded_constraints` (array of `{target_id, reason, replaced_by?}`)"
+    };
     format!(
         "Summarize the following completed conversation prefix into strict JSON with keys \
          `goal` (string), `modified_files` (string[]), `key_decisions` (string[]), \
-         `hard_constraints` (string[]), and `pending_and_errors` (string[]). \
+         `hard_constraints` (string[]), `pending_and_errors` (string[]){supersede_key}. \
          Preserve exact verbatim full file paths in `modified_files` (do not strip leading \
          directory prefixes like `/workspace/...`), and include every created or edited file. \
          In `hard_constraints`, preserve verbatim exact line numbers, version numbers, \
          timeouts, port numbers, CLI flags, and negative/prohibition rules \
-         (e.g. MUST NOT / NEVER / forbidden) without paraphrasing or dropping numbers.{focus_clause}\n\n{transcript}"
+         (e.g. MUST NOT / NEVER / forbidden) without paraphrasing or dropping numbers.{focus_clause}{active_clause}\n\n{transcript}"
     )
 }
 
@@ -1083,13 +1243,22 @@ fn build_reduce_summary_prompt(
     left: &CompactionSummary,
     right: &CompactionSummary,
     focus_reason: Option<&str>,
+    active_constraints: &[StickyConstraint],
 ) -> String {
     let focus_clause = format_focus_clause(focus_reason);
+    let active_clause = format_active_constraints_clause(active_constraints);
+    let superseded_clause =
+        format_superseded_refs_section(&left.superseded_constraints, &right.superseded_constraints);
+    let supersede_key = if active_clause.is_empty() && superseded_clause.is_empty() {
+        ""
+    } else {
+        ", and optional `superseded_constraints` (array of `{target_id, reason, replaced_by?}`)"
+    };
     format!(
         "Merge these two consecutive chronological conversation summaries (earlier first, later second) \
          into one strict JSON object with keys `goal`, `modified_files`, `key_decisions`, \
-         `hard_constraints`, and `pending_and_errors`. Preserve all verbatim file paths and \
-         hard constraints without dropping numbers or prohibitions.{focus_clause}\n\n\
+         `hard_constraints`, `pending_and_errors`{supersede_key}. Preserve all verbatim file paths and \
+         hard constraints without dropping numbers or prohibitions.{focus_clause}{active_clause}{superseded_clause}\n\n\
          ### Earlier Segment\n{}\n\n### Later Segment\n{}",
         left.render_markdown(),
         right.render_markdown()
@@ -1140,6 +1309,26 @@ fn merge_vec_dedup(target: &mut Vec<String>, extra: Vec<String>) {
     }
 }
 
+fn merge_superseded_dedup(
+    target: &mut Vec<SupersededConstraintRef>,
+    extra: Vec<SupersededConstraintRef>,
+) {
+    for item in extra {
+        let tid = item.target_id.trim();
+        if tid.is_empty() {
+            continue;
+        }
+        if let Some(pos) = target
+            .iter()
+            .position(|existing| existing.target_id.trim() == tid)
+        {
+            target[pos] = item;
+        } else {
+            target.push(item);
+        }
+    }
+}
+
 fn merge_compaction_summaries(
     mut left: CompactionSummary,
     right: CompactionSummary,
@@ -1158,6 +1347,10 @@ fn merge_compaction_summaries(
     merge_vec_dedup(&mut left.pending_tasks, right.pending_tasks);
     merge_vec_dedup(&mut left.inspected_anchors, right.inspected_anchors);
     merge_vec_dedup(&mut left.recovered_snippets, right.recovered_snippets);
+    merge_superseded_dedup(
+        &mut left.superseded_constraints,
+        right.superseded_constraints,
+    );
     left
 }
 
@@ -1257,6 +1450,8 @@ pub struct CompactionRecord {
     pub kept_message_count: usize,
     pub tokens_before: u64,
     pub tokens_after: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticky_ledger: Option<StickyConstraintLedger>,
 }
 
 /// Result of evaluating [`compact_if_needed`].
@@ -1376,6 +1571,7 @@ pub async fn compact_if_needed_with_options(
                     kept_message_count: kept_count,
                     tokens_before: effective_tokens,
                     tokens_after,
+                    sticky_ledger: None,
                 },
             });
         }
@@ -1458,6 +1654,7 @@ pub async fn compact_if_needed_with_options(
     record_summary.hard_constraints = ledger.active_texts();
 
     let tokens_after = system_and_tools_tokens.saturating_add(estimate_messages_tokens(&compacted));
+    let sticky_ledger = (!ledger.items.is_empty() || ledger.min_next_id > 1).then_some(ledger);
     Ok(CompactionOutcome::Compacted {
         messages: compacted,
         record: CompactionRecord {
@@ -1466,6 +1663,7 @@ pub async fn compact_if_needed_with_options(
             kept_message_count: kept_tail.len(),
             tokens_before: effective_tokens,
             tokens_after,
+            sticky_ledger,
         },
     })
 }
@@ -1505,7 +1703,9 @@ async fn summarize_prefix_with_frozen_spans(
         Some(first) if is_compaction_summary_message(first) => {
             let first_text = first.text_content();
             if let Some((mut parsed_ledger, parsed_spans)) = parse_compaction_prefix(&first_text) {
-                if !first_text.contains(STICKY_LEDGER_HEADING) {
+                if !first_text.contains(STICKY_LEDGER_HEADING)
+                    && !first_text.contains(LEDGER_META_PREFIX)
+                {
                     for span in &parsed_spans {
                         parsed_ledger.merge_active(&span.summary.hard_constraints, 0);
                     }
@@ -1526,14 +1726,26 @@ async fn summarize_prefix_with_frozen_spans(
         + 1;
 
     let latest_summary = if !active_prefix.is_empty() {
+        let mut enriched_options = options.clone();
+        if enriched_options.active_constraints.is_empty() {
+            enriched_options.active_constraints =
+                ledger.active_items().into_iter().cloned().collect();
+        }
+
         let new_summary = summarizer
-            .summarize_with_options(active_prefix, options, cancel)
+            .summarize_with_options(active_prefix, &enriched_options, cancel)
             .await?;
-        let deterministic_constraints = extract_hard_constraints(active_prefix);
-        ledger.merge_active(&deterministic_constraints, next_span_num);
-        ledger.merge_active(&new_summary.hard_constraints, next_span_num);
+        let span_id = format!("span-{next_span_num}");
+        apply_constraints_and_supersedes(
+            &mut ledger,
+            active_prefix,
+            &new_summary,
+            next_span_num,
+            &span_id,
+        );
+
         frozen_spans.push(FrozenSpanSummary {
-            span_id: format!("span-{next_span_num}"),
+            span_id,
             tier: 1,
             covered_from_entry_id: None,
             covered_to_entry_id: None,
@@ -1582,6 +1794,113 @@ async fn summarize_prefix_with_frozen_spans(
     }
 
     Ok((ledger, frozen_spans, latest_summary))
+}
+
+fn normalize_constraint_text(raw: &str) -> String {
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn apply_constraints_and_supersedes(
+    ledger: &mut StickyConstraintLedger,
+    active_prefix: &[Message],
+    new_summary: &CompactionSummary,
+    next_span_num: usize,
+    span_id: &str,
+) {
+    let prior_active_ids: HashSet<String> = ledger
+        .active_items()
+        .into_iter()
+        .map(|c| c.id.clone())
+        .collect();
+    let prior_active_text_by_id: HashMap<String, String> = ledger
+        .active_items()
+        .into_iter()
+        .map(|c| (c.id.clone(), c.text.clone()))
+        .collect();
+
+    let mut valid_supersedes: Vec<SupersededConstraintRef> = Vec::new();
+    for item in &new_summary.superseded_constraints {
+        let tid = item.target_id.trim();
+        let reason = item.reason.trim();
+        if !prior_active_ids.contains(tid) || reason.is_empty() {
+            continue;
+        }
+        let normalized_ref = SupersededConstraintRef {
+            target_id: tid.to_owned(),
+            reason: reason.to_owned(),
+            replaced_by: item
+                .replaced_by
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        };
+        if let Some(pos) = valid_supersedes
+            .iter()
+            .position(|existing| existing.target_id == tid)
+        {
+            valid_supersedes[pos] = normalized_ref;
+        } else {
+            valid_supersedes.push(normalized_ref);
+        }
+    }
+
+    let superseded_norm_texts: HashSet<String> = valid_supersedes
+        .iter()
+        .filter_map(|sup| prior_active_text_by_id.get(&sup.target_id))
+        .map(|txt| normalize_constraint_text(txt))
+        .collect();
+
+    let deterministic_constraints: Vec<String> = extract_hard_constraints(active_prefix)
+        .into_iter()
+        .filter(|c| {
+            let norm = normalize_constraint_text(c);
+            !superseded_norm_texts
+                .iter()
+                .any(|old| norm == *old || (old.len() >= 8 && norm.contains(old.as_str())))
+        })
+        .collect();
+    let summary_constraints: Vec<String> = new_summary
+        .hard_constraints
+        .iter()
+        .filter(|c| !superseded_norm_texts.contains(&normalize_constraint_text(c)))
+        .cloned()
+        .collect();
+    let replacement_constraints: Vec<String> = valid_supersedes
+        .iter()
+        .filter_map(|sup| sup.replaced_by.as_ref())
+        .filter(|rep| !rep.starts_with('c') || !rep[1..].chars().all(|ch| ch.is_ascii_digit()))
+        .filter(|rep| !superseded_norm_texts.contains(&normalize_constraint_text(rep)))
+        .cloned()
+        .collect();
+
+    ledger.merge_active(&deterministic_constraints, next_span_num);
+    ledger.merge_active(&summary_constraints, next_span_num);
+    ledger.merge_active(&replacement_constraints, next_span_num);
+
+    for sup in &valid_supersedes {
+        let by_id = sup
+            .replaced_by
+            .as_deref()
+            .and_then(|rep| {
+                let rep_norm = normalize_constraint_text(rep);
+                ledger
+                    .active_items()
+                    .into_iter()
+                    .find(|item| {
+                        item.id != sup.target_id
+                            && (item.id == rep || normalize_constraint_text(&item.text) == rep_norm)
+                    })
+                    .map(|item| item.id.clone())
+            })
+            .unwrap_or_else(|| span_id.to_owned());
+        ledger.supersede(&sup.target_id, by_id, &sup.reason);
+    }
 }
 
 fn current_unix_ms() -> u64 {
@@ -1805,6 +2124,7 @@ pub fn micro_compact_if_cache_expired(
             kept_message_count: kept_count,
             tokens_before,
             tokens_after,
+            sticky_ledger: None,
         },
     })
 }
@@ -1820,6 +2140,7 @@ pub fn is_compaction_summary_message(msg: &Message) -> bool {
     trimmed.starts_with("[Compaction Summary]")
         || trimmed.starts_with("## Active Hard Constraints")
         || trimmed.starts_with("<!-- orangeagent:span ")
+        || trimmed.starts_with(LEDGER_META_PREFIX)
 }
 
 /// Prompt-Too-Long (PTL) safety-net fallback: drop oldest indivisible atomic groups from
@@ -2397,6 +2718,7 @@ fn parse_summary_with_flag(raw: &str) -> (CompactionSummary, bool) {
         pending_tasks: Vec::new(),
         inspected_anchors: Vec::new(),
         recovered_snippets: Vec::new(),
+        superseded_constraints: Vec::new(),
     };
     (summary, false)
 }
@@ -2759,6 +3081,7 @@ mod tests {
             pending_tasks: Vec::new(),
             inspected_anchors: Vec::new(),
             recovered_snippets: Vec::new(),
+            superseded_constraints: Vec::new(),
         };
 
         merge_deterministic_modified_files(&mut summary, &prefix);
@@ -3164,11 +3487,11 @@ mod tests {
             prefix.extend(build_tool_round(i, 500));
         }
         let full_tokens = estimate_text_tokens(&render_prefix_for_summary(&prefix))
-            + estimate_text_tokens(&build_summary_prompt("", None))
+            + estimate_text_tokens(&build_summary_prompt("", None, &[]))
             + estimate_text_tokens(COMPACTOR_SYSTEM_PROMPT);
         let half_tokens =
             estimate_text_tokens(&render_prefix_for_summary(&prefix[..prefix.len() / 2]))
-                + estimate_text_tokens(&build_summary_prompt("", None))
+                + estimate_text_tokens(&build_summary_prompt("", None, &[]))
                 + estimate_text_tokens(COMPACTOR_SYSTEM_PROMPT);
         let target_max_input = u64::midpoint(half_tokens, full_tokens);
         let window = (target_max_input * 4) / 3 + 32;
@@ -3542,6 +3865,7 @@ mod tests {
         let prefix = build_tool_round(1, 20);
         let options = SummarizeOptions {
             focus_reason: Some("retain auth.rs JWT expiry".into()),
+            active_constraints: Vec::new(),
         };
 
         let summary = summarizer
@@ -3835,5 +4159,539 @@ mod tests {
             parsed_spans[0].summary.recovered_snippets[0]
                 .contains("<!-- orangeagent:span id=fake tier=9 -->")
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn llm_summarizer_supersedes_conflicting_constraint_with_replacement_id() {
+        use std::sync::Mutex;
+
+        struct ScriptedSupersedeProvider {
+            prompts: Mutex<Vec<String>>,
+            responses: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl LlmProvider for ScriptedSupersedeProvider {
+            fn family(&self) -> ProviderFamily {
+                ProviderFamily::Anthropic
+            }
+
+            async fn stream(
+                &self,
+                request: ProviderRequest,
+                cancel: CancellationToken,
+            ) -> Result<orangeagent_ai::EventStream, orangeagent_ai::AiError> {
+                let prompt_text = request
+                    .messages
+                    .iter()
+                    .map(Message::text_content)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.prompts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(prompt_text);
+                let reply = {
+                    let mut q = self
+                        .responses
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if q.is_empty() {
+                        "{}".to_owned()
+                    } else {
+                        q.remove(0)
+                    }
+                };
+                Ok(orangeagent_ai::stream_from_events(
+                    vec![
+                        Ok(StreamEvent::TextDelta { text: reply }),
+                        Ok(StreamEvent::Done {
+                            reason: FinishReason::Stop,
+                        }),
+                    ],
+                    cancel,
+                ))
+            }
+        }
+
+        let r1_json = serde_json::json!({
+            "goal": "Initial timeout rule",
+            "modified_files": [],
+            "key_decisions": [],
+            "hard_constraints": ["MUST use timeout 30s"],
+            "pending_and_errors": []
+        })
+        .to_string();
+        let r2_json = serde_json::json!({
+            "goal": "Update timeout to 60s",
+            "modified_files": [],
+            "key_decisions": [],
+            "hard_constraints": ["MUST use timeout 60s"],
+            "pending_and_errors": [],
+            "superseded_constraints": [
+                {
+                    "target_id": "c1",
+                    "reason": "user raised timeout from 30s to 60s",
+                    "replaced_by": "MUST use timeout 60s"
+                }
+            ]
+        })
+        .to_string();
+
+        let provider = Arc::new(ScriptedSupersedeProvider {
+            prompts: Mutex::new(Vec::new()),
+            responses: Mutex::new(vec![r1_json, r2_json]),
+        });
+        let summarizer =
+            LlmCompactionSummarizer::new(Arc::clone(&provider) as Arc<dyn LlmProvider>, "haiku");
+        let cfg = CompactionConfig {
+            context_window: 100_000,
+            watermark_ratio: 0.75,
+            protected_tail_ratio: 0.05,
+            min_protected_groups: 1,
+        };
+
+        let mut msgs1 = vec![Message::user("MUST use timeout 30s")];
+        msgs1.extend(build_tool_round(1, 20));
+        msgs1.extend(build_tool_round(2, 20));
+        let CompactionOutcome::Compacted {
+            messages: compacted1,
+            ..
+        } = compact_if_needed(
+            &msgs1,
+            0,
+            None,
+            true,
+            &cfg,
+            &summarizer,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("round 1")
+        else {
+            panic!("expected compacted round 1");
+        };
+
+        let mut msgs2 = compacted1;
+        msgs2.push(Message::user("Actually change timeout to 60s now."));
+        msgs2.extend(build_tool_round(3, 20));
+        let CompactionOutcome::Compacted {
+            messages: compacted2,
+            record: record2,
+        } = compact_if_needed(
+            &msgs2,
+            0,
+            None,
+            true,
+            &cfg,
+            &summarizer,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("round 2")
+        else {
+            panic!("expected compacted round 2");
+        };
+
+        let prompts = provider
+            .prompts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(prompts.len(), 2);
+        assert!(!prompts[0].contains("Existing Active Hard Constraints"));
+        assert!(prompts[1].contains("Existing Active Hard Constraints"));
+        assert!(prompts[1].contains("[c1] MUST use timeout 30s"));
+
+        let ledger = record2.sticky_ledger.expect("sticky_ledger");
+        assert_eq!(ledger.items.len(), 2);
+        assert_eq!(
+            ledger.items[0].status,
+            ConstraintStatus::Superseded {
+                by_id: "c2".to_owned(),
+                reason: "user raised timeout from 30s to 60s".to_owned(),
+            }
+        );
+        assert_eq!(ledger.items[1].id, "c2");
+        assert_eq!(ledger.items[1].status, ConstraintStatus::Active);
+
+        let (parsed_ledger, _) =
+            parse_compaction_prefix(&compacted2[0].text_content()).expect("parse prefix");
+        assert_eq!(parsed_ledger.active_texts(), vec!["MUST use timeout 60s"]);
+        assert!(
+            !compacted2[0]
+                .text_content()
+                .contains("<!-- orangeagent:ledger ")
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn pure_revocation_of_highest_id_emits_watermark_and_prevents_id_collision() {
+        struct RevokeSummarizer {
+            round: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait]
+        impl CompactionSummarizer for RevokeSummarizer {
+            async fn summarize(
+                &self,
+                _prefix_messages: &[Message],
+                _cancel: CancellationToken,
+            ) -> Result<CompactionSummary, ContextError> {
+                let n = self.round.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    Ok(CompactionSummary {
+                        goal: "Revoke c1".into(),
+                        superseded_constraints: vec![SupersededConstraintRef {
+                            target_id: "c1".into(),
+                            reason: "user cancelled the rule".into(),
+                            replaced_by: None,
+                        }],
+                        ..CompactionSummary::default()
+                    })
+                } else {
+                    Ok(CompactionSummary {
+                        goal: "Add new rule".into(),
+                        hard_constraints: vec!["MUST use TLS 1.3".into()],
+                        ..CompactionSummary::default()
+                    })
+                }
+            }
+        }
+
+        let mut initial_ledger = StickyConstraintLedger::default();
+        initial_ledger.merge_active(&["NEVER touch legacy.rs".into()], 1);
+        let span1 = FrozenSpanSummary {
+            span_id: "span-1".into(),
+            tier: 1,
+            covered_from_entry_id: None,
+            covered_to_entry_id: None,
+            label: "Init".into(),
+            summary: CompactionSummary {
+                goal: "Init".into(),
+                hard_constraints: vec!["NEVER touch legacy.rs".into()],
+                ..CompactionSummary::default()
+            },
+            tokens_before: 100,
+            created_at_ms: 1,
+        };
+        let mut msgs = vec![Message::user(render_compaction_prefix(
+            &initial_ledger,
+            &[span1],
+        ))];
+        msgs.push(Message::user("Cancel the rule about legacy.rs."));
+        msgs.extend(build_tool_round(1, 20));
+
+        let cfg = CompactionConfig {
+            context_window: 100_000,
+            watermark_ratio: 0.75,
+            protected_tail_ratio: 0.05,
+            min_protected_groups: 1,
+        };
+        let summarizer = RevokeSummarizer {
+            round: std::sync::atomic::AtomicUsize::new(0),
+        };
+
+        let CompactionOutcome::Compacted {
+            messages: compacted1,
+            record: record1,
+        } = compact_if_needed(
+            &msgs,
+            0,
+            None,
+            true,
+            &cfg,
+            &summarizer,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("revoke round")
+        else {
+            panic!("expected compacted");
+        };
+
+        assert!(is_compaction_summary_message(&compacted1[0]));
+        assert!(
+            compacted1[0]
+                .text_content()
+                .contains("<!-- orangeagent:ledger next_id=2 -->")
+        );
+        let ledger1 = record1.sticky_ledger.expect("ledger1");
+        assert_eq!(
+            ledger1.items[0].status,
+            ConstraintStatus::Superseded {
+                by_id: "span-2".to_owned(),
+                reason: "user cancelled the rule".to_owned(),
+            }
+        );
+
+        let mut msgs2 = compacted1;
+        msgs2.push(Message::user("MUST use TLS 1.3"));
+        msgs2.extend(build_tool_round(2, 20));
+        let CompactionOutcome::Compacted {
+            record: record2, ..
+        } = compact_if_needed(
+            &msgs2,
+            0,
+            None,
+            true,
+            &cfg,
+            &summarizer,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("round 2")
+        else {
+            panic!("expected compacted round 2");
+        };
+        let ledger2 = record2.sticky_ledger.expect("ledger2");
+        assert_eq!(ledger2.items.len(), 1);
+        assert_eq!(ledger2.items[0].id, "c2");
+        assert_eq!(ledger2.items[0].text, "MUST use TLS 1.3");
+        assert!(
+            !ledger2
+                .active_texts()
+                .iter()
+                .any(|t| t == "NEVER touch legacy.rs")
+        );
+    }
+
+    #[tokio::test]
+    async fn supersede_guardrails_reject_unknown_blank_same_round_and_prevent_resurrection() {
+        struct AdversarialSummarizer;
+
+        #[async_trait]
+        impl CompactionSummarizer for AdversarialSummarizer {
+            async fn summarize(
+                &self,
+                _prefix_messages: &[Message],
+                _cancel: CancellationToken,
+            ) -> Result<CompactionSummary, ContextError> {
+                Ok(CompactionSummary {
+                    goal: "Adversarial supersede test".into(),
+                    hard_constraints: vec![
+                        "MUST keep port 8080".into(),
+                        "MUST use port 9090".into(),
+                    ],
+                    superseded_constraints: vec![
+                        SupersededConstraintRef {
+                            target_id: "c1".into(),
+                            reason: "port changed to 9090".into(),
+                            replaced_by: Some("MUST use port 9090".into()),
+                        },
+                        SupersededConstraintRef {
+                            target_id: "c99".into(),
+                            reason: "hallucinated id".into(),
+                            replaced_by: None,
+                        },
+                        SupersededConstraintRef {
+                            target_id: "c2".into(),
+                            reason: "   ".into(),
+                            replaced_by: None,
+                        },
+                        SupersededConstraintRef {
+                            target_id: "c3".into(),
+                            reason: "cannot supersede same-round addition".into(),
+                            replaced_by: None,
+                        },
+                    ],
+                    ..CompactionSummary::default()
+                })
+            }
+        }
+
+        let mut ledger = StickyConstraintLedger::default();
+        ledger.merge_active(
+            &["MUST keep port 8080".into(), "NEVER force push".into()],
+            1,
+        );
+        let span1 = FrozenSpanSummary {
+            span_id: "span-1".into(),
+            tier: 1,
+            covered_from_entry_id: None,
+            covered_to_entry_id: None,
+            label: "Init".into(),
+            summary: CompactionSummary {
+                goal: "Init".into(),
+                ..CompactionSummary::default()
+            },
+            tokens_before: 100,
+            created_at_ms: 1,
+        };
+        let mut msgs = vec![Message::user(render_compaction_prefix(&ledger, &[span1]))];
+        msgs.push(Message::user(
+            "Revoke 'MUST keep port 8080' and instead MUST use port 9090.",
+        ));
+        msgs.extend(build_tool_round(1, 20));
+
+        let cfg = CompactionConfig {
+            context_window: 100_000,
+            watermark_ratio: 0.75,
+            protected_tail_ratio: 0.05,
+            min_protected_groups: 1,
+        };
+        let CompactionOutcome::Compacted { record, .. } = compact_if_needed(
+            &msgs,
+            0,
+            None,
+            true,
+            &cfg,
+            &AdversarialSummarizer,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("compact") else {
+            panic!("expected compacted");
+        };
+
+        let out_ledger = record.sticky_ledger.expect("ledger");
+        assert!(matches!(
+            out_ledger.items[0].status,
+            ConstraintStatus::Superseded { ref by_id, .. } if by_id == "c3"
+        ));
+        assert_eq!(out_ledger.items[1].status, ConstraintStatus::Active);
+        assert_eq!(out_ledger.items[2].id, "c3");
+        assert_eq!(out_ledger.items[2].status, ConstraintStatus::Active);
+        assert_eq!(
+            out_ledger.active_texts(),
+            vec!["NEVER force push", "MUST use port 9090"]
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn l0_map_reduce_propagates_and_deduplicates_superseded_constraints() {
+        let left_json = serde_json::json!({
+            "goal": "Left half",
+            "modified_files": [],
+            "key_decisions": [],
+            "hard_constraints": [],
+            "pending_and_errors": [],
+            "superseded_constraints": [
+                { "target_id": "c1", "reason": "early draft override" }
+            ]
+        })
+        .to_string();
+        let right_json = serde_json::json!({
+            "goal": "Right half",
+            "modified_files": [],
+            "key_decisions": [],
+            "hard_constraints": ["MUST use v2 API"],
+            "pending_and_errors": [],
+            "superseded_constraints": [
+                { "target_id": "c1", "reason": "final override to v2 API", "replaced_by": "MUST use v2 API" }
+            ]
+        })
+        .to_string();
+        let reduce_json = serde_json::json!({
+            "goal": "Merged",
+            "modified_files": [],
+            "key_decisions": [],
+            "hard_constraints": ["MUST use v2 API"],
+            "pending_and_errors": [],
+            "superseded_constraints": [
+                { "target_id": "c1", "reason": "final override to v2 API", "replaced_by": "MUST use v2 API" }
+            ]
+        })
+        .to_string();
+
+        let vcr = Arc::new(VcrProvider::from_interactions(
+            ProviderFamily::Anthropic,
+            vec![
+                VcrInteraction {
+                    request_hash: "left".into(),
+                    model: "small-compactor".into(),
+                    initial_error: None,
+                    items: vec![
+                        VcrItem::Event {
+                            event: StreamEvent::TextDelta { text: left_json },
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::Done {
+                                reason: FinishReason::Stop,
+                            },
+                        },
+                    ],
+                },
+                VcrInteraction {
+                    request_hash: "right".into(),
+                    model: "small-compactor".into(),
+                    initial_error: None,
+                    items: vec![
+                        VcrItem::Event {
+                            event: StreamEvent::TextDelta { text: right_json },
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::Done {
+                                reason: FinishReason::Stop,
+                            },
+                        },
+                    ],
+                },
+                VcrInteraction {
+                    request_hash: "reduce".into(),
+                    model: "small-compactor".into(),
+                    initial_error: None,
+                    items: vec![
+                        VcrItem::Event {
+                            event: StreamEvent::TextDelta { text: reduce_json },
+                        },
+                        VcrItem::Event {
+                            event: StreamEvent::Done {
+                                reason: FinishReason::Stop,
+                            },
+                        },
+                    ],
+                },
+            ],
+            false,
+        ));
+
+        let mut prefix = Vec::new();
+        for i in 1..=4 {
+            prefix.extend(build_tool_round(i, 500));
+        }
+        let active = vec![StickyConstraint {
+            id: "c1".into(),
+            text: "MUST use v1 API".into(),
+            source_turn: 1,
+            status: ConstraintStatus::Active,
+        }];
+        let full_tokens = estimate_text_tokens(&render_prefix_for_summary(&prefix))
+            + estimate_text_tokens(&build_summary_prompt("", None, &active))
+            + estimate_text_tokens(COMPACTOR_SYSTEM_PROMPT);
+        let half_tokens =
+            estimate_text_tokens(&render_prefix_for_summary(&prefix[..prefix.len() / 2]))
+                + estimate_text_tokens(&build_summary_prompt("", None, &active))
+                + estimate_text_tokens(COMPACTOR_SYSTEM_PROMPT);
+        let window = (u64::midpoint(half_tokens, full_tokens) * 4) / 3 + 32;
+
+        let summarizer =
+            LlmCompactionSummarizer::new(vcr, "small-compactor").with_context_window(window);
+        let options = SummarizeOptions {
+            focus_reason: None,
+            active_constraints: active,
+        };
+        let (summary, _, strict) = summarizer
+            .summarize_with_telemetry_and_options(&prefix, &options, CancellationToken::new())
+            .await
+            .expect("map-reduce supersede");
+        assert!(strict);
+        assert_eq!(summary.superseded_constraints.len(), 1);
+        assert_eq!(summary.superseded_constraints[0].target_id, "c1");
+        assert_eq!(
+            summary.superseded_constraints[0].reason,
+            "final override to v2 API"
+        );
+    }
+
+    #[test]
+    fn legacy_compaction_summary_json_without_superseded_field_still_parses() {
+        let legacy = r#"{"goal":"Legacy","modified_files":["a.rs"],"key_decisions":[],"hard_constraints":["c"],"pending_and_errors":[]}"#;
+        let (parsed, strict) = parse_summary_with_flag(legacy);
+        assert!(strict);
+        assert_eq!(parsed.goal, "Legacy");
+        assert_eq!(parsed.superseded_constraints, Vec::new());
     }
 }
