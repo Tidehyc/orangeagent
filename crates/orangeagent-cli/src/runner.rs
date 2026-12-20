@@ -13,8 +13,8 @@ use orangeagent_ai::{
 };
 use orangeagent_context::{
     CompactionConfig, CompactionRecord, ResilientCompactionSummarizer, SpillConfig,
-    StickyConstraintLedger, is_compaction_summary_message, parse_compaction_prefix,
-    render_compaction_prefix,
+    StickyConstraint, StickyConstraintLedger, is_compaction_summary_message,
+    parse_compaction_prefix, render_compaction_prefix,
 };
 use orangeagent_core::{
     AgentLoop, CompositeHook, ContextGovernance, LoopConfig, SteerQueue, ToolRegistry, TurnOutcome,
@@ -394,7 +394,7 @@ where
     }
 
     let compaction_rec = context_gov.take_last_compaction();
-    let persisted_entries = match session_store.as_mut() {
+    let (persisted_entries, persisted_sticky) = match session_store.as_mut() {
         Some(store) => {
             let assistant_sha =
                 capture_post_turn_checkpoint(workspace.root(), &data_dir, &turn_id).await;
@@ -411,16 +411,56 @@ where
             if let Some(index) = &memory_index {
                 let _ = index.index_session(store, &pricing);
             }
-            count
+            let sticky = store.latest_sticky_constraints(None).unwrap_or_default();
+            (count, sticky)
         }
-        None => 0,
+        None => (0, Vec::new()),
+    };
+    let sticky_constraints = if persisted_sticky.is_empty() {
+        compaction_rec
+            .as_ref()
+            .and_then(|c| c.sticky_ledger.as_ref())
+            .map_or_default(|l| l.items.clone())
+    } else {
+        persisted_sticky
     };
 
-    let mem_store = orangeagent_spine::MemoryDirStore::for_workspace(workspace.root());
-    let mem_extractor = orangeagent_spine::PostTurnMemoryExtractor::new(mem_store.clone());
+    run_post_turn_memory_sync(
+        workspace.root(),
+        messages,
+        &sticky_constraints,
+        Some(std::time::Duration::from_secs(10)),
+    )
+    .await;
+
+    Ok(RunReport {
+        outcome,
+        persisted_entries,
+    })
+}
+
+/// Run post-turn persistent memory maintenance shared across CLI `run`, `daemon`, and `tui`:
+/// 1. Sync durable cross-session sticky constraints into `.orangeagent/memory/sticky-constraints.md`
+///    (deduplicating active rules and explicitly retiring `Superseded` entries).
+/// 2. Trigger deterministic `PostTurnMemoryExtractor` on turn messages (awaited when `await_extract`
+///    is `Some`, fire-and-forget when `None`).
+/// 3. Advance `AutoDreamConsolidator` session state and evaluate consolidation gates.
+pub(crate) async fn run_post_turn_memory_sync(
+    workspace_root: &Path,
+    messages: Vec<Message>,
+    sticky_constraints: &[StickyConstraint],
+    await_extract: Option<std::time::Duration>,
+) {
+    let mem_store = orangeagent_spine::MemoryDirStore::for_workspace(workspace_root);
     let now_secs = orangeagent_spine::unix_now_secs();
-    if let Some(extract_handle) = mem_extractor.try_spawn(messages, now_secs) {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), extract_handle).await;
+    if !sticky_constraints.is_empty() {
+        let _ = mem_store.sync_sticky_constraints(sticky_constraints, now_secs);
+    }
+    let mem_extractor = orangeagent_spine::PostTurnMemoryExtractor::new(mem_store.clone());
+    if let Some(extract_handle) = mem_extractor.try_spawn(messages, now_secs)
+        && let Some(timeout) = await_extract
+    {
+        let _ = tokio::time::timeout(timeout, extract_handle).await;
     }
     let dream = orangeagent_spine::AutoDreamConsolidator::new(
         mem_store,
@@ -428,11 +468,6 @@ where
     );
     let _ = dream.record_session_completed(now_secs);
     let _ = dream.try_consolidate(now_secs);
-
-    Ok(RunReport {
-        outcome,
-        persisted_entries,
-    })
 }
 
 /// Map a [`TurnOutcome`] to a standard Unix process exit code.
@@ -2682,5 +2717,186 @@ mod tests {
         let head = reconstructed[0].text_content();
         assert!(head.contains("MUST use timeout 60s"));
         assert!(!head.contains("MUST use timeout 30s"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn post_turn_memory_sync_persists_durable_constraints_and_retires_superseded_into_memory_dir()
+     {
+        use orangeagent_context::{
+            CompactionSummary, ConstraintStatus, FrozenSpanSummary, render_compaction_prefix,
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let session_path = temp.path().join("session.jsonl");
+        let mut store = JsonlSessionStore::create(
+            &session_path,
+            "test-memory-sync",
+            temp.path().display().to_string(),
+            None,
+        )
+        .expect("create store");
+
+        let ledger1 = StickyConstraintLedger {
+            items: vec![
+                StickyConstraint {
+                    id: "c1".into(),
+                    text: "Always enforce zero unsafe_code across all crates".into(),
+                    source_turn: 1,
+                    status: ConstraintStatus::Active,
+                },
+                StickyConstraint {
+                    id: "c2".into(),
+                    text: "Do not touch line 42 of src/main.rs".into(),
+                    source_turn: 1,
+                    status: ConstraintStatus::Active,
+                },
+            ],
+            min_next_id: 3,
+        };
+        let span1 = FrozenSpanSummary {
+            span_id: "span-1".into(),
+            tier: 0,
+            covered_from_entry_id: None,
+            covered_to_entry_id: None,
+            label: "establish workspace rules".into(),
+            summary: CompactionSummary {
+                goal: "establish workspace rules".into(),
+                ..Default::default()
+            },
+            tokens_before: 100,
+            created_at_ms: 1,
+        };
+        let msgs1 = vec![
+            Message::user(render_compaction_prefix(
+                &ledger1,
+                std::slice::from_ref(&span1),
+            )),
+            Message::assistant_text("ok"),
+        ];
+        let rec1 = CompactionRecord {
+            summary: span1.summary,
+            compacted_message_count: 1,
+            kept_message_count: 1,
+            tokens_before: 100,
+            tokens_after: 50,
+            sticky_ledger: Some(ledger1),
+        };
+        persist_turn_with_compaction(
+            &mut store,
+            &msgs1,
+            0,
+            Some(&rec1),
+            "gpt-4o",
+            TokenUsage::default(),
+            None,
+            None,
+        )
+        .expect("persist turn 1");
+
+        let sticky1 = store.latest_sticky_constraints(None).expect("sticky 1");
+        run_post_turn_memory_sync(
+            temp.path(),
+            Vec::new(),
+            &sticky1,
+            Some(std::time::Duration::from_secs(5)),
+        )
+        .await;
+
+        let mem_file = temp
+            .path()
+            .join(".orangeagent")
+            .join("memory")
+            .join("sticky-constraints.md");
+        let raw1 = std::fs::read_to_string(&mem_file).expect("sticky-constraints.md exists");
+        assert!(raw1.contains("Always enforce zero unsafe_code across all crates"));
+        assert!(!raw1.contains("line 42"));
+        let dyn1 = DynamicSystemContext::from_runtime(temp.path(), None, None);
+        let idx1 = dyn1.memory_dir_index.expect("memory_dir_index");
+        assert!(idx1.contains("sticky-constraints.md"));
+        assert!(idx1.contains("unsafe_code"));
+
+        let ledger2 = StickyConstraintLedger {
+            items: vec![
+                StickyConstraint {
+                    id: "c1".into(),
+                    text: "Always enforce zero unsafe_code across all crates".into(),
+                    source_turn: 1,
+                    status: ConstraintStatus::Superseded {
+                        by_id: "c3".into(),
+                        reason: "policy updated to workspace lints".into(),
+                    },
+                },
+                StickyConstraint {
+                    id: "c3".into(),
+                    text: "Always enforce workspace clippy -D warnings across all crates".into(),
+                    source_turn: 2,
+                    status: ConstraintStatus::Active,
+                },
+            ],
+            min_next_id: 4,
+        };
+        let span2 = FrozenSpanSummary {
+            span_id: "span-2".into(),
+            tier: 0,
+            covered_from_entry_id: None,
+            covered_to_entry_id: None,
+            label: "update workspace lint policy".into(),
+            summary: CompactionSummary {
+                goal: "update workspace lint policy".into(),
+                ..Default::default()
+            },
+            tokens_before: 120,
+            created_at_ms: 2,
+        };
+        let msgs2 = vec![
+            Message::user(render_compaction_prefix(
+                &ledger2,
+                std::slice::from_ref(&span2),
+            )),
+            Message::assistant_text("updated"),
+        ];
+        let rec2 = CompactionRecord {
+            summary: span2.summary,
+            compacted_message_count: 1,
+            kept_message_count: 1,
+            tokens_before: 120,
+            tokens_after: 60,
+            sticky_ledger: Some(ledger2),
+        };
+        persist_turn_with_compaction(
+            &mut store,
+            &msgs2,
+            1,
+            Some(&rec2),
+            "gpt-4o",
+            TokenUsage::default(),
+            None,
+            None,
+        )
+        .expect("persist turn 2");
+
+        let sticky2 = store.latest_sticky_constraints(None).expect("sticky 2");
+        run_post_turn_memory_sync(
+            temp.path(),
+            Vec::new(),
+            &sticky2,
+            Some(std::time::Duration::from_secs(5)),
+        )
+        .await;
+
+        let raw2 = std::fs::read_to_string(&mem_file).expect("sticky-constraints.md updated");
+        let (active_part, retired_part) = raw2
+            .split_once("## Retired (Superseded)")
+            .expect("retired section");
+        assert!(active_part.contains("clippy -D warnings"));
+        assert!(!active_part.contains("unsafe_code"));
+        assert!(retired_part.contains("unsafe_code"));
+        assert!(retired_part.contains("policy updated to workspace lints"));
+
+        let dyn2 = DynamicSystemContext::from_runtime(temp.path(), None, None);
+        let idx2 = dyn2.memory_dir_index.expect("memory_dir_index 2");
+        assert!(idx2.contains("clippy -D warnings"));
+        assert!(!idx2.contains("unsafe_code"));
     }
 }

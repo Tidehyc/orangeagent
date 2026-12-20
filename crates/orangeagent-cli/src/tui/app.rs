@@ -423,16 +423,17 @@ async fn run_event_loop(
                 if let Some(index) = &ctx.memory_index {
                     let _ = index.index_session(time_machine.store(), &ctx.pricing);
                 }
-                let mem_store = orangeagent_spine::MemoryDirStore::for_workspace(ctx.workspace.root());
-                let mem_extractor = orangeagent_spine::PostTurnMemoryExtractor::new(mem_store.clone());
-                let now_secs = orangeagent_spine::unix_now_secs();
-                let _ = mem_extractor.try_spawn(messages.clone(), now_secs);
-                let dream = orangeagent_spine::AutoDreamConsolidator::new(
-                    mem_store,
-                    orangeagent_spine::AutoDreamConfig::default(),
-                );
-                let _ = dream.record_session_completed(now_secs);
-                let _ = dream.try_consolidate(now_secs);
+                let sticky_constraints = time_machine
+                    .store()
+                    .latest_sticky_constraints(None)
+                    .unwrap_or_default();
+                crate::runner::run_post_turn_memory_sync(
+                    ctx.workspace.root(),
+                    messages.clone(),
+                    &sticky_constraints,
+                    None,
+                )
+                .await;
             }
             _ = spinner_interval.tick(), if state.is_streaming() => {
                 state.on_tick();

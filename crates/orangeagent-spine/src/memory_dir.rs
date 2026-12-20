@@ -4,10 +4,11 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use orangeagent_ai::{ContentBlock, Message, Role};
+use orangeagent_core::{ConstraintStatus, StickyConstraint};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 
@@ -23,10 +24,17 @@ pub const AUTODREAM_THROTTLE_SECS: u64 = 600;
 pub const AUTODREAM_MIN_SESSIONS: usize = 5;
 /// Stale lock expiry threshold for `.autodream.lock` (1 hour).
 pub const AUTODREAM_STALE_LOCK_SECS: u64 = 3600;
+/// Fixed memory slug for cross-session durable constraints synced from `StickyConstraintLedger`.
+pub const STICKY_CONSTRAINTS_MEMORY_SLUG: &str = "sticky-constraints";
+/// Maximum active cross-session constraints retained in `sticky-constraints.md`.
+pub const MAX_PERSISTED_ACTIVE_CONSTRAINTS: usize = 50;
+/// Maximum retired (`Superseded`) audit records retained in `sticky-constraints.md`.
+pub const MAX_PERSISTED_RETIRED_CONSTRAINTS: usize = 20;
 
 const INDEX_FILENAME: &str = "MEMORY.md";
 const LOCK_FILENAME: &str = ".autodream.lock";
 const STATE_FILENAME: &str = ".autodream_state.json";
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Four structured memory categories complementing FTS5 session search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -321,6 +329,504 @@ impl MemoryDirStore {
             Some(capped)
         }
     }
+
+    /// Synchronize durable cross-session constraints from a session's [`StickyConstraint`] list
+    /// into `.orangeagent/memory/sticky-constraints.md` (and rebuild `MEMORY.md` when changed).
+    pub fn sync_sticky_constraints(
+        &self,
+        constraints: &[StickyConstraint],
+        now_secs: u64,
+    ) -> Result<StickySyncReport, String> {
+        if constraints.is_empty() {
+            return Ok(StickySyncReport::default());
+        }
+
+        let path = self
+            .dir
+            .join(format!("{STICKY_CONSTRAINTS_MEMORY_SLUG}.md"));
+        let (mut active, mut retired) = match fs::read_to_string(&path) {
+            Ok(raw) => match parse_memory_file(STICKY_CONSTRAINTS_MEMORY_SLUG, &raw) {
+                Ok(entry) => parse_sticky_constraints_body(&entry.body),
+                Err(_) => (Vec::new(), Vec::new()),
+            },
+            Err(_) => (Vec::new(), Vec::new()),
+        };
+
+        let mut report = StickySyncReport::default();
+
+        for item in constraints {
+            if !matches!(item.status, ConstraintStatus::Active) {
+                continue;
+            }
+            if !is_durable_cross_session_constraint(&item.text) {
+                report.filtered_out += 1;
+                continue;
+            }
+            let clean = collapse_inline(&item.text);
+            let fp = constraint_fingerprint(&clean);
+            if active.iter().any(|existing| existing.fingerprint == fp) {
+                report.deduplicated += 1;
+            } else {
+                active.push(PersistedActiveConstraint {
+                    fingerprint: fp.clone(),
+                    text: clean,
+                });
+                retired.retain(|old| old.fingerprint != fp);
+                report.added += 1;
+            }
+        }
+
+        for item in constraints {
+            let ConstraintStatus::Superseded { by_id, reason } = &item.status else {
+                continue;
+            };
+            let clean_text = collapse_inline(&item.text);
+            let fp = constraint_fingerprint(&clean_text);
+            let Some(pos) = active
+                .iter()
+                .position(|existing| existing.fingerprint == fp)
+            else {
+                continue;
+            };
+            let removed = active.remove(pos);
+            let persisted_text = if removed.text.is_empty() {
+                clean_text
+            } else {
+                removed.text
+            };
+            let replaced_by = resolve_replacement_preview(constraints, by_id);
+            let clean_reason = collapse_inline(reason);
+            let reason_text = if clean_reason.is_empty() {
+                "superseded".to_owned()
+            } else {
+                clean_reason
+            };
+            retired.retain(|old| old.fingerprint != fp);
+            retired.push(PersistedRetiredConstraint {
+                fingerprint: fp,
+                text: persisted_text,
+                reason: reason_text,
+                replaced_by,
+            });
+            report.retired += 1;
+        }
+
+        if active.len() > MAX_PERSISTED_ACTIVE_CONSTRAINTS {
+            active.drain(0..active.len() - MAX_PERSISTED_ACTIVE_CONSTRAINTS);
+        }
+        if retired.len() > MAX_PERSISTED_RETIRED_CONSTRAINTS {
+            retired.drain(0..retired.len() - MAX_PERSISTED_RETIRED_CONSTRAINTS);
+        }
+
+        report.total_active = active.len();
+        report.total_retired = retired.len();
+        report.changed = report.added > 0 || report.retired > 0;
+        if !report.changed {
+            return Ok(report);
+        }
+
+        let entry = MemoryEntry {
+            slug: STICKY_CONSTRAINTS_MEMORY_SLUG.to_owned(),
+            category: MemoryCategory::Project,
+            title: "Durable Project Constraints".to_owned(),
+            description: build_sticky_constraints_description(&active, retired.len()),
+            body: render_sticky_constraints_body(&active, &retired),
+            updated_at_secs: now_secs,
+        };
+        self.upsert_entry(&entry)?;
+        Ok(report)
+    }
+}
+
+/// Summary of syncing [`StickyConstraint`] entries into `.orangeagent/memory/sticky-constraints.md`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StickySyncReport {
+    pub added: usize,
+    pub retired: usize,
+    pub filtered_out: usize,
+    pub deduplicated: usize,
+    pub total_active: usize,
+    pub total_retired: usize,
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PersistedActiveConstraint {
+    fingerprint: String,
+    text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PersistedRetiredConstraint {
+    fingerprint: String,
+    text: String,
+    reason: String,
+    replaced_by: Option<String>,
+}
+
+/// Compute a stable 16-hex FNV-1a fingerprint over normalized constraint text for cross-session
+/// deduplication and retirement matching.
+pub fn constraint_fingerprint(text: &str) -> String {
+    let normalized = normalize_constraint_for_fingerprint(text);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in normalized.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+const EPHEMERAL_EN_CUES: &[&str] = &[
+    "/tmp/",
+    "temp/",
+    ".tmp",
+    "this turn",
+    "for this turn",
+    "this step",
+    "only for now",
+    "temporarily",
+    "in this pr only",
+    "this commit only",
+    "just for now",
+    "for this run",
+];
+
+const EPHEMERAL_ZH_CUES: &[&str] = &[
+    "仅本次",
+    "本轮",
+    "这次先",
+    "临时",
+    "先别管",
+    "待会儿",
+    "马上删除",
+    "仅这一次",
+];
+
+const DURABLE_EN_CUES: &[&str] = &[
+    "must",
+    "never",
+    "always",
+    "forbid",
+    "forbidden",
+    "prohibited",
+    "do not",
+    "don't",
+    "disallow",
+    "require",
+    "mandatory",
+    "enforce",
+    "invariant",
+    "strictly",
+    "backward-compat",
+    "backward compat",
+    "zero dependency",
+    "zero-dependency",
+    "unsafe_code",
+    "clippy",
+    "cargo fmt",
+    "convention",
+    "policy",
+    "protocol",
+    "schema",
+    "default",
+    "architecture",
+    "dag",
+    "redline",
+    "port ",
+    "timeout",
+    "tls",
+    "https",
+];
+
+const DURABLE_ZH_CUES: &[&str] = &[
+    "必须",
+    "禁止",
+    "严禁",
+    "不得",
+    "不要",
+    "永远",
+    "始终",
+    "默认",
+    "规范",
+    "协议",
+    "架构",
+    "兼容",
+    "红线",
+    "零依赖",
+    "单向依赖",
+    "门禁",
+    "不要改",
+    "统一使用",
+    "一律",
+    "约束",
+];
+
+const FILE_EXT_COLONS: &[&str] = &[
+    ".rs:", ".py:", ".ts:", ".tsx:", ".js:", ".jsx:", ".go:", ".java:", ".c:", ".cpp:", ".h:",
+    ".hpp:", ".md:", ".toml:", ".yaml:", ".yml:", ".json:",
+];
+
+/// Deterministically decide whether a sticky constraint expresses a durable cross-session
+/// project/user invariant rather than a single-turn or single-line task instruction.
+pub fn is_durable_cross_session_constraint(text: &str) -> bool {
+    let trimmed = collapse_inline(text);
+    let char_count = trimmed.chars().count();
+    if trimmed.is_empty() || !(10..=300).contains(&char_count) {
+        return false;
+    }
+    if trimmed.ends_with('?') || trimmed.ends_with('？') {
+        return false;
+    }
+    if trimmed.starts_with("```") || trimmed.starts_with('{') {
+        return false;
+    }
+    if contains_line_number_ref(&trimmed) {
+        return false;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if EPHEMERAL_EN_CUES.iter().any(|cue| lower.contains(cue))
+        || EPHEMERAL_ZH_CUES.iter().any(|cue| trimmed.contains(cue))
+    {
+        return false;
+    }
+
+    DURABLE_EN_CUES.iter().any(|cue| lower.contains(cue))
+        || DURABLE_ZH_CUES.iter().any(|cue| trimmed.contains(cue))
+}
+
+fn collapse_inline(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn normalize_constraint_for_fingerprint(text: &str) -> String {
+    let mut s = collapse_inline(text);
+    for prefix in ["- ", "* ", "> "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim_start().to_owned();
+            break;
+        }
+    }
+    if let Some(rest) = s.strip_prefix("[c")
+        && let Some((digits, tail)) = rest.split_once("] ")
+        && !digits.is_empty()
+        && digits.chars().all(|c| c.is_ascii_digit())
+    {
+        s = tail.trim_start().to_owned();
+    }
+    let lowered = s.to_lowercase();
+    lowered
+        .trim_end_matches(['.', ';', '!', ',', '。', '；', '！', '，'])
+        .trim()
+        .to_owned()
+}
+
+fn contains_line_number_ref(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    for needle in [b"lines ".as_slice(), b"line ".as_slice()] {
+        let mut offset = 0usize;
+        while let Some(pos) = lower[offset..].find(std::str::from_utf8(needle).unwrap_or("")) {
+            let start = offset + pos;
+            let boundary_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            let after = start + needle.len();
+            if boundary_ok && bytes.get(after).is_some_and(u8::is_ascii_digit) {
+                return true;
+            }
+            offset = start + 1;
+        }
+    }
+
+    let mut search_from = 0usize;
+    while let Some(pos) = text[search_from..].find('第') {
+        let after_idx = search_from + pos + '第'.len_utf8();
+        let rest = text[after_idx..].trim_start();
+        let digit_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digit_len > 0 && rest[digit_len..].trim_start().starts_with('行') {
+            return true;
+        }
+        search_from = after_idx;
+    }
+
+    for ext in FILE_EXT_COLONS {
+        let mut pos_start = 0usize;
+        while let Some(pos) = lower[pos_start..].find(ext) {
+            let after = pos_start + pos + ext.len();
+            if lower.as_bytes().get(after).is_some_and(u8::is_ascii_digit) {
+                return true;
+            }
+            pos_start = pos_start + pos + 1;
+        }
+    }
+
+    false
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}...")
+    } else {
+        head
+    }
+}
+
+fn resolve_replacement_preview(constraints: &[StickyConstraint], by_id: &str) -> Option<String> {
+    let trimmed_id = by_id.trim();
+    if trimmed_id.is_empty() {
+        return None;
+    }
+    let matched = constraints
+        .iter()
+        .find(|c| c.id == trimmed_id && matches!(c.status, ConstraintStatus::Active))
+        .or_else(|| constraints.iter().find(|c| c.id == trimmed_id));
+    match matched {
+        Some(c) => Some(truncate_chars(&collapse_inline(&c.text), 80)),
+        None => Some(collapse_inline(trimmed_id)),
+    }
+}
+
+fn build_sticky_constraints_description(
+    active: &[PersistedActiveConstraint],
+    retired_count: usize,
+) -> String {
+    if active.is_empty() {
+        return format!("0 active cross-session constraints ({retired_count} retired)");
+    }
+    let preview = active
+        .iter()
+        .take(3)
+        .map(|a| truncate_chars(&a.text, 45))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let plural = if active.len() == 1 { "" } else { "s" };
+    truncate_chars(
+        &format!(
+            "{} active cross-session constraint{plural}: {preview}",
+            active.len()
+        ),
+        160,
+    )
+}
+
+fn render_sticky_constraints_body(
+    active: &[PersistedActiveConstraint],
+    retired: &[PersistedRetiredConstraint],
+) -> String {
+    let mut out = String::from("## Active\n");
+    if active.is_empty() {
+        out.push_str("_None._\n");
+    } else {
+        for item in active {
+            let _ = writeln!(out, "- `[fp:{}]` {}", item.fingerprint, item.text);
+        }
+    }
+    if !retired.is_empty() {
+        out.push_str("\n## Retired (Superseded)\n");
+        for item in retired {
+            let safe_text = item.text.replace("~~", "--");
+            match &item.replaced_by {
+                Some(by) => {
+                    let _ = writeln!(
+                        out,
+                        "- `[fp:{}]` ~~{}~~ (reason: {}; replaced_by: {})",
+                        item.fingerprint, safe_text, item.reason, by
+                    );
+                }
+                None => {
+                    let _ = writeln!(
+                        out,
+                        "- `[fp:{}]` ~~{}~~ (reason: {})",
+                        item.fingerprint, safe_text, item.reason
+                    );
+                }
+            }
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+fn parse_sticky_constraints_body(
+    body: &str,
+) -> (
+    Vec<PersistedActiveConstraint>,
+    Vec<PersistedRetiredConstraint>,
+) {
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    enum Section {
+        None,
+        Active,
+        Retired,
+    }
+    let mut section = Section::None;
+    let mut active = Vec::new();
+    let mut retired = Vec::new();
+
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed == "## Active" {
+            section = Section::Active;
+            continue;
+        }
+        if trimmed == "## Retired (Superseded)" {
+            section = Section::Retired;
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix("- `[fp:") else {
+            continue;
+        };
+        let Some((fp, after_fp)) = rest.split_once("]` ") else {
+            continue;
+        };
+        let fingerprint = fp.trim().to_owned();
+        if fingerprint.is_empty() {
+            continue;
+        }
+        match section {
+            Section::Active => {
+                let text = collapse_inline(after_fp);
+                if !text.is_empty() {
+                    active.push(PersistedActiveConstraint { fingerprint, text });
+                }
+            }
+            Section::Retired => {
+                if let Some(after_open) = after_fp.strip_prefix("~~")
+                    && let Some((text_part, meta_part)) = after_open.split_once("~~")
+                {
+                    let text = collapse_inline(text_part);
+                    let meta = meta_part
+                        .trim()
+                        .strip_prefix('(')
+                        .and_then(|m| m.strip_suffix(')'))
+                        .unwrap_or("");
+                    let (reason, replaced_by) =
+                        if let Some((r, by)) = meta.split_once("; replaced_by: ") {
+                            (
+                                r.strip_prefix("reason: ").unwrap_or(r).trim().to_owned(),
+                                Some(by.trim().to_owned()).filter(|s| !s.is_empty()),
+                            )
+                        } else {
+                            (
+                                meta.strip_prefix("reason: ")
+                                    .unwrap_or(meta)
+                                    .trim()
+                                    .to_owned(),
+                                None,
+                            )
+                        };
+                    retired.push(PersistedRetiredConstraint {
+                        fingerprint,
+                        text,
+                        reason,
+                        replaced_by,
+                    });
+                }
+            }
+            Section::None => {}
+        }
+    }
+    (active, retired)
 }
 
 /// Persisted state for `autoDream` 4-layer gating.
@@ -667,11 +1173,12 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     fs::create_dir_all(parent)
         .map_err(|err| format!("failed to create dir `{}`: {err}", parent.display()))?;
     let tmp = parent.join(format!(
-        ".{}.tmp.{}",
+        ".{}.tmp.{}.{}",
         path.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("memory"),
-        std::process::id()
+        std::process::id(),
+        ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     fs::write(&tmp, bytes)
         .map_err(|err| format!("failed to write temp file `{}`: {err}", tmp.display()))?;
@@ -927,5 +1434,269 @@ mod tests {
         assert_eq!(entries[0].slug, "build");
         let index = store.rebuild_index().expect("rebuild index");
         assert!(index.contains("build.md"));
+    }
+
+    #[test]
+    fn durability_filter_keeps_project_invariants_and_rejects_ephemeral_noise() {
+        let keep = [
+            "Forbid unsafe_code across all crates",
+            "Keep JSONL session schema backward-compatible",
+            "Always listen on port 8080 with 30s timeout",
+            "禁止修改已有公开 API 签名，保持向后兼容",
+            "orangeagent-harness must never depend on orangeagent-spine",
+        ];
+        for item in keep {
+            assert!(
+                is_durable_cross_session_constraint(item),
+                "expected durable constraint to be kept: `{item}`"
+            );
+        }
+
+        let reject = [
+            "Do not touch line 42 of src/foo.rs",
+            "Must fix crates/foo/src/bar.rs:128",
+            "不要修改 /tmp/debug.log",
+            "本轮先跳过 clippy 检查",
+            "Updated README.md",
+            "Should we use port 8080?",
+            "第 15 行不要改",
+        ];
+        for item in reject {
+            assert!(
+                !is_durable_cross_session_constraint(item),
+                "expected ephemeral/noisy item to be rejected: `{item}`"
+            );
+        }
+    }
+
+    #[test]
+    fn sync_sticky_constraints_deduplicates_across_sessions_and_is_idempotent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = MemoryDirStore::for_workspace(dir.path());
+
+        let turn1 = vec![
+            StickyConstraint {
+                id: "c1".into(),
+                text: "Forbid unsafe_code across all crates.".into(),
+                source_turn: 0,
+                status: ConstraintStatus::Active,
+            },
+            StickyConstraint {
+                id: "c2".into(),
+                text: "Keep JSONL session schema backward-compatible".into(),
+                source_turn: 0,
+                status: ConstraintStatus::Active,
+            },
+            StickyConstraint {
+                id: "c3".into(),
+                text: "Do not touch line 42 of src/foo.rs".into(),
+                source_turn: 1,
+                status: ConstraintStatus::Active,
+            },
+        ];
+        let r1 = store
+            .sync_sticky_constraints(&turn1, 1_700_000_100)
+            .expect("sync 1");
+        assert_eq!(r1.added, 2);
+        assert_eq!(r1.filtered_out, 1);
+        assert_eq!(r1.total_active, 2);
+        assert!(r1.changed);
+
+        let index = store.load_index().expect("MEMORY.md");
+        let sticky_lines: Vec<_> = index
+            .lines()
+            .filter(|l| l.contains("sticky-constraints.md"))
+            .collect();
+        assert_eq!(sticky_lines.len(), 1);
+        assert!(sticky_lines[0].contains("Forbid unsafe_code"));
+        assert!(!index.contains("line 42"));
+
+        let turn2 = vec![
+            StickyConstraint {
+                id: "c1".into(),
+                text: "  forbid unsafe_code   across all crates ".into(),
+                source_turn: 0,
+                status: ConstraintStatus::Active,
+            },
+            StickyConstraint {
+                id: "c2".into(),
+                text: "keep jsonl session schema backward-compatible!".into(),
+                source_turn: 0,
+                status: ConstraintStatus::Active,
+            },
+        ];
+        let r2 = store
+            .sync_sticky_constraints(&turn2, 1_700_000_999)
+            .expect("sync 2");
+        assert_eq!(r2.added, 0);
+        assert_eq!(r2.deduplicated, 2);
+        assert!(!r2.changed);
+
+        let raw = std::fs::read_to_string(store.dir().join("sticky-constraints.md")).expect("read");
+        let parsed = parse_memory_file(STICKY_CONSTRAINTS_MEMORY_SLUG, &raw).expect("parse");
+        assert_eq!(parsed.updated_at_secs, 1_700_000_100);
+    }
+
+    #[test]
+    fn sync_sticky_constraints_retires_superseded_and_resolves_replacement_text() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = MemoryDirStore::for_workspace(dir.path());
+
+        let turn1 = vec![
+            StickyConstraint {
+                id: "c1".into(),
+                text: "Always listen on port 8080".into(),
+                source_turn: 0,
+                status: ConstraintStatus::Active,
+            },
+            StickyConstraint {
+                id: "c2".into(),
+                text: "Forbid unsafe_code across all crates".into(),
+                source_turn: 0,
+                status: ConstraintStatus::Active,
+            },
+        ];
+        store
+            .sync_sticky_constraints(&turn1, 1_700_000_100)
+            .expect("turn 1");
+
+        let turn2 = vec![
+            StickyConstraint {
+                id: "c1".into(),
+                text: "Always listen on port 8080".into(),
+                source_turn: 0,
+                status: ConstraintStatus::Superseded {
+                    by_id: "c3".into(),
+                    reason: "switched to 9090".into(),
+                },
+            },
+            StickyConstraint {
+                id: "c2".into(),
+                text: "Forbid unsafe_code across all crates".into(),
+                source_turn: 0,
+                status: ConstraintStatus::Active,
+            },
+            StickyConstraint {
+                id: "c3".into(),
+                text: "Always listen on port 9090".into(),
+                source_turn: 1,
+                status: ConstraintStatus::Active,
+            },
+            StickyConstraint {
+                id: "c4".into(),
+                text: "Must fix src/a.rs:10".into(),
+                source_turn: 1,
+                status: ConstraintStatus::Superseded {
+                    by_id: "c3".into(),
+                    reason: "never persisted".into(),
+                },
+            },
+        ];
+        let r2 = store
+            .sync_sticky_constraints(&turn2, 1_700_000_200)
+            .expect("turn 2");
+        assert_eq!(r2.added, 1);
+        assert_eq!(r2.retired, 1);
+        assert_eq!(r2.total_active, 2);
+        assert_eq!(r2.total_retired, 1);
+        assert!(r2.changed);
+
+        let raw = std::fs::read_to_string(store.dir().join("sticky-constraints.md")).expect("read");
+        let (active, retired) = parse_sticky_constraints_body(
+            &parse_memory_file(STICKY_CONSTRAINTS_MEMORY_SLUG, &raw)
+                .expect("parse")
+                .body,
+        );
+        assert_eq!(active.len(), 2);
+        assert!(active.iter().any(|a| a.text.contains("9090")));
+        assert!(!active.iter().any(|a| a.text.contains("8080")));
+        assert_eq!(retired.len(), 1);
+        assert_eq!(retired[0].reason, "switched to 9090");
+        assert_eq!(
+            retired[0].replaced_by.as_deref(),
+            Some("Always listen on port 9090")
+        );
+
+        let index = store.load_index().expect("MEMORY.md");
+        assert!(index.contains("9090"));
+        assert!(!index.contains("8080"));
+    }
+
+    #[test]
+    fn sync_sticky_constraints_all_retired_and_reactivation_roundtrip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = MemoryDirStore::for_workspace(dir.path());
+
+        let c1_active = vec![StickyConstraint {
+            id: "c1".into(),
+            text: "Always enforce strict clippy lints".into(),
+            source_turn: 0,
+            status: ConstraintStatus::Active,
+        }];
+        store
+            .sync_sticky_constraints(&c1_active, 1_700_000_100)
+            .expect("add");
+
+        let c1_retired = vec![StickyConstraint {
+            id: "c1".into(),
+            text: "Always enforce strict clippy lints".into(),
+            source_turn: 0,
+            status: ConstraintStatus::Superseded {
+                by_id: String::new(),
+                reason: "temporarily relaxed".into(),
+            },
+        }];
+        let r_retire = store
+            .sync_sticky_constraints(&c1_retired, 1_700_000_200)
+            .expect("retire");
+        assert_eq!(r_retire.total_active, 0);
+        assert_eq!(r_retire.total_retired, 1);
+
+        let index = store.load_index().expect("MEMORY.md");
+        assert!(index.contains("0 active cross-session constraints (1 retired)"));
+        let raw = std::fs::read_to_string(store.dir().join("sticky-constraints.md")).expect("read");
+        assert!(raw.contains("_None._"));
+
+        let c1_reactivated = vec![StickyConstraint {
+            id: "c2".into(),
+            text: "always enforce strict clippy lints.".into(),
+            source_turn: 2,
+            status: ConstraintStatus::Active,
+        }];
+        let r_reactivate = store
+            .sync_sticky_constraints(&c1_reactivated, 1_700_000_300)
+            .expect("reactivate");
+        assert_eq!(r_reactivate.added, 1);
+        assert_eq!(r_reactivate.total_active, 1);
+        assert_eq!(r_reactivate.total_retired, 0);
+
+        let raw_after =
+            std::fs::read_to_string(store.dir().join("sticky-constraints.md")).expect("read");
+        assert!(!raw_after.contains("## Retired (Superseded)"));
+    }
+
+    #[test]
+    fn sync_sticky_constraints_noop_does_not_create_memory_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = MemoryDirStore::for_workspace(dir.path());
+
+        let r_empty = store
+            .sync_sticky_constraints(&[], 1_700_000_100)
+            .expect("empty");
+        assert!(!r_empty.changed);
+        assert!(!store.dir().exists());
+
+        let ephemeral = vec![StickyConstraint {
+            id: "c1".into(),
+            text: "Do not touch line 42 of src/foo.rs".into(),
+            source_turn: 0,
+            status: ConstraintStatus::Active,
+        }];
+        let r_eph = store
+            .sync_sticky_constraints(&ephemeral, 1_700_000_100)
+            .expect("ephemeral");
+        assert!(!r_eph.changed);
+        assert_eq!(r_eph.filtered_out, 1);
+        assert!(!store.dir().exists());
     }
 }

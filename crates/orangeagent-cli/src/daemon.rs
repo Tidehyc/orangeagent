@@ -41,7 +41,7 @@ use crate::runner::{
     capture_post_turn_checkpoint, compose_runtime_system_prompt, connect_optional_mcp,
     detect_drift_for_sha, init_optional_os_sandbox, latest_checkpoint_sha,
     load_layered_pricing_catalog, open_optional_memory_index, open_session_store, outcome_usage,
-    persist_turn_with_compaction,
+    persist_turn_with_compaction, run_post_turn_memory_sync,
 };
 use crate::tui::time_machine::default_data_dir;
 
@@ -439,7 +439,7 @@ impl TurnExecutor for DaemonTurnExecutor {
             &ctx.turn_id,
         )
         .await;
-        let active_leaf_id = {
+        let (active_leaf_id, persisted_sticky) = {
             let mut store = session.store.lock().expect("session store mutex poisoned");
             if let Err(err) = persist_turn_with_compaction(
                 &mut store,
@@ -458,20 +458,25 @@ impl TurnExecutor for DaemonTurnExecutor {
             if let Some(index) = &self.runtime.memory_index {
                 let _ = index.index_session(&store, &self.runtime.pricing);
             }
-            store.active_leaf_id().map(ToOwned::to_owned)
+            let sticky = store.latest_sticky_constraints(None).unwrap_or_default();
+            (store.active_leaf_id().map(ToOwned::to_owned), sticky)
+        };
+        let sticky_constraints = if persisted_sticky.is_empty() {
+            compaction
+                .as_ref()
+                .and_then(|c| c.sticky_ledger.as_ref())
+                .map_or_default(|l| l.items.clone())
+        } else {
+            persisted_sticky
         };
 
-        let mem_store =
-            orangeagent_spine::MemoryDirStore::for_workspace(self.runtime.workspace.root());
-        let mem_extractor = orangeagent_spine::PostTurnMemoryExtractor::new(mem_store.clone());
-        let now_secs = orangeagent_spine::unix_now_secs();
-        let _ = mem_extractor.try_spawn(messages, now_secs);
-        let dream = orangeagent_spine::AutoDreamConsolidator::new(
-            mem_store,
-            orangeagent_spine::AutoDreamConfig::default(),
-        );
-        let _ = dream.record_session_completed(now_secs);
-        let _ = dream.try_consolidate(now_secs);
+        run_post_turn_memory_sync(
+            self.runtime.workspace.root(),
+            messages,
+            &sticky_constraints,
+            None,
+        )
+        .await;
 
         session.hub.publish(DaemonEvent::TurnCompleted {
             turn_id: ctx.turn_id,

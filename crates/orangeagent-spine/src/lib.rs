@@ -18,9 +18,11 @@ pub use lock::{LockLease, ProcessFileLock};
 pub use memory_dir::{
     AUTODREAM_MIN_INTERVAL_SECS, AUTODREAM_MIN_SESSIONS, AUTODREAM_STALE_LOCK_SECS,
     AUTODREAM_THROTTLE_SECS, AutoDreamConfig, AutoDreamConsolidator, AutoDreamOutcome,
-    AutoDreamState, MAX_MEMORY_INDEX_BYTES, MAX_MEMORY_INDEX_LINES, MemoryCategory, MemoryDirStore,
-    MemoryEntry, PostTurnMemoryExtractor, parse_memory_file, render_memory_file, sanitize_slug,
-    truncate_memory_index, unix_now_secs,
+    AutoDreamState, MAX_MEMORY_INDEX_BYTES, MAX_MEMORY_INDEX_LINES,
+    MAX_PERSISTED_ACTIVE_CONSTRAINTS, MAX_PERSISTED_RETIRED_CONSTRAINTS, MemoryCategory,
+    MemoryDirStore, MemoryEntry, PostTurnMemoryExtractor, STICKY_CONSTRAINTS_MEMORY_SLUG,
+    StickySyncReport, constraint_fingerprint, is_durable_cross_session_constraint,
+    parse_memory_file, render_memory_file, sanitize_slug, truncate_memory_index, unix_now_secs,
 };
 pub use memory_search::MemorySearchTool;
 pub use pools::{OriginPools, PoolConfig, PoolStats};
