@@ -588,7 +588,8 @@ fn fence_for_body(body: &str) -> String {
     "`".repeat(max_run + 1)
 }
 
-fn update_fence_state(trimmed: &str, fence_len: &mut Option<usize>) {
+fn update_fence_state(line: &str, fence_len: &mut Option<usize>) {
+    let trimmed = line.trim();
     let run = backtick_run_len(trimmed);
     if let Some(open_len) = *fence_len {
         if run >= open_len && trimmed.bytes().all(|b| b == b'`') {
@@ -621,7 +622,7 @@ pub fn parse_compaction_prefix(
         {
             span_markers.push((offset, header.trim().to_string(), offset + raw_line.len()));
         } else {
-            update_fence_state(raw_line.trim_start(), &mut fence_len);
+            update_fence_state(line_trimmed, &mut fence_len);
         }
         offset += raw_line.len();
     }
@@ -648,7 +649,7 @@ pub fn parse_compaction_prefix(
                 }
             }
         } else {
-            update_fence_state(raw_line.trim_start(), &mut scan_fence_len);
+            update_fence_state(line_trimmed, &mut scan_fence_len);
         }
     }
     if let Some(heading_idx) = ledger_slice.find(STICKY_LEDGER_HEADING) {
@@ -1556,8 +1557,11 @@ pub async fn compact_if_needed_with_options(
         && let Some((micro, compacted_count, kept_count)) = micro_compact_messages(messages, 3)
         && validate_tool_call_closure(&micro).is_ok()
     {
-        let tokens_after = system_and_tools_tokens.saturating_add(estimate_messages_tokens(&micro));
-        if tokens_after < config.high_watermark_tokens() && tokens_after <= max_total_tokens {
+        let heuristic_after =
+            system_and_tools_tokens.saturating_add(estimate_messages_tokens(&micro));
+        let saved = heuristic_total.saturating_sub(heuristic_after);
+        let tokens_after = effective_tokens.saturating_sub(saved).max(heuristic_after);
+        if tokens_after < trigger_watermark && tokens_after <= max_total_tokens {
             return Ok(CompactionOutcome::Compacted {
                 messages: micro,
                 record: CompactionRecord {
@@ -4693,5 +4697,138 @@ mod tests {
         assert!(strict);
         assert_eq!(parsed.goal, "Legacy");
         assert_eq!(parsed.superseded_constraints, Vec::new());
+    }
+
+    #[test]
+    fn parse_compaction_prefix_closes_code_fences_with_newlines_before_next_span() {
+        let mut ledger = StickyConstraintLedger::default();
+        ledger.merge_active(&["Keep API stable".to_owned()], 0);
+
+        let spans = vec![
+            FrozenSpanSummary {
+                span_id: "span-1".to_owned(),
+                tier: 1,
+                covered_from_entry_id: None,
+                covered_to_entry_id: None,
+                label: "Phase 1".to_owned(),
+                summary: CompactionSummary {
+                    goal: "Phase 1".to_owned(),
+                    recovered_snippets: vec!["[src/foo.rs:1]\nfn foo() {}\n".to_owned()],
+                    ..Default::default()
+                },
+                tokens_before: 100,
+                created_at_ms: 1,
+            },
+            FrozenSpanSummary {
+                span_id: "span-2".to_owned(),
+                tier: 1,
+                covered_from_entry_id: None,
+                covered_to_entry_id: None,
+                label: "Phase 2".to_owned(),
+                summary: CompactionSummary {
+                    goal: "Phase 2".to_owned(),
+                    ..Default::default()
+                },
+                tokens_before: 120,
+                created_at_ms: 2,
+            },
+        ];
+
+        let rendered = render_compaction_prefix(&ledger, &spans);
+        let (_, parsed_spans) =
+            parse_compaction_prefix(&rendered).expect("rendered prefix must parse");
+        assert_eq!(parsed_spans.len(), 2);
+        assert_eq!(parsed_spans[0].span_id, "span-1");
+        assert_eq!(parsed_spans[1].span_id, "span-2");
+    }
+
+    #[test]
+    fn audit_parse_compaction_prefix_closes_code_fences_with_trailing_newline_across_spans() {
+        let ledger = StickyConstraintLedger::default();
+        let span1 = FrozenSpanSummary {
+            span_id: "span-1".into(),
+            tier: 1,
+            covered_from_entry_id: Some("e000001".into()),
+            covered_to_entry_id: Some("e000005".into()),
+            label: "span 1".into(),
+            summary: CompactionSummary {
+                goal: "Phase 1".into(),
+                recovered_snippets: vec!["src/lib.rs:1\nfn a() {}".into()],
+                ..Default::default()
+            },
+            tokens_before: 1_000,
+            created_at_ms: 1,
+        };
+        let span2 = FrozenSpanSummary {
+            span_id: "span-2".into(),
+            tier: 1,
+            covered_from_entry_id: Some("e000006".into()),
+            covered_to_entry_id: Some("e000010".into()),
+            label: "span 2".into(),
+            summary: CompactionSummary {
+                goal: "Phase 2".into(),
+                ..Default::default()
+            },
+            tokens_before: 1_000,
+            created_at_ms: 2,
+        };
+        let rendered = render_compaction_prefix(&ledger, &[span1, span2]);
+        let (_, parsed_spans) = parse_compaction_prefix(&rendered).expect("parse rendered");
+        assert_eq!(parsed_spans.len(), 2, "rendered:\n{rendered}");
+        assert_eq!(parsed_spans[0].span_id, "span-1");
+        assert_eq!(parsed_spans[0].summary.goal, "Phase 1");
+        assert_eq!(parsed_spans[1].span_id, "span-2");
+        assert_eq!(parsed_spans[1].summary.goal, "Phase 2");
+    }
+
+    #[tokio::test]
+    async fn audit_micro_compact_does_not_short_circuit_when_known_tokens_remain_above_watermark() {
+        let cfg = CompactionConfig {
+            context_window: 1_000,
+            watermark_ratio: 0.75,
+            protected_tail_ratio: 0.05,
+            min_protected_groups: 1,
+        };
+        let messages = vec![
+            Message::user("中文测试".repeat(50)),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolCall {
+                    id: "c1".into(),
+                    name: "bash".into(),
+                    arguments: json!({"command": "cat big"}),
+                }],
+            },
+            Message::tool_result("c1", "x".repeat(300), false),
+            Message::user("turn 2"),
+            Message::assistant_text("ok 2"),
+            Message::user("turn 3"),
+            Message::assistant_text("ok 3"),
+            Message::user("turn 4"),
+            Message::assistant_text("ok 4"),
+        ];
+        let outcome = compact_if_needed_with_options(
+            &messages,
+            0,
+            Some(900),
+            false,
+            &cfg,
+            &DeterministicFallbackSummarizer,
+            CancellationToken::new(),
+            0,
+            &SummarizeOptions::default(),
+        )
+        .await
+        .expect("compact outcome");
+        match outcome {
+            CompactionOutcome::Compacted { record, .. } => {
+                assert_ne!(
+                    record.summary.goal,
+                    "Micro-compacted stale tool outputs while preserving ToolCall history",
+                    "should not short-circuit to micro-compaction while known tokens stay above watermark"
+                );
+            }
+            CompactionOutcome::PassThrough { .. } => panic!("expected compaction"),
+        }
     }
 }

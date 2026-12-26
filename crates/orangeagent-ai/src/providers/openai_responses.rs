@@ -209,7 +209,9 @@ pub fn build_request_body(req: &ProviderRequest, config: &OpenAiResponsesConfig)
     if let Some(max_tokens) = req.max_tokens {
         body["max_output_tokens"] = json!(max_tokens);
     }
-    if let Some(temp) = req.temperature {
+    if let Some(temp) = req.temperature
+        && config.reasoning_effort.is_none()
+    {
         body["temperature"] = json!(temp);
     }
     if let Some(cache_key) = &config.prompt_cache_key
@@ -272,18 +274,16 @@ fn push_assistant_input(msg: &Message, out: &mut Vec<Value>) {
                 text, signature, ..
             } => {
                 flush_assistant_text(&mut text_parts, out);
-                if signature.is_some() || !text.is_empty() {
-                    let mut item = json!({
+                if let Some(sig) = signature {
+                    let item = json!({
                         "type": "reasoning",
                         "summary": if text.is_empty() {
                             json!([])
                         } else {
                             json!([{ "type": "summary_text", "text": text }])
                         },
+                        "encrypted_content": sig,
                     });
-                    if let Some(sig) = signature {
-                        item["encrypted_content"] = json!(sig);
-                    }
                     out.push(item);
                 }
             }
@@ -649,10 +649,15 @@ where
                         ));
                     }
                     None => {
-                        if let Some(rem) = decoder.flush_remaining()
-                            && let Err(err) = parser.push_line(&rem)
-                        {
-                            pending.push_back(Err(err));
+                        if let Some(rem) = decoder.flush_remaining() {
+                            match parser.push_line(&rem) {
+                                Ok(evs) => {
+                                    for ev in evs {
+                                        pending.push_back(Ok(ev));
+                                    }
+                                }
+                                Err(err) => pending.push_back(Err(err)),
+                            }
                         }
                         match parser.flush() {
                             Ok(evs) => {
@@ -822,5 +827,71 @@ mod tests {
         assert_eq!(body["input"].as_array().map(Vec::len), Some(1));
         assert_eq!(body["input"][0]["role"], "assistant");
         assert_eq!(body["input"][0]["content"][0]["text"], "hello");
+    }
+
+    #[test]
+    fn audit_responses_omits_unsigned_foreign_reasoning_with_nonempty_text() {
+        let cfg = OpenAiResponsesConfig::new("sk-test");
+        let req = ProviderRequest {
+            model: "gpt-4.1".to_string(),
+            system: None,
+            messages: vec![Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::Thinking {
+                        text: "foreign plan text".to_string(),
+                        signature: Some("anthropic_sig".to_string()),
+                        provider: Some(ProviderFamily::Anthropic),
+                    },
+                    ContentBlock::Text {
+                        text: "hello".to_string(),
+                    },
+                ],
+            }],
+            tools: Vec::new(),
+            max_tokens: None,
+            temperature: None,
+        };
+        let body = build_request_body(&req, &cfg);
+        let input = body["input"].as_array().expect("input array");
+        assert!(
+            input.iter().all(|item| item["type"] != "reasoning"),
+            "unsigned reasoning item must not be emitted with store:false: {body}"
+        );
+    }
+
+    #[test]
+    fn audit_responses_omits_temperature_when_reasoning_effort_set() {
+        let cfg = OpenAiResponsesConfig::new("sk-test").with_reasoning_effort("medium");
+        let req = ProviderRequest {
+            model: "o4-mini".to_string(),
+            system: None,
+            messages: vec![Message::user("hi")],
+            tools: Vec::new(),
+            max_tokens: Some(1024),
+            temperature: Some(0.5),
+        };
+        let body = build_request_body(&req, &cfg);
+        assert!(
+            body.get("temperature").is_none(),
+            "temperature must be omitted when reasoning_effort is set: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_responses_eof_flush_preserves_trailing_cr_frame_events() {
+        let payload = b"event: response.completed\r\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\r\n\r";
+        let bytes_stream = futures::stream::iter(vec![Ok::<_, reqwest::Error>(
+            payload.as_slice(),
+        )]);
+        let mut ev_stream = build_sse_event_stream(bytes_stream, CancellationToken::new());
+        let mut events = Vec::new();
+        while let Some(item) = ev_stream.next().await {
+            events.push(item.expect("stream event"));
+        }
+        assert!(
+            events.iter().any(|e| matches!(e, StreamEvent::Done { .. })),
+            "expected Done event on trailing \\r EOF, got {events:?}"
+        );
     }
 }

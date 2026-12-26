@@ -696,6 +696,7 @@ impl AgentLoop {
     ) -> TurnOutcome {
         let turn_id = turn_id.into();
         let mut total_usage = TokenUsage::default();
+        let mut last_call_input_tokens: Option<u64> = None;
         let mut iterations = 0usize;
         let mut recovery = RecoveryState::new(self.config.recovery);
         let mut active_route = ActiveModelRoute::new(self.provider.family(), &self.config);
@@ -757,6 +758,7 @@ impl AgentLoop {
                     &mut recovery,
                     &mut consecutive_tool_failures,
                     &mut total_usage,
+                    &mut last_call_input_tokens,
                     events,
                     &cancel,
                 )
@@ -807,6 +809,7 @@ impl AgentLoop {
         recovery: &mut RecoveryState,
         consecutive_tool_failures: &mut HashMap<String, usize>,
         total_usage: &mut TokenUsage,
+        last_call_input_tokens: &mut Option<u64>,
         events: Option<&EventSink>,
         cancel: &CancellationToken,
     ) -> Option<TurnOutcome> {
@@ -818,6 +821,7 @@ impl AgentLoop {
                 active_route,
                 recovery,
                 total_usage,
+                last_call_input_tokens,
                 events,
                 cancel,
             )
@@ -947,6 +951,7 @@ impl AgentLoop {
         active_route: &mut ActiveModelRoute,
         recovery: &mut RecoveryState,
         total_usage: &mut TokenUsage,
+        last_call_input_tokens: &mut Option<u64>,
         events: Option<&EventSink>,
         cancel: &CancellationToken,
     ) -> Result<ModelTurn, TurnOutcome> {
@@ -1014,13 +1019,22 @@ impl AgentLoop {
                         && let Some(escalated) =
                             recovery.try_escalate_max_tokens(active_route.max_tokens)
                     {
-                        model_turn.abort_pre_executed().await;
-                        active_route.max_tokens = Some(escalated);
-                        if let Some(gov) = &self.context_governance {
-                            gov.sync_route_budget(&active_route.model, active_route.max_tokens)
-                                .await;
+                        let clamped = if let Some(gov) = &self.context_governance {
+                            gov.clamp_route_max_tokens(&active_route.model, Some(escalated))
+                                .await
+                                .unwrap_or(escalated)
+                        } else {
+                            escalated
+                        };
+                        if active_route.max_tokens.is_none_or(|cur| clamped > cur) {
+                            model_turn.abort_pre_executed().await;
+                            active_route.max_tokens = Some(clamped);
+                            if let Some(gov) = &self.context_governance {
+                                gov.sync_route_budget(&active_route.model, active_route.max_tokens)
+                                    .await;
+                            }
+                            continue;
                         }
-                        continue;
                     }
                     if buffer_deltas {
                         if !model_turn.thinking.is_empty() {
@@ -1039,6 +1053,11 @@ impl AgentLoop {
                                 },
                             );
                         }
+                    }
+                    if !is_max_tokens_finish(model_turn.finish_reason.as_ref())
+                        && model_turn.usage.input_tokens > 0
+                    {
+                        *last_call_input_tokens = Some(model_turn.usage.input_tokens);
                     }
                     return Ok(model_turn);
                 }
@@ -1062,6 +1081,7 @@ impl AgentLoop {
                         active_route,
                         recovery,
                         total_usage,
+                        last_call_input_tokens,
                         events,
                         cancel,
                     )
@@ -1081,6 +1101,7 @@ impl AgentLoop {
         overflow_compactions: &mut usize,
         ptl_truncations: &mut usize,
         ptl_dehydrations: &mut usize,
+        last_call_input_tokens: &mut Option<u64>,
         events: Option<&EventSink>,
         cancel: &CancellationToken,
     ) -> OverflowRecovery {
@@ -1120,6 +1141,7 @@ impl AgentLoop {
                 )
                 .await
         {
+            *last_call_input_tokens = None;
             *overflow_compactions += 1;
             emit(
                 events,
@@ -1145,6 +1167,7 @@ impl AgentLoop {
             && let Some(truncated) = truncate_head_for_ptl_retry(messages, 1, ptl_target, true)
         {
             *messages = truncated;
+            *last_call_input_tokens = None;
             if let Some(gov) = &self.context_governance {
                 gov.notify_compaction();
             }
@@ -1176,6 +1199,7 @@ impl AgentLoop {
                 dehydrate_tail_group_for_ptl(messages, dehydrate_target, spill_dir, turn_id)
             {
                 *messages = dehydrated;
+                *last_call_input_tokens = None;
                 if let Some(gov) = &self.context_governance {
                     gov.notify_compaction();
                 }
@@ -1220,6 +1244,7 @@ impl AgentLoop {
         active_route: &mut ActiveModelRoute,
         recovery: &mut RecoveryState,
         total_usage: &TokenUsage,
+        last_call_input_tokens: &mut Option<u64>,
         events: Option<&EventSink>,
         cancel: &CancellationToken,
     ) -> Result<(), TurnOutcome> {
@@ -1235,6 +1260,7 @@ impl AgentLoop {
                     overflow_compactions,
                     ptl_truncations,
                     ptl_dehydrations,
+                    last_call_input_tokens,
                     events,
                     cancel,
                 )
@@ -1288,6 +1314,7 @@ impl AgentLoop {
                             active_route,
                             had_explicit_max,
                             total_usage,
+                            last_call_input_tokens,
                             events,
                             cancel,
                         )
@@ -1339,6 +1366,7 @@ impl AgentLoop {
         active_route: &mut ActiveModelRoute,
         had_explicit_max: bool,
         total_usage: &TokenUsage,
+        last_call_input_tokens: &mut Option<u64>,
         events: Option<&EventSink>,
         cancel: &CancellationToken,
     ) -> Result<(), TurnOutcome> {
@@ -1382,6 +1410,7 @@ impl AgentLoop {
                     overflow_compactions,
                     ptl_truncations,
                     ptl_dehydrations,
+                    last_call_input_tokens,
                     events,
                     cancel,
                 )
@@ -1405,6 +1434,7 @@ impl AgentLoop {
         tools: &[orangeagent_ai::ToolDefinition],
         active_route: &ActiveModelRoute,
         total_usage: &TokenUsage,
+        last_call_input_tokens: &mut Option<u64>,
         events: Option<&EventSink>,
         cancel: &CancellationToken,
     ) -> Result<(), TurnOutcome> {
@@ -1428,7 +1458,7 @@ impl AgentLoop {
                 total_usage: *total_usage,
             });
         }
-        let last_input = (total_usage.input_tokens > 0).then_some(total_usage.input_tokens);
+        let last_input = *last_call_input_tokens;
         let requested = gov.take_requested_compaction();
         let mode_label = match &requested {
             Some(CompactionRequest {
@@ -1501,6 +1531,7 @@ impl AgentLoop {
             }
         };
         if let Some(record) = compacted {
+            *last_call_input_tokens = None;
             emit(
                 events,
                 AgentEvent::RecoveryTriggered {
@@ -1525,6 +1556,7 @@ impl AgentLoop {
         active_route: &mut ActiveModelRoute,
         recovery: &mut RecoveryState,
         total_usage: &mut TokenUsage,
+        last_call_input_tokens: &mut Option<u64>,
         events: Option<&EventSink>,
         cancel: &CancellationToken,
     ) -> Result<ModelTurn, TurnOutcome> {
@@ -1549,6 +1581,7 @@ impl AgentLoop {
             &tools,
             active_route,
             total_usage,
+            last_call_input_tokens,
             events,
             cancel,
         )
@@ -1563,6 +1596,7 @@ impl AgentLoop {
                 active_route,
                 recovery,
                 total_usage,
+                last_call_input_tokens,
                 events,
                 cancel,
             )
@@ -1668,6 +1702,7 @@ impl AgentLoop {
         let mut pending_calls: BTreeMap<usize, StreamedCallBuffer> = BTreeMap::new();
         let mut active_call_index: Option<usize> = None;
         let mut finish_reason: Option<FinishReason> = None;
+        let mut call_usage = TokenUsage::default();
         let mut executor = self.config.streaming_tool_execution.then(|| {
             StreamingToolExecutor::new(self.tool_exec_env(), turn_id, events.cloned(), &cancel)
         });
@@ -1713,6 +1748,9 @@ impl AgentLoop {
                 StreamEvent::ToolCallStart { index, id, name } => {
                     if let Some(prev_idx) = active_call_index
                         && prev_idx != index
+                        && pending_calls
+                            .get(&prev_idx)
+                            .is_some_and(|c| !c.raw_args.trim().is_empty())
                         && let Some(exec) = executor.as_mut()
                     {
                         exec.mark_completed_and_advance(prev_idx, &pending_calls);
@@ -1741,6 +1779,7 @@ impl AgentLoop {
                     }
                 }
                 StreamEvent::Usage(usage) => {
+                    call_usage.accumulate(&usage);
                     total_usage.accumulate(&usage);
                     emit(events, AgentEvent::UsageUpdated { usage });
                 }
@@ -1778,6 +1817,7 @@ impl AgentLoop {
             text,
             tool_calls,
             finish_reason,
+            usage: call_usage,
             streaming_executor: executor.filter(|exec| !exec.is_empty()),
         })
     }
@@ -1892,6 +1932,12 @@ impl AgentLoop {
         let mut iter = calls.into_iter();
         while let Some(call) = iter.next() {
             if !exec.has_pre_spawned(&call.id) {
+                remaining.push(call);
+                remaining.extend(iter);
+                break;
+            }
+            if call.malformed_error.is_some() {
+                let _ = exec.take_and_await(&call.id).await;
                 remaining.push(call);
                 remaining.extend(iter);
                 break;
@@ -2178,6 +2224,7 @@ struct ModelTurn {
     text: String,
     tool_calls: Vec<RawToolCall>,
     finish_reason: Option<FinishReason>,
+    usage: TokenUsage,
     streaming_executor: Option<StreamingToolExecutor>,
 }
 
@@ -6568,5 +6615,286 @@ mod tests {
             ConstraintStatus::Superseded { .. }
         ));
         assert_eq!(final_ledger.items[1].status, ConstraintStatus::Active);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn audit_per_call_input_tokens_does_not_trigger_runaway_compaction() {
+        use orangeagent_context::DeterministicFallbackSummarizer;
+
+        struct EchoReadTool;
+        #[async_trait]
+        impl Tool for EchoReadTool {
+            fn name(&self) -> &str {
+                "read"
+            }
+            fn description(&self) -> &str {
+                "echo"
+            }
+            fn parameters_schema(&self) -> Value {
+                json!({ "type": "object" })
+            }
+            fn concurrency_mode(&self) -> ConcurrencyMode {
+                ConcurrencyMode::ReadOnlyParallel
+            }
+            async fn execute(&self, _args: Value, _ctx: &ToolContext) -> ToolOutput {
+                ToolOutput::ok("ok")
+            }
+        }
+
+        let mut steps = Vec::new();
+        for i in 1..=4 {
+            steps.push(Ok(vec![
+                Ok(StreamEvent::ToolCallStart {
+                    index: 0,
+                    id: format!("c{i}"),
+                    name: "read".into(),
+                }),
+                Ok(StreamEvent::ToolCallArgsDelta {
+                    index: 0,
+                    json_fragment: "{}".into(),
+                }),
+                Ok(StreamEvent::Usage(TokenUsage {
+                    input_tokens: 400,
+                    output_tokens: 10,
+                    ..Default::default()
+                })),
+                Ok(StreamEvent::Done {
+                    reason: FinishReason::ToolCalls,
+                }),
+            ]));
+        }
+        steps.push(Ok(vec![
+            Ok(StreamEvent::TextDelta {
+                text: "done".into(),
+            }),
+            Ok(StreamEvent::Usage(TokenUsage {
+                input_tokens: 400,
+                output_tokens: 10,
+                ..Default::default()
+            })),
+            Ok(StreamEvent::Done {
+                reason: FinishReason::Stop,
+            }),
+        ]));
+
+        let provider = Arc::new(RecordingScriptedProvider::new(
+            ProviderFamily::Anthropic,
+            steps,
+        ));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(EchoReadTool));
+
+        let gov = ContextGovernance::new(
+            CompactionConfig {
+                context_window: 1_000,
+                watermark_ratio: 0.75,
+                protected_tail_ratio: 0.05,
+                min_protected_groups: 1,
+            },
+            SpillConfig::default(),
+            Arc::new(DeterministicFallbackSummarizer),
+            None,
+        );
+        let agent = AgentLoop::new(
+            provider,
+            registry,
+            CompositeHook::new(),
+            LoopConfig::new("claude-sonnet-4-6"),
+        )
+        .with_context_governance(gov);
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut messages = vec![Message::user("go")];
+        let outcome = agent
+            .run_turn(
+                "audit_per_call_usage",
+                &mut messages,
+                &SteerQueue::new(),
+                Some(&tx),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+
+        let mut compactions = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, AgentEvent::ContextCompacted { .. }) {
+                compactions += 1;
+            }
+        }
+        assert_eq!(
+            compactions, 0,
+            "cumulative total_usage.input_tokens must not trigger runaway compaction"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_max_tokens_escalation_clamps_to_model_max_output_tokens() {
+        use orangeagent_ai::ModelPricing;
+        use orangeagent_context::DeterministicFallbackSummarizer;
+
+        let provider = Arc::new(RecordingScriptedProvider::new(
+            ProviderFamily::Anthropic,
+            vec![
+                Ok(vec![
+                    Ok(StreamEvent::TextDelta {
+                        text: "partial".into(),
+                    }),
+                    Ok(StreamEvent::Done {
+                        reason: FinishReason::Length,
+                    }),
+                ]),
+                Ok(vec![
+                    Ok(StreamEvent::TextDelta {
+                        text: "complete".into(),
+                    }),
+                    Ok(StreamEvent::Done {
+                        reason: FinishReason::Stop,
+                    }),
+                ]),
+            ],
+        ));
+
+        let mut catalog = PricingCatalog::empty();
+        catalog.register(ModelPricing {
+            provider_id: "openai".into(),
+            model: "small-out-model".into(),
+            family: ProviderFamily::Anthropic,
+            context_window: 32_768,
+            max_output_tokens: 8_192,
+            input_per_million_usd: 1.0,
+            output_per_million_usd: 2.0,
+            cache_read_per_million_usd: 0.0,
+            cache_write_per_million_usd: 0.0,
+            supports_tool_call: true,
+            supports_reasoning: false,
+        });
+
+        let gov = ContextGovernance::new(
+            CompactionConfig::default(),
+            SpillConfig::default(),
+            Arc::new(DeterministicFallbackSummarizer),
+            None,
+        )
+        .with_pricing_catalog(Arc::new(catalog));
+
+        let mut cfg = LoopConfig::new("small-out-model");
+        cfg.max_tokens = Some(4_096);
+        let agent = AgentLoop::new(
+            Arc::clone(&provider) as Arc<dyn LlmProvider>,
+            ToolRegistry::new(),
+            CompositeHook::new(),
+            cfg,
+        )
+        .with_context_governance(gov);
+
+        let mut messages = vec![Message::user("hi")];
+        let outcome = agent
+            .run_turn(
+                "audit_max_tokens_clamp",
+                &mut messages,
+                &SteerQueue::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        let reqs = provider.requests.lock().expect("reqs");
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[1].max_tokens, Some(8_192));
+    }
+
+    #[tokio::test]
+    async fn audit_interleaved_tool_call_starts_do_not_dispatch_empty_args() {
+        struct CaptureArgsTool {
+            seen: Arc<std::sync::Mutex<Vec<Value>>>,
+        }
+        #[async_trait]
+        impl Tool for CaptureArgsTool {
+            fn name(&self) -> &str {
+                "read"
+            }
+            fn description(&self) -> &str {
+                "capture"
+            }
+            fn parameters_schema(&self) -> Value {
+                json!({ "type": "object" })
+            }
+            fn concurrency_mode(&self) -> ConcurrencyMode {
+                ConcurrencyMode::ReadOnlyParallel
+            }
+            async fn execute(&self, args: Value, _ctx: &ToolContext) -> ToolOutput {
+                self.seen.lock().expect("seen").push(args.clone());
+                ToolOutput::ok(args.to_string())
+            }
+        }
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(CaptureArgsTool {
+            seen: Arc::clone(&seen),
+        }));
+
+        let provider = Arc::new(RecordingScriptedProvider::new(
+            ProviderFamily::OpenAiChat,
+            vec![
+                Ok(vec![
+                    Ok(StreamEvent::ToolCallStart {
+                        index: 0,
+                        id: "c0".into(),
+                        name: "read".into(),
+                    }),
+                    Ok(StreamEvent::ToolCallStart {
+                        index: 1,
+                        id: "c1".into(),
+                        name: "read".into(),
+                    }),
+                    Ok(StreamEvent::ToolCallArgsDelta {
+                        index: 0,
+                        json_fragment: r#"{"path":"a.rs"}"#.into(),
+                    }),
+                    Ok(StreamEvent::ToolCallArgsDelta {
+                        index: 1,
+                        json_fragment: r#"{"path":"b.rs"}"#.into(),
+                    }),
+                    Ok(StreamEvent::Done {
+                        reason: FinishReason::ToolCalls,
+                    }),
+                ]),
+                Ok(vec![
+                    Ok(StreamEvent::TextDelta {
+                        text: "ok".into(),
+                    }),
+                    Ok(StreamEvent::Done {
+                        reason: FinishReason::Stop,
+                    }),
+                ]),
+            ],
+        ));
+
+        let agent = AgentLoop::new(
+            provider,
+            registry,
+            CompositeHook::new(),
+            LoopConfig::new("gpt-4.1"),
+        );
+        let mut messages = vec![Message::user("read two")];
+        let outcome = agent
+            .run_turn(
+                "audit_interleaved",
+                &mut messages,
+                &SteerQueue::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        let mut captured = seen.lock().expect("seen").clone();
+        captured.sort_by_key(std::string::ToString::to_string);
+        assert_eq!(
+            captured,
+            vec![json!({"path": "a.rs"}), json!({"path": "b.rs"})]
+        );
     }
 }

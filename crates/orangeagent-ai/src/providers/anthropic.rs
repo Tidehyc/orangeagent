@@ -376,7 +376,18 @@ fn tool_result_json(tool_call_id: &str, content: &str, is_error: bool) -> Value 
 
 fn is_cacheable_block(block: &Value) -> bool {
     let kind = block.get("type").and_then(Value::as_str);
-    !matches!(kind, Some("thinking" | "redacted_thinking"))
+    match kind {
+        Some("thinking" | "redacted_thinking") => false,
+        Some("text") => block
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|t| !t.trim().is_empty()),
+        Some("tool_result") => !block
+            .get("content")
+            .and_then(Value::as_str)
+            .is_some_and(str::is_empty),
+        _ => true,
+    }
 }
 
 fn apply_cache_plan(
@@ -1445,5 +1456,38 @@ mod tests {
         assert_eq!(dyn_sys.len(), 1);
         assert_eq!(dyn_sys[0]["text"], "Dynamic only");
         assert!(dyn_sys[0].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn audit_anthropic_skips_cache_control_on_empty_tool_result_and_whitespace_text() {
+        let req = ProviderRequest {
+            model: "claude-sonnet-4-6".into(),
+            system: Some("   ".into()),
+            messages: vec![
+                Message::user("hi"),
+                Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::ToolCall {
+                        id: "c1".into(),
+                        name: "mcp_empty".into(),
+                        arguments: json!({}),
+                    }],
+                },
+                Message::tool_result("c1", "", false),
+            ],
+            tools: vec![],
+            max_tokens: Some(1_024),
+            temperature: None,
+        };
+        let body = build_request_body(&req, &AnthropicConfig::new("sk-ant-test"));
+        assert!(
+            body.get("system").is_none(),
+            "whitespace-only system prompt should be omitted: {body}"
+        );
+        let msg_blocks = body["messages"][2]["content"].as_array().expect("tool_result blocks");
+        assert!(
+            msg_blocks[0].get("cache_control").is_none(),
+            "empty tool_result must not receive cache_control: {body}"
+        );
     }
 }

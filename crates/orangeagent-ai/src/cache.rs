@@ -28,7 +28,7 @@ pub struct SystemPromptParts<'a> {
 pub fn split_system_prompt(system: &str) -> SystemPromptParts<'_> {
     let Some((raw_static, raw_dynamic)) = system.split_once(SYSTEM_PROMPT_DYNAMIC_BOUNDARY) else {
         return SystemPromptParts {
-            static_part: (!system.is_empty()).then_some(system),
+            static_part: (!system.trim().is_empty()).then_some(system),
             dynamic_part: None,
             has_boundary: false,
         };

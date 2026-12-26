@@ -364,6 +364,13 @@ impl Tool for BashTool {
     }
 
     fn is_concurrency_safe(&self, args: &Value) -> bool {
+        if args
+            .get("run_in_background")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return false;
+        }
         args.get("command")
             .and_then(Value::as_str)
             .is_some_and(is_read_only_shell_command)
@@ -1660,17 +1667,36 @@ fn is_read_only_segment(tokens: &[String]) -> bool {
     let rest = &tokens[1..];
     match cmd {
         "ls" | "dir" | "vdir" | "pwd" | "cat" | "tac" | "nl" | "head" | "tail" | "wc" | "cut"
-        | "tr" | "uniq" | "rev" | "fold" | "fmt" | "column" | "expand" | "unexpand" | "grep"
+        | "tr" | "rev" | "fold" | "fmt" | "column" | "expand" | "unexpand" | "grep"
         | "egrep" | "fgrep" | "ag" | "ack" | "stat" | "file" | "readlink" | "realpath"
         | "basename" | "dirname" | "du" | "df" | "which" | "uname" | "id" | "whoami"
-        | "hostname" | "date" | "printenv" | "echo" | "printf" | "diff" | "cmp" | "comm"
-        | "md5sum" | "sha1sum" | "sha256sum" | "sha512sum" | "cksum" | "tree" | "jq" => true,
+        | "printenv" | "echo" | "printf" | "diff" | "cmp" | "comm"
+        | "md5sum" | "sha1sum" | "sha256sum" | "sha512sum" | "cksum" | "jq" => true,
+        "tree" => !rest.iter().any(|t| {
+            t == "-o" || t == "--output" || t.starts_with("-o") || t.starts_with("--output=")
+        }),
+        "uniq" => {
+            let mut positional = 0usize;
+            let mut after_double_dash = false;
+            for t in rest {
+                if !after_double_dash && t == "--" {
+                    after_double_dash = true;
+                    continue;
+                }
+                if after_double_dash || !t.starts_with('-') || t == "-" {
+                    positional += 1;
+                }
+            }
+            positional <= 1
+        }
+        "date" => !rest.iter().any(|t| {
+            t == "-s" || t == "--set" || t.starts_with("-s") || t.starts_with("--set=")
+        }),
+        "hostname" => rest.iter().all(|t| t.starts_with('-')),
         "rg" => !rest.iter().any(|t| t == "--pre" || t.starts_with("--pre=")),
         "sort" => !rest.iter().any(|t| {
-            t == "--output"
-                || t.starts_with("--output=")
-                || t == "--compress-program"
-                || t.starts_with("--compress-program=")
+            t.starts_with("--ou")
+                || t.starts_with("--comp")
                 || (!t.starts_with("--") && t.starts_with('-') && t[1..].contains('o'))
         }),
         "find" => is_read_only_find(rest),
@@ -1738,7 +1764,15 @@ fn is_read_only_git(args: &[String]) -> bool {
     };
     let sub_args = &args[i + 1..];
     match sub {
-        "status" | "diff" | "log" | "show" | "blame" | "shortlog" | "grep" | "ls-files"
+        "grep" => !sub_args.iter().any(|a| {
+            a == "--output"
+                || a.starts_with("--output=")
+                || a == "-O"
+                || a == "--open-files-in-pager"
+                || a.starts_with("--open-files-in-pager=")
+                || (!a.starts_with("--") && a.starts_with('-') && a[1..].contains('O'))
+        }),
+        "status" | "diff" | "log" | "show" | "blame" | "shortlog" | "ls-files"
         | "ls-tree" | "rev-parse" | "rev-list" | "describe" | "merge-base" | "cat-file"
         | "check-ignore" => !sub_args
             .iter()
@@ -1753,9 +1787,17 @@ fn is_read_only_git(args: &[String]) -> bool {
                 ) && sub_args.len() <= 2
         }
         "reflog" => {
-            sub_args.is_empty() || matches!(sub_args.first().map(String::as_str), Some("show"))
+            (sub_args.is_empty() || matches!(sub_args.first().map(String::as_str), Some("show")))
+                && !sub_args
+                    .iter()
+                    .any(|a| a == "--output" || a.starts_with("--output="))
         }
-        "stash" => matches!(sub_args.first().map(String::as_str), Some("list" | "show")),
+        "stash" => {
+            matches!(sub_args.first().map(String::as_str), Some("list" | "show"))
+                && !sub_args
+                    .iter()
+                    .any(|a| a == "--output" || a.starts_with("--output="))
+        }
         _ => false,
     }
 }
@@ -2045,6 +2087,18 @@ mod tests {
             "FOO=bar ls",
             "./ls -la",
             "git status\nrm -rf target",
+            "tree -o out.txt",
+            "uniq in.txt out.txt",
+            "uniq -- in.txt out.txt",
+            "date -s '2026-01-01'",
+            "date --set=now",
+            "hostname evil",
+            "sort --ou=sorted.txt Cargo.toml",
+            "sort --comp=sh Cargo.toml",
+            "git grep -O vim foo",
+            "git grep --open-files-in-pager=vim foo",
+            "git stash show -p --output=out.patch",
+            "git reflog show -p --output=out.patch",
             "",
             "   ",
         ];
@@ -2055,6 +2109,7 @@ mod tests {
             );
         }
         assert!(!tool.is_concurrency_safe(&json!({})));
+        assert!(!tool.is_concurrency_safe(&json!({ "command": "ls", "run_in_background": true })));
     }
 
     #[tokio::test]

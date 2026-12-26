@@ -315,15 +315,33 @@ pub fn parse_sse_line(line: &str) -> Result<Option<Vec<StreamEvent>>, AiError> {
     let chunk: ChatCompletionChunk = serde_json::from_str(payload).map_err(|e| {
         AiError::Protocol(format!("invalid SSE JSON chunk: {e} (payload={payload})"))
     })?;
+    if let Some(err_val) = chunk.error {
+        let status = err_val
+            .get("code")
+            .and_then(Value::as_u64)
+            .and_then(|c| u16::try_from(c).ok())
+            .unwrap_or(500);
+        return Err(classify_http_error(status, &err_val.to_string(), None));
+    }
     Ok(Some(convert_chunk(chunk)))
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Debug, Deserialize)]
 struct ChatCompletionChunk {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     choices: Vec<ChunkChoice>,
     #[serde(default)]
     usage: Option<WireUsage>,
+    #[serde(default)]
+    error: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -340,12 +358,13 @@ struct ChunkDelta {
     content: Option<String>,
     #[serde(default)]
     reasoning_content: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     tool_calls: Vec<WireToolCallDelta>,
 }
 
 #[derive(Debug, Deserialize)]
 struct WireToolCallDelta {
+    #[serde(default)]
     index: usize,
     #[serde(default)]
     id: Option<String>,
@@ -406,7 +425,10 @@ fn convert_chunk(chunk: ChatCompletionChunk) -> Vec<StreamEvent> {
 
         for tc in choice.delta.tool_calls {
             let fn_name = tc.function.as_ref().and_then(|f| f.name.clone());
-            if let (Some(id), Some(name)) = (tc.id, fn_name) {
+            if let (Some(id), Some(name)) = (
+                tc.id.filter(|s| !s.is_empty()),
+                fn_name.filter(|s| !s.is_empty()),
+            ) {
                 events.push(StreamEvent::ToolCallStart {
                     index: tc.index,
                     id,
@@ -678,5 +700,36 @@ mod tests {
         let auth = classify_http_error(401, "invalid api key", None);
         assert_eq!(auth.verdict().category, ErrorCategory::Auth);
         assert!(!auth.verdict().retryable);
+    }
+
+    #[test]
+    fn audit_openai_chat_tolerates_null_tool_calls_and_ignores_empty_delta_id() {
+        let evs = parse_sse_line(
+            r#"data: {"choices":[{"delta":{"content":"hi","tool_calls":null}}]}"#,
+        )
+        .expect("null tool_calls should not fail")
+        .expect("not done");
+        assert_eq!(evs, vec![StreamEvent::TextDelta { text: "hi".into() }]);
+
+        let evs2 = parse_sse_line(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"","function":{"name":"","arguments":"{\"a\":1}"}}]}}]}"#,
+        )
+        .expect("empty id/name delta should parse")
+        .expect("not done");
+        assert_eq!(
+            evs2,
+            vec![StreamEvent::ToolCallArgsDelta {
+                index: 0,
+                json_fragment: r#"{"a":1}"#.into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn audit_openai_chat_surfaces_midstream_error_payload() {
+        let res = parse_sse_line(
+            r#"data: {"error":{"code":503,"message":"overloaded"}}"#,
+        );
+        assert!(res.is_err(), "expected mid-stream error, got {res:?}");
     }
 }

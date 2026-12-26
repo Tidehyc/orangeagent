@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -359,6 +360,7 @@ pub struct GeminiSseParser {
     next_tool_index: usize,
     saw_tool_call: bool,
     done_emitted: bool,
+    pending_usage: Option<TokenUsage>,
 }
 
 impl GeminiSseParser {
@@ -383,6 +385,15 @@ impl GeminiSseParser {
         let chunk: GeminiChunk = serde_json::from_str(json_str)
             .map_err(|e| AiError::Protocol(format!("invalid Gemini SSE JSON: {e}")))?;
 
+        if let Some(err_val) = chunk.error {
+            let status = err_val
+                .get("code")
+                .and_then(Value::as_u64)
+                .and_then(|c| u16::try_from(c).ok())
+                .unwrap_or(500);
+            return Err(classify_http_error(status, &err_val.to_string(), None));
+        }
+
         let mut events = Vec::new();
         let mut finish_reason = None;
         if let Some(candidate) = chunk.candidates.into_iter().next() {
@@ -395,25 +406,39 @@ impl GeminiSseParser {
         }
 
         if let Some(usage) = chunk.usage_metadata {
-            events.push(StreamEvent::Usage(TokenUsage {
+            self.pending_usage = Some(TokenUsage {
                 input_tokens: usage.prompt_token_count,
                 output_tokens: usage.candidates_token_count,
                 cache_read_tokens: usage.cached_content_token_count,
                 cache_write_tokens: 0,
                 reasoning_tokens: usage.thoughts_token_count,
-            }));
+            });
         }
 
         if let Some(reason) = finish_reason
+            && !reason.is_empty()
+            && reason != "FINISH_REASON_UNSPECIFIED"
             && !self.done_emitted
         {
             self.done_emitted = true;
+            if let Some(usage) = self.pending_usage.take() {
+                events.push(StreamEvent::Usage(usage));
+            }
             events.push(StreamEvent::Done {
                 reason: self.map_finish_reason(&reason),
             });
         }
 
         Ok(events)
+    }
+
+    /// Flush any deferred cumulative usage snapshot at EOF.
+    pub fn flush(&mut self) -> Vec<StreamEvent> {
+        self.pending_usage
+            .take()
+            .into_iter()
+            .map(StreamEvent::Usage)
+            .collect()
     }
 
     fn convert_part(&mut self, part: GeminiPart, events: &mut Vec<StreamEvent>) {
@@ -432,10 +457,14 @@ impl GeminiSseParser {
             events.push(StreamEvent::ThinkingSignature { signature: sig });
         }
         if let Some(fc) = part.function_call {
+            static NEXT_GEMINI_CALL_ID: AtomicU64 = AtomicU64::new(1);
             let index = self.next_tool_index;
             self.next_tool_index += 1;
             self.saw_tool_call = true;
-            let id = fc.id.unwrap_or_else(|| format!("gemini_call_{index}"));
+            let id = fc.id.unwrap_or_else(|| {
+                let seq = NEXT_GEMINI_CALL_ID.fetch_add(1, Ordering::Relaxed);
+                format!("gemini_call_{seq}")
+            });
             events.push(StreamEvent::ToolCallStart {
                 index,
                 id,
@@ -474,6 +503,8 @@ struct GeminiChunk {
     candidates: Vec<GeminiCandidate>,
     #[serde(default)]
     usage_metadata: Option<GeminiUsageMetadata>,
+    #[serde(default)]
+    error: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -596,6 +627,9 @@ where
                                 }
                                 Err(err) => pending.push_back(Err(err)),
                             }
+                        }
+                        for ev in parser.flush() {
+                            pending.push_back(Ok(ev));
                         }
                         done = true;
                     }
@@ -740,6 +774,78 @@ mod tests {
         assert_eq!(
             cfg.endpoint_url("gemini-2.5-flash"),
             "https://example.test/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+        );
+    }
+
+    #[test]
+    fn audit_gemini_sse_emits_usage_once_across_multiple_chunks() {
+        let mut parser = GeminiSseParser::default();
+        let lines = [
+            r#"data: {"candidates":[{"content":{"parts":[{"text":"a"}]}}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":10}}"#,
+            r#"data: {"candidates":[{"content":{"parts":[{"text":"b"}]}}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":20}}"#,
+            r#"data: {"candidates":[{"content":{"parts":[{"text":"c"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":30}}"#,
+        ];
+        let mut out = Vec::new();
+        for line in lines {
+            out.extend(parser.push_line(line).expect("parse"));
+        }
+        let usages: Vec<TokenUsage> = out
+            .into_iter()
+            .filter_map(|e| match e {
+                StreamEvent::Usage(u) => Some(u),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(usages.len(), 1, "expected 1 Usage event, got {usages:?}");
+        assert_eq!(usages[0].input_tokens, 1000);
+        assert_eq!(usages[0].output_tokens, 30);
+    }
+
+    #[test]
+    fn audit_gemini_sse_surfaces_midstream_error_payload() {
+        let mut parser = GeminiSseParser::default();
+        let res = parser.push_line(
+            r#"data: {"error":{"code":503,"message":"The model is overloaded."}}"#,
+        );
+        assert!(res.is_err(), "expected error, got {res:?}");
+    }
+
+    #[test]
+    fn audit_gemini_synthetic_tool_call_ids_are_unique_across_parsers() {
+        let mut p1 = GeminiSseParser::default();
+        let mut p2 = GeminiSseParser::default();
+        let e1 = p1
+            .push_line(r#"data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{}}}]}}]}"#)
+            .expect("p1");
+        let e2 = p2
+            .push_line(r#"data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"bash","args":{}}}]}}]}"#)
+            .expect("p2");
+        let id1 = match &e1[0] {
+            StreamEvent::ToolCallStart { id, .. } => id.clone(),
+            other => panic!("unexpected {other:?}"),
+        };
+        let id2 = match &e2[0] {
+            StreamEvent::ToolCallStart { id, .. } => id.clone(),
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_ne!(id1, id2);
+    }
+
+    #[test]
+    fn audit_gemini_ignores_unspecified_finish_reason() {
+        let mut parser = GeminiSseParser::default();
+        let e1 = parser
+            .push_line(r#"data: {"candidates":[{"finishReason":"FINISH_REASON_UNSPECIFIED"}]}"#)
+            .expect("e1");
+        assert!(e1.is_empty(), "expected no Done for unspecified, got {e1:?}");
+        let e2 = parser
+            .push_line(r#"data: {"candidates":[{"finishReason":"MAX_TOKENS"}]}"#)
+            .expect("e2");
+        assert_eq!(
+            e2,
+            vec![StreamEvent::Done {
+                reason: FinishReason::Length
+            }]
         );
     }
 }

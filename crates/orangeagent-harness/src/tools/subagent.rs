@@ -505,6 +505,13 @@ impl Tool for SubagentTool {
     }
 
     fn is_concurrency_safe(&self, args: &Value) -> bool {
+        if args
+            .get("background")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return false;
+        }
         let mode = args
             .get("mode")
             .and_then(Value::as_str)
@@ -1889,5 +1896,18 @@ mod tests {
         assert!(tool.is_concurrency_safe(
             &json!({ "task": "fork wt", "mode": "fork", "isolation": "worktree" })
         ));
+        assert!(
+            !tool.is_concurrency_safe(&json!({ "task": "bg explore", "background": true }))
+        );
+        assert!(
+            !tool.is_concurrency_safe(
+                &json!({ "task": "bg write", "mode": "write", "background": true })
+            )
+        );
+        assert!(
+            !tool.is_concurrency_safe(
+                &json!({ "task": "bg fork", "mode": "fork", "isolation": "worktree", "background": true })
+            )
+        );
     }
 }

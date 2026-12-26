@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -201,11 +202,13 @@ fn sanitize_segment(raw: &str) -> String {
 }
 
 fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), ContextError> {
+    static NEXT_SPILL_TMP_NONCE: AtomicU64 = AtomicU64::new(0);
     let file_name = target
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("artifact.txt");
-    let tmp_path = target.with_file_name(format!("{file_name}.{}.tmp", std::process::id()));
+    let nonce = NEXT_SPILL_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = target.with_file_name(format!("{file_name}.{}.{nonce}.tmp", std::process::id()));
 
     let mut file = File::create(&tmp_path)?;
     file.write_all(bytes)?;
@@ -233,9 +236,16 @@ fn build_preview(
         let tail_start = total_lines.saturating_sub(config.tail_lines);
         let tail = lines[tail_start..].join("\n");
         let omitted = total_lines.saturating_sub(config.head_lines + config.tail_lines);
-        return format!(
+        let line_preview = format!(
             "{head}\n... [omitted {omitted} lines / {total_bytes} total bytes] ...\n{tail}\n\n{pointer}"
         );
+        if line_preview.len()
+            <= config
+                .max_inline_bytes
+                .max(SINGLE_LINE_HEAD_BYTES + SINGLE_LINE_TAIL_BYTES + 512)
+        {
+            return line_preview;
+        }
     }
 
     let head = utf8_prefix(raw_output, SINGLE_LINE_HEAD_BYTES);
@@ -372,5 +382,52 @@ mod tests {
             .expect("read item");
         assert_eq!(read_item.content.len(), 25 * 1024);
         assert!(!read_item.content.contains("[Full output saved to "));
+    }
+
+    #[test]
+    fn audit_spill_wide_multiline_output_respects_inline_byte_cap() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = SpillConfig::default();
+        let wide_line = "x".repeat(2048);
+        let raw = (0..200)
+            .map(|_| wide_line.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(raw.len() > 400_000);
+
+        let outcome =
+            spill_tool_output(dir.path(), "t_wide", "c_wide", &raw, &cfg).expect("spill wide");
+        assert!(outcome.spilled_path.is_some());
+        assert!(
+            outcome.inline_content.len() <= cfg.max_inline_bytes,
+            "inline_content leaked {} bytes (cap {})",
+            outcome.inline_content.len(),
+            cfg.max_inline_bytes
+        );
+    }
+
+    #[test]
+    fn audit_concurrent_spill_with_colliding_sanitized_ids_does_not_fail_enoent() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = SpillConfig::default();
+        let payload_a = "a".repeat(40_000);
+        let payload_b = "b".repeat(40_000);
+
+        let root_a = dir.path().to_path_buf();
+        let root_b = dir.path().to_path_buf();
+        let ta = std::thread::spawn(move || {
+            for _ in 0..40 {
+                spill_tool_output(&root_a, "t1", "call:1", &payload_a, &cfg)
+                    .expect("thread A spill must not fail");
+            }
+        });
+        let tb = std::thread::spawn(move || {
+            for _ in 0..40 {
+                spill_tool_output(&root_b, "t1", "call/1", &payload_b, &cfg)
+                    .expect("thread B spill must not fail");
+            }
+        });
+        ta.join().expect("thread A join");
+        tb.join().expect("thread B join");
     }
 }
