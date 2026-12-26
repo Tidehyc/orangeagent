@@ -9,6 +9,7 @@ const DEFAULT_MAX_TRANSIENT_RETRIES: usize = 5;
 const DEFAULT_OVERLOADED_FALLBACK_THRESHOLD: usize = 3;
 const DEFAULT_INITIAL_BACKOFF_MS: u64 = 500;
 const DEFAULT_MAX_BACKOFF_MS: u64 = 32_000;
+const DEFAULT_MAX_RETRY_AFTER_MS: u64 = 60_000;
 const DEFAULT_JITTER_RATIO_PCT: u8 = 25;
 const DEFAULT_MAX_TOTAL_ATTEMPTS_PER_CALL: usize = 16;
 const DEFAULT_MAX_TOKENS_ESCALATION_TARGET: u32 = 65_536;
@@ -31,6 +32,9 @@ const fn default_initial_backoff_ms() -> u64 {
 }
 const fn default_max_backoff_ms() -> u64 {
     DEFAULT_MAX_BACKOFF_MS
+}
+const fn default_max_retry_after_ms() -> u64 {
+    DEFAULT_MAX_RETRY_AFTER_MS
 }
 const fn default_jitter_ratio_pct() -> u8 {
     DEFAULT_JITTER_RATIO_PCT
@@ -66,6 +70,9 @@ pub struct RecoveryConfig {
     /// Upper bound for exponential backoff + jitter in milliseconds (default: 32s).
     #[serde(default = "default_max_backoff_ms")]
     pub max_backoff_ms: u64,
+    /// Upper bound clamping server-provided `Retry-After` delays in milliseconds (default: 60s).
+    #[serde(default = "default_max_retry_after_ms")]
+    pub max_retry_after_ms: u64,
     /// Random additive jitter upper percentage in `[0, jitter_ratio_pct]` (default: 25%).
     #[serde(default = "default_jitter_ratio_pct")]
     pub jitter_ratio_pct: u8,
@@ -89,6 +96,7 @@ impl Default for RecoveryConfig {
             overloaded_fallback_threshold: DEFAULT_OVERLOADED_FALLBACK_THRESHOLD,
             initial_backoff_ms: DEFAULT_INITIAL_BACKOFF_MS,
             max_backoff_ms: DEFAULT_MAX_BACKOFF_MS,
+            max_retry_after_ms: DEFAULT_MAX_RETRY_AFTER_MS,
             jitter_ratio_pct: DEFAULT_JITTER_RATIO_PCT,
             max_total_attempts_per_call: DEFAULT_MAX_TOTAL_ATTEMPTS_PER_CALL,
             max_tokens_escalation_target: DEFAULT_MAX_TOKENS_ESCALATION_TARGET,
@@ -165,12 +173,13 @@ impl RecoveryState {
 
     /// Compute retry delay in milliseconds.
     ///
-    /// Server-provided `Retry-After` takes priority; otherwise computes exponential
-    /// backoff `min(initial * 2^(attempt-1), max) + jitter(0..=jitter_ratio_pct%)`,
+    /// Server-provided `Retry-After` takes priority (clamped to `max_retry_after_ms`);
+    /// otherwise computes exponential backoff
+    /// `min(initial * 2^(attempt-1), max) + jitter(0..=jitter_ratio_pct%)`,
     /// clamped at `max_backoff_ms`.
     pub fn compute_backoff_ms(&self, attempt: usize, retry_after_ms: Option<u64>) -> u64 {
         if let Some(explicit) = retry_after_ms {
-            return explicit;
+            return explicit.min(self.config.max_retry_after_ms);
         }
         let shift = attempt.saturating_sub(1).min(20);
         let base = self
@@ -217,6 +226,11 @@ impl RecoveryState {
         }
 
         if self.transient_attempts >= self.config.max_transient_retries {
+            if has_fallback {
+                self.consecutive_529 = 0;
+                self.transient_attempts = 0;
+                return TransientDecision::SwitchToFallback;
+            }
             return TransientDecision::Exhausted;
         }
 
@@ -226,6 +240,18 @@ impl RecoveryState {
             attempt: self.transient_attempts,
             delay_ms,
         }
+    }
+
+    /// Decide whether a non-retryable but fallback-eligible error (e.g., Auth 401/403)
+    /// should switch immediately to an unused fallback model within the per-call attempt ceiling.
+    pub fn on_non_retryable_fallback(&mut self, has_fallback: bool) -> TransientDecision {
+        self.total_api_attempts += 1;
+        if self.total_api_attempts > self.config.max_total_attempts_per_call || !has_fallback {
+            return TransientDecision::Exhausted;
+        }
+        self.consecutive_529 = 0;
+        self.transient_attempts = 0;
+        TransientDecision::SwitchToFallback
     }
 
     /// Attempt Stage-1 silent `max_tokens` escalation (e.g., 8K -> 64K) on truncation.
@@ -444,5 +470,46 @@ mod tests {
 
         state.reset();
         assert_eq!(state.on_max_tokens_continuation().map(|(n, _)| n), Some(1));
+    }
+
+    #[test]
+    fn audit2_non_529_transient_error_switches_to_fallback_after_retry_exhaustion() {
+        let mut state = RecoveryState::new(RecoveryConfig::default());
+        state.begin_model_call();
+
+        for expected in 1..=DEFAULT_MAX_TRANSIENT_RETRIES {
+            assert!(matches!(
+                state.on_transient_error(false, None, true),
+                TransientDecision::RetryAfterDelay { attempt, .. } if attempt == expected
+            ));
+        }
+        assert_eq!(
+            state.on_transient_error(false, None, true),
+            TransientDecision::SwitchToFallback,
+            "non-529 transient error must switch to fallback once retries are exhausted"
+        );
+
+        // Once no fallback remains, retrying the fallback exhausts cleanly without looping.
+        for _ in 0..DEFAULT_MAX_TRANSIENT_RETRIES {
+            assert!(matches!(
+                state.on_transient_error(false, None, false),
+                TransientDecision::RetryAfterDelay { .. }
+            ));
+        }
+        assert_eq!(
+            state.on_transient_error(false, None, false),
+            TransientDecision::Exhausted
+        );
+    }
+
+    #[test]
+    fn audit2_retry_after_clamped_to_max_retry_after_ms() {
+        let state = RecoveryState::new(RecoveryConfig::default());
+        assert_eq!(state.compute_backoff_ms(1, Some(1_234)), 1_234);
+        let clamped = state.compute_backoff_ms(1, Some(86_400_000));
+        assert!(
+            clamped <= 60_000,
+            "Retry-After 86400s must be clamped to <=60_000ms, got {clamped}ms"
+        );
     }
 }

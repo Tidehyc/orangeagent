@@ -204,6 +204,17 @@ impl WorkspaceContext {
         &self.read_tracker
     }
 
+    /// Create a session-isolated [`WorkspaceContext`] sharing the same canonical workspace
+    /// root and `extra_read_roots`, but backed by a fresh empty [`ReadFileTracker`].
+    #[must_use]
+    pub fn for_new_session(&self) -> Self {
+        Self {
+            root: self.root.clone(),
+            extra_read_roots: self.extra_read_roots.clone(),
+            read_tracker: ReadFileTracker::new(),
+        }
+    }
+
     /// Replace the workspace's [`ReadFileTracker`] (used when cloning parent read state for Fork mode).
     #[must_use]
     pub fn with_read_tracker(mut self, tracker: ReadFileTracker) -> Self {
@@ -435,6 +446,56 @@ mod tests {
         assert!(
             tracker.has_read(&path) && tracker.matches_current(&path, bytes),
             "blind-edit content hash must remain intact across compaction"
+        );
+    }
+
+    #[test]
+    fn audit2_workspace_for_new_session_isolates_read_tracker_and_preserves_extra_roots() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws_dir = dir.path().join("ws");
+        let extra_dir = dir.path().join("extra");
+        std::fs::create_dir_all(&ws_dir).expect("mkdir ws");
+        std::fs::create_dir_all(&extra_dir).expect("mkdir extra");
+        let file = ws_dir.join("lib.rs");
+        std::fs::write(&file, b"pub fn hi() {}\n").expect("write");
+
+        let base = WorkspaceContext::new(&ws_dir)
+            .expect("ws")
+            .with_extra_read_roots([extra_dir.clone()]);
+        let sess_a = base.for_new_session();
+        let sess_b = base.for_new_session();
+        let sess_a_clone = sess_a.clone();
+
+        assert_eq!(sess_a.root(), sess_b.root());
+        assert_eq!(sess_a.extra_read_roots(), sess_b.extra_read_roots());
+
+        let canon = sess_a.resolve_existing_path("lib.rs").expect("resolve");
+        sess_a
+            .read_tracker()
+            .record_read_range(canon.clone(), 1, 200, b"pub fn hi() {}\n");
+
+        // Same session clone shares read state and unchanged range stub.
+        assert!(sess_a_clone.read_tracker().has_read(&canon));
+        assert!(
+            sess_a_clone
+                .read_tracker()
+                .is_unchanged_range(&canon, 1, 200, b"pub fn hi() {}\n")
+        );
+
+        // Separate session must NOT observe session A's reads or stubs.
+        assert!(!sess_b.read_tracker().has_read(&canon));
+        assert!(
+            !sess_b
+                .read_tracker()
+                .is_unchanged_range(&canon, 1, 200, b"pub fn hi() {}\n")
+        );
+
+        // Clearing ranges in session B must not clear session A's ranges.
+        sess_b.read_tracker().clear_ranges();
+        assert!(
+            sess_a
+                .read_tracker()
+                .is_unchanged_range(&canon, 1, 200, b"pub fn hi() {}\n")
         );
     }
 }

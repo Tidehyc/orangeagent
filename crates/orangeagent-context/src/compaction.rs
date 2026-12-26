@@ -1443,9 +1443,75 @@ impl CompactionSummarizer for ResilientCompactionSummarizer {
     }
 }
 
+/// Kind of compaction event that produced a [`CompactionRecord`].
+///
+/// Used by JSONL persistence to distinguish full summary rewrites (which append
+/// `EntryKind::Compaction`) from in-memory micro-compaction / DCP pruning (which
+/// must NOT duplicate compaction entries or pollute JSONL raw history) and L2
+/// PTL head truncations (which must record how many pre-turn messages were
+/// dropped so new turn messages are still persisted without loss or duplication).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionKind {
+    #[default]
+    Full,
+    Micro,
+    PtlTruncate,
+}
+
+/// Persistence boundary metadata produced by L2 PTL head truncation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PtlTruncationBoundary {
+    /// Total number of non-pinned messages dropped from the head of the transcript.
+    pub dropped_messages: usize,
+    /// Number of leading pinned summary messages preserved at index 0.
+    pub pinned_head: usize,
+    /// Number of synthetic omission placeholder user messages inserted at the head.
+    pub synthetic_head: usize,
+}
+
+impl PtlTruncationBoundary {
+    /// Merge a subsequent L2 PTL truncation boundary into `self`.
+    pub fn accumulate(&mut self, next: Self) {
+        if next.pinned_head > 0 {
+            self.pinned_head = next.pinned_head;
+            self.dropped_messages = self.dropped_messages.saturating_add(next.dropped_messages);
+            self.synthetic_head = 0;
+        } else {
+            let consumed_synthetic = self.synthetic_head.min(next.dropped_messages);
+            self.dropped_messages = self
+                .dropped_messages
+                .saturating_add(next.dropped_messages - consumed_synthetic);
+            self.synthetic_head = (self.synthetic_head - consumed_synthetic)
+                .saturating_add(next.synthetic_head);
+        }
+    }
+
+    /// Compute the starting index inside the post-truncation `messages` slice for
+    /// persisting only newly added turn messages.
+    #[must_use]
+    pub fn persist_start_index(&self, initial_len: usize, messages_len: usize) -> usize {
+        let pre_turn_droppable = initial_len.saturating_sub(self.pinned_head);
+        let surviving_pre_turn = pre_turn_droppable.saturating_sub(self.dropped_messages);
+        self.pinned_head
+            .saturating_add(self.synthetic_head)
+            .saturating_add(surviving_pre_turn)
+            .min(messages_len)
+    }
+}
+
+/// Result of [`truncate_head_for_ptl_retry_with_boundary`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PtlTruncationResult {
+    pub messages: Vec<Message>,
+    pub boundary: PtlTruncationBoundary,
+}
+
 /// Telemetry emitted when compaction rewrites the prefix.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionRecord {
+    #[serde(default)]
+    pub kind: CompactionKind,
     pub summary: CompactionSummary,
     pub compacted_message_count: usize,
     pub kept_message_count: usize,
@@ -1453,6 +1519,8 @@ pub struct CompactionRecord {
     pub tokens_after: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sticky_ledger: Option<StickyConstraintLedger>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ptl_boundary: Option<PtlTruncationBoundary>,
 }
 
 /// Result of evaluating [`compact_if_needed`].
@@ -1565,6 +1633,7 @@ pub async fn compact_if_needed_with_options(
             return Ok(CompactionOutcome::Compacted {
                 messages: micro,
                 record: CompactionRecord {
+                    kind: CompactionKind::Micro,
                     summary: CompactionSummary {
                         goal:
                             "Micro-compacted stale tool outputs while preserving ToolCall history"
@@ -1576,6 +1645,7 @@ pub async fn compact_if_needed_with_options(
                     tokens_before: effective_tokens,
                     tokens_after,
                     sticky_ledger: None,
+                    ptl_boundary: None,
                 },
             });
         }
@@ -1662,12 +1732,14 @@ pub async fn compact_if_needed_with_options(
     Ok(CompactionOutcome::Compacted {
         messages: compacted,
         record: CompactionRecord {
+            kind: CompactionKind::Full,
             summary: record_summary,
             compacted_message_count: prefix.len(),
             kept_message_count: kept_tail.len(),
             tokens_before: effective_tokens,
             tokens_after,
             sticky_ledger,
+            ptl_boundary: None,
         },
     })
 }
@@ -2119,6 +2191,7 @@ pub fn micro_compact_if_cache_expired(
     Some(CompactionOutcome::Compacted {
         messages: micro,
         record: CompactionRecord {
+            kind: CompactionKind::Micro,
             summary: CompactionSummary {
                 goal: "Time-based micro-compaction after prompt cache expiry (0 LLM calls)"
                     .to_owned(),
@@ -2129,6 +2202,7 @@ pub fn micro_compact_if_cache_expired(
             tokens_before,
             tokens_after,
             sticky_ledger: None,
+            ptl_boundary: None,
         },
     })
 }
@@ -2160,6 +2234,23 @@ pub fn truncate_head_for_ptl_retry(
     target_tokens: Option<u64>,
     pin_leading_summary: bool,
 ) -> Option<Vec<Message>> {
+    truncate_head_for_ptl_retry_with_boundary(
+        messages,
+        min_drop_groups,
+        target_tokens,
+        pin_leading_summary,
+    )
+    .map(|res| res.messages)
+}
+
+/// Same as [`truncate_head_for_ptl_retry`], additionally returning the
+/// [`PtlTruncationBoundary`] needed to persist post-turn messages without loss or duplication.
+pub fn truncate_head_for_ptl_retry_with_boundary(
+    messages: &[Message],
+    min_drop_groups: usize,
+    target_tokens: Option<u64>,
+    pin_leading_summary: bool,
+) -> Option<PtlTruncationResult> {
     let groups = partition_atomic_groups(messages);
     if groups.len() <= 1 {
         return None;
@@ -2190,12 +2281,20 @@ pub fn truncate_head_for_ptl_retry(
                 drop_count += 1;
             }
         }
-        let tail = &messages[groups[1 + drop_count].start..];
+        let tail_start = groups[1 + drop_count].start;
+        let tail = &messages[tail_start..];
         let mut out = Vec::with_capacity(pinned.len() + tail.len());
         out.extend_from_slice(pinned);
         out.extend_from_slice(tail);
         validate_tool_call_closure(&out).ok()?;
-        return Some(out);
+        return Some(PtlTruncationResult {
+            messages: out,
+            boundary: PtlTruncationBoundary {
+                dropped_messages: tail_start.saturating_sub(pinned.len()),
+                pinned_head: pinned.len(),
+                synthetic_head: 0,
+            },
+        });
     }
 
     let mut drop_groups = min_drop_groups.max(1).min(groups.len() - 1);
@@ -2221,16 +2320,25 @@ pub fn truncate_head_for_ptl_retry(
         }
     }
 
-    let tail = &messages[groups[drop_groups].start..];
-    let mut out = Vec::with_capacity(tail.len() + 1);
-    if tail.first().is_some_and(|m| m.role != Role::User) {
+    let tail_start = groups[drop_groups].start;
+    let tail = &messages[tail_start..];
+    let needs_synthetic = tail.first().is_some_and(|m| m.role != Role::User);
+    let mut out = Vec::with_capacity(tail.len() + usize::from(needs_synthetic));
+    if needs_synthetic {
         out.push(Message::user(
             "[Earlier turns omitted due to prompt length limit]",
         ));
     }
     out.extend_from_slice(tail);
     validate_tool_call_closure(&out).ok()?;
-    Some(out)
+    Some(PtlTruncationResult {
+        messages: out,
+        boundary: PtlTruncationBoundary {
+            dropped_messages: tail_start,
+            pinned_head: 0,
+            synthetic_head: usize::from(needs_synthetic),
+        },
+    })
 }
 
 fn extract_spill_pointer(content: &str) -> Option<&str> {

@@ -62,9 +62,66 @@ pub fn stream_from_events(
     ))
 }
 
-/// Parse an integer `Retry-After` HTTP header (in seconds) into milliseconds.
+/// Parse a non-negative integer or decimal `Retry-After` HTTP header (in seconds) into
+/// milliseconds, rounding sub-millisecond fractions upward and saturating on overflow.
 pub(crate) fn parse_retry_after_ms(headers: &HeaderMap) -> Option<u64> {
     let raw = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
-    let secs: u64 = raw.parse().ok()?;
-    Some(secs.saturating_mul(1_000))
+    if raw.is_empty() {
+        return None;
+    }
+    let (int_part, frac_part) = if let Some((i, f)) = raw.split_once('.') {
+        if i.is_empty()
+            || f.is_empty()
+            || !i.bytes().all(|b| b.is_ascii_digit())
+            || !f.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        (i, f)
+    } else {
+        if !raw.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        (raw, "")
+    };
+    let secs: u64 = int_part.parse().ok()?;
+    let mut frac_ms: u64 = 0;
+    let mut scale: u64 = 100;
+    let mut has_sub_ms_nonzero = false;
+    for &byte in frac_part.as_bytes() {
+        let digit = u64::from(byte - b'0');
+        if scale > 0 {
+            frac_ms = frac_ms.saturating_add(digit.saturating_mul(scale));
+            scale /= 10;
+        } else if digit != 0 {
+            has_sub_ms_nonzero = true;
+        }
+    }
+    if has_sub_ms_nonzero {
+        frac_ms = frac_ms.saturating_add(1);
+    }
+    Some(secs.saturating_mul(1_000).saturating_add(frac_ms))
+}
+
+#[cfg(test)]
+mod tests {
+    use reqwest::header::HeaderValue;
+
+    use super::*;
+
+    fn headers_with(val: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(RETRY_AFTER, HeaderValue::from_str(val).expect("header"));
+        h
+    }
+
+    #[test]
+    fn audit2_parse_retry_after_supports_decimal_seconds() {
+        assert_eq!(parse_retry_after_ms(&headers_with("2")), Some(2_000));
+        assert_eq!(parse_retry_after_ms(&headers_with("1.5")), Some(1_500));
+        assert_eq!(parse_retry_after_ms(&headers_with("0.25")), Some(250));
+        assert_eq!(parse_retry_after_ms(&headers_with("-1")), None);
+        assert_eq!(parse_retry_after_ms(&headers_with("NaN")), None);
+        assert_eq!(parse_retry_after_ms(&headers_with("inf")), None);
+    }
 }

@@ -12,11 +12,12 @@ use orangeagent_ai::{
     sanitize_for_provider,
 };
 use orangeagent_context::{
-    CompactionConfig, CompactionRecord, CompactionSummarizer, ContextAssembler, ContextError,
-    DEFAULT_OUTPUT_RESERVE_TOKENS, PrefixCheck, SpillConfig, StickyConstraintLedger,
-    SummarizeOptions, TurnToolOutputItem, dehydrate_tail_group_for_ptl, estimate_messages_tokens,
-    estimate_system_tokens, estimate_tools_tokens, is_compaction_summary_message,
-    parse_compaction_prefix, truncate_head_for_ptl_retry,
+    CompactionConfig, CompactionKind, CompactionRecord, CompactionSummarizer, CompactionSummary,
+    ContextAssembler, ContextError, DEFAULT_OUTPUT_RESERVE_TOKENS, PrefixCheck, SpillConfig,
+    StickyConstraintLedger, SummarizeOptions, TurnToolOutputItem, dehydrate_tail_group_for_ptl,
+    estimate_messages_tokens, estimate_system_tokens, estimate_tools_tokens,
+    is_compaction_summary_message, parse_compaction_prefix,
+    truncate_head_for_ptl_retry_with_boundary,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
@@ -449,17 +450,49 @@ impl ContextGovernance {
             .last_compaction
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(prev) = slot.take()
-            && let Some(prev_ledger) = prev.sticky_ledger
-        {
-            record.sticky_ledger = Some(match record.sticky_ledger {
-                Some(new_ledger) => {
-                    StickyConstraintLedger::merge_for_persistence(&prev_ledger.items, &new_ledger)
+        let Some(mut prev) = slot.take() else {
+            *slot = Some(record);
+            return;
+        };
+
+        let merged_ledger = match (prev.sticky_ledger.take(), record.sticky_ledger.take()) {
+            (Some(prev_ledger), Some(new_ledger)) => Some(
+                StickyConstraintLedger::merge_for_persistence(&prev_ledger.items, &new_ledger),
+            ),
+            (Some(prev_ledger), None) => Some(prev_ledger),
+            (None, Some(new_ledger)) => Some(new_ledger),
+            (None, None) => None,
+        };
+
+        let chosen = match (prev.kind, record.kind) {
+            // Never downgrade a Full compaction record to Micro or PtlTruncate.
+            (CompactionKind::Full, CompactionKind::Micro | CompactionKind::PtlTruncate)
+            // Never lose an L2 PTL persistence boundary due to a later Micro-compact.
+            | (CompactionKind::PtlTruncate, CompactionKind::Micro) => {
+                prev.tokens_after = record.tokens_after;
+                prev.sticky_ledger = merged_ledger;
+                prev
+            }
+            // Accumulate consecutive L2 PTL head truncations so persistence start_idx stays exact.
+            (CompactionKind::PtlTruncate, CompactionKind::PtlTruncate) => {
+                let mut combined_boundary = prev.ptl_boundary.unwrap_or_default();
+                if let Some(next_boundary) = record.ptl_boundary {
+                    combined_boundary.accumulate(next_boundary);
                 }
-                None => prev_ledger,
-            });
-        }
-        *slot = Some(record);
+                record.compacted_message_count = prev
+                    .compacted_message_count
+                    .saturating_add(record.compacted_message_count);
+                record.ptl_boundary = Some(combined_boundary);
+                record.sticky_ledger = merged_ledger;
+                record
+            }
+            (_, CompactionKind::Full)
+            | (CompactionKind::Micro, CompactionKind::Micro | CompactionKind::PtlTruncate) => {
+                record.sticky_ledger = merged_ledger;
+                record
+            }
+        };
+        *slot = Some(chosen);
     }
 
     async fn maybe_spill(
@@ -1164,12 +1197,30 @@ impl AgentLoop {
 
         // L2: summary-pinned head/middle truncation
         if *ptl_truncations < 3
-            && let Some(truncated) = truncate_head_for_ptl_retry(messages, 1, ptl_target, true)
+            && let Some(truncated) =
+                truncate_head_for_ptl_retry_with_boundary(messages, 1, ptl_target, true)
         {
-            *messages = truncated;
+            let tokens_before = estimate_messages_tokens(messages);
+            let tokens_after = estimate_messages_tokens(&truncated.messages);
+            let kept_count = truncated.messages.len();
+            *messages = truncated.messages;
             *last_call_input_tokens = None;
             if let Some(gov) = &self.context_governance {
                 gov.notify_compaction();
+                gov.record_last_compaction(CompactionRecord {
+                    kind: CompactionKind::PtlTruncate,
+                    summary: CompactionSummary {
+                        goal: "PTL head truncation dropped oldest non-summary atomic group(s)"
+                            .to_owned(),
+                        ..Default::default()
+                    },
+                    compacted_message_count: truncated.boundary.dropped_messages,
+                    kept_message_count: kept_count,
+                    tokens_before,
+                    tokens_after,
+                    sticky_ledger: None,
+                    ptl_boundary: Some(truncated.boundary),
+                });
             }
             *ptl_truncations += 1;
             emit(
@@ -1179,7 +1230,7 @@ impl AgentLoop {
                     reason: "PTL head truncation dropped oldest non-summary atomic group(s)".into(),
                 },
             );
-            if ptl_target.is_none_or(|b| estimate_messages_tokens(messages) <= b) {
+            if ptl_target.is_none_or(|b| tokens_after <= b) {
                 return OverflowRecovery::Recovered;
             }
         }
@@ -1290,17 +1341,24 @@ impl AgentLoop {
                 TransientDecision::SwitchToFallback => {
                     if let Some(target) = next_fallback {
                         let prev_model = active_route.model.clone();
+                        let reason = if err.is_overloaded() {
+                            format!(
+                                "switched model from `{prev_model}` to `{}` after {} consecutive 529 overloaded errors",
+                                target.model, self.config.recovery.overloaded_fallback_threshold
+                            )
+                        } else {
+                            format!(
+                                "switched model from `{prev_model}` to `{}` after exhausting transient retries: {err}",
+                                target.model
+                            )
+                        };
                         let had_explicit_max = target.max_tokens.is_some();
                         active_route.switch_to(target, recovery.is_max_tokens_escalated());
                         emit(
                             events,
                             AgentEvent::RecoveryTriggered {
-                                attempt: active_route.attempted_models.len(),
-                                reason: format!(
-                                    "switched model from `{prev_model}` to `{}` after {} consecutive 529 overloaded errors",
-                                    active_route.model,
-                                    self.config.recovery.overloaded_fallback_threshold
-                                ),
+                                attempt: active_route.attempted_targets.len(),
+                                reason,
                             },
                         );
                         self.sync_governance_for_fallback(
@@ -1343,6 +1401,46 @@ impl AgentLoop {
                     return Ok(());
                 }
                 TransientDecision::Exhausted => {}
+            }
+        } else if RoleModelProfile::supports_fallback(verdict) {
+            let next_fallback =
+                active_route.next_fallback(&self.config, verdict, |family, model| {
+                    self.provider_for(family, model).is_some()
+                });
+            if recovery.on_non_retryable_fallback(next_fallback.is_some())
+                == TransientDecision::SwitchToFallback
+                && let Some(target) = next_fallback
+            {
+                let prev_model = active_route.model.clone();
+                let had_explicit_max = target.max_tokens.is_some();
+                active_route.switch_to(target, recovery.is_max_tokens_escalated());
+                emit(
+                    events,
+                    AgentEvent::RecoveryTriggered {
+                        attempt: active_route.attempted_targets.len(),
+                        reason: format!(
+                            "switched model from `{prev_model}` to `{}` after {:?} error: {err}",
+                            active_route.model, verdict.category
+                        ),
+                    },
+                );
+                self.sync_governance_for_fallback(
+                    turn_id,
+                    iterations,
+                    messages,
+                    tools,
+                    overflow_compactions,
+                    ptl_truncations,
+                    ptl_dehydrations,
+                    active_route,
+                    had_explicit_max,
+                    total_usage,
+                    last_call_input_tokens,
+                    events,
+                    cancel,
+                )
+                .await?;
+                return Ok(());
             }
         }
 
@@ -2140,7 +2238,7 @@ struct ActiveModelRoute {
     family: ProviderFamily,
     model: String,
     max_tokens: Option<u32>,
-    attempted_models: Vec<String>,
+    attempted_targets: Vec<(ProviderFamily, String)>,
 }
 
 impl ActiveModelRoute {
@@ -2152,7 +2250,7 @@ impl ActiveModelRoute {
                 .map_or(default_family, |profile| profile.main.family),
             model: config.model.clone(),
             max_tokens: config.max_tokens,
-            attempted_models: Vec::new(),
+            attempted_targets: Vec::new(),
         }
     }
 
@@ -2165,21 +2263,23 @@ impl ActiveModelRoute {
         if !RoleModelProfile::supports_fallback(verdict) {
             return None;
         }
-        let mut seen = self.attempted_models.clone();
-        seen.push(self.model.clone());
+        let mut seen = self.attempted_targets.clone();
+        seen.push((self.family, self.model.clone()));
         if let Some(profile) = &config.model_profile {
-            while let Some(target) = profile.next_fallback_excluding(&seen, verdict) {
+            while let Some(target) = profile.next_fallback_excluding_targets(&seen, verdict) {
                 if has_provider(target.family, &target.model) {
                     return Some(target.clone());
                 }
-                seen.push(target.model.clone());
+                seen.push((target.family, target.model.clone()));
             }
             if !profile.fallbacks.is_empty() {
                 return None;
             }
         }
         if let Some(fallback) = &config.fallback_model
-            && !seen.iter().any(|model| model == fallback)
+            && !seen
+                .iter()
+                .any(|(fam, model)| *fam == self.family && model == fallback)
             && has_provider(self.family, fallback)
         {
             return Some(ModelTarget::new(self.family, fallback.clone()));
@@ -2188,7 +2288,8 @@ impl ActiveModelRoute {
     }
 
     fn switch_to(&mut self, target: ModelTarget, max_tokens_escalated: bool) {
-        self.attempted_models.push(self.model.clone());
+        self.attempted_targets
+            .push((self.family, self.model.clone()));
         self.family = target.family;
         self.model = target.model;
         if let Some(target_max) = target.max_tokens {
@@ -6583,6 +6684,7 @@ mod tests {
             None,
         );
         gov.record_last_compaction(CompactionRecord {
+            kind: CompactionKind::Full,
             summary: CompactionSummary {
                 goal: "Full".into(),
                 ..CompactionSummary::default()
@@ -6592,10 +6694,12 @@ mod tests {
             tokens_before: 1000,
             tokens_after: 200,
             sticky_ledger: Some(ledger1),
+            ptl_boundary: None,
         });
 
         // Subsequent micro-compaction with sticky_ledger: None must preserve the full ledger.
         gov.record_last_compaction(CompactionRecord {
+            kind: CompactionKind::Micro,
             summary: CompactionSummary {
                 goal: "Micro".into(),
                 ..CompactionSummary::default()
@@ -6605,9 +6709,11 @@ mod tests {
             tokens_before: 200,
             tokens_after: 150,
             sticky_ledger: None,
+            ptl_boundary: None,
         });
 
         let final_rec = gov.take_last_compaction().expect("last_compaction");
+        assert_eq!(final_rec.kind, CompactionKind::Full);
         let final_ledger = final_rec.sticky_ledger.expect("preserved sticky_ledger");
         assert_eq!(final_ledger.items.len(), 2);
         assert!(matches!(
@@ -6895,6 +7001,346 @@ mod tests {
         assert_eq!(
             captured,
             vec![json!({"path": "a.rs"}), json!({"path": "b.rs"})]
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn audit2_fallback_reachable_for_auth_rate_limit_server_error_and_network() {
+        let make_ok = |msg: &str| -> ScriptedStream {
+            Ok(vec![
+                Ok(StreamEvent::TextDelta {
+                    text: msg.to_owned(),
+                }),
+                Ok(StreamEvent::Done {
+                    reason: FinishReason::Stop,
+                }),
+            ])
+        };
+
+        let mut cfg_rec = fast_recovery_config();
+        cfg_rec.max_transient_retries = 2;
+
+        // 1. Auth (401 / non-retryable): switches immediately without retrying primary.
+        let auth_primary = Arc::new(RecordingScriptedProvider::new(
+            ProviderFamily::Anthropic,
+            vec![Err(AiError::Authentication("invalid api key".into()))],
+        ));
+        let auth_fallback = Arc::new(RecordingScriptedProvider::new(
+            ProviderFamily::OpenAiChat,
+            vec![make_ok("ok from auth fallback")],
+        ));
+        let profile = orangeagent_ai::RoleModelProfile {
+            main: orangeagent_ai::ModelTarget::new(ProviderFamily::Anthropic, "claude-primary"),
+            explore_subagent: None,
+            compactor: None,
+            fallbacks: vec![orangeagent_ai::ModelTarget::new(
+                ProviderFamily::OpenAiChat,
+                "gpt-fallback",
+            )],
+        };
+        let agent = AgentLoop::new(
+            Arc::clone(&auth_primary) as Arc<dyn LlmProvider>,
+            ToolRegistry::new(),
+            CompositeHook::new(),
+            LoopConfig::new("claude-primary")
+                .with_model_profile(profile.clone())
+                .with_recovery(cfg_rec),
+        )
+        .with_fallback_provider(Arc::clone(&auth_fallback) as Arc<dyn LlmProvider>);
+        let mut msgs = vec![Message::user("auth test")];
+        let outcome = agent
+            .run_turn(
+                "audit2_auth",
+                &mut msgs,
+                &SteerQueue::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            matches!(outcome, TurnOutcome::Completed { ref final_text, .. } if final_text == "ok from auth fallback"),
+            "expected auth fallback success, got {outcome:?}"
+        );
+        assert_eq!(auth_primary.recorded_requests().len(), 1);
+        assert_eq!(auth_fallback.recorded_requests().len(), 1);
+
+        // 2-4. RateLimit (429), non-529 ServerError (503), TransientNetwork:
+        // retries primary max_transient_retries times then switches to fallback.
+        let cases: Vec<(&str, AiError)> = vec![
+            (
+                "429",
+                AiError::RateLimited {
+                    retry_after_ms: Some(1),
+                    message: "too many requests".into(),
+                },
+            ),
+            (
+                "503",
+                AiError::Http {
+                    status: 503,
+                    message: "service unavailable".into(),
+                    retry_after_ms: Some(1),
+                },
+            ),
+            ("network", AiError::Network("connection reset".into())),
+        ];
+
+        for (label, err_template) in cases {
+            let make_err = || -> ScriptedStream {
+                Err(match &err_template {
+                    AiError::RateLimited {
+                        retry_after_ms,
+                        message,
+                    } => AiError::RateLimited {
+                        retry_after_ms: *retry_after_ms,
+                        message: message.clone(),
+                    },
+                    AiError::Http {
+                        status,
+                        message,
+                        retry_after_ms,
+                    } => AiError::Http {
+                        status: *status,
+                        message: message.clone(),
+                        retry_after_ms: *retry_after_ms,
+                    },
+                    AiError::Network(msg) => AiError::Network(msg.clone()),
+                    _ => unreachable!(),
+                })
+            };
+            let primary = Arc::new(RecordingScriptedProvider::new(
+                ProviderFamily::Anthropic,
+                vec![make_err(), make_err(), make_err()],
+            ));
+            let fallback = Arc::new(RecordingScriptedProvider::new(
+                ProviderFamily::OpenAiChat,
+                vec![make_ok(&format!("ok from {label} fallback"))],
+            ));
+            let agent = AgentLoop::new(
+                Arc::clone(&primary) as Arc<dyn LlmProvider>,
+                ToolRegistry::new(),
+                CompositeHook::new(),
+                LoopConfig::new("claude-primary")
+                    .with_model_profile(profile.clone())
+                    .with_recovery(cfg_rec),
+            )
+            .with_fallback_provider(Arc::clone(&fallback) as Arc<dyn LlmProvider>);
+            let mut msgs = vec![Message::user(label)];
+            let outcome = agent
+                .run_turn(
+                    &format!("audit2_{label}"),
+                    &mut msgs,
+                    &SteerQueue::new(),
+                    None,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(
+                matches!(outcome, TurnOutcome::Completed { ref final_text, .. } if final_text == &format!("ok from {label} fallback")),
+                "case {label}: expected fallback success, got {outcome:?}"
+            );
+            assert_eq!(primary.recorded_requests().len(), 3, "case {label}");
+            assert_eq!(fallback.recorded_requests().len(), 1, "case {label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn audit2_non_fallback_categories_never_switch_and_exhausted_chain_stops() {
+        let mut cfg_rec = fast_recovery_config();
+        cfg_rec.max_transient_retries = 1;
+
+        let profile = orangeagent_ai::RoleModelProfile {
+            main: orangeagent_ai::ModelTarget::new(ProviderFamily::Anthropic, "claude-primary"),
+            explore_subagent: None,
+            compactor: None,
+            fallbacks: vec![
+                orangeagent_ai::ModelTarget::new(ProviderFamily::OpenAiChat, "fb-1"),
+                orangeagent_ai::ModelTarget::new(ProviderFamily::Gemini, "fb-2"),
+            ],
+        };
+
+        // InvalidRequest and Protocol must never switch to fallback.
+        for (label, err) in [
+            ("invalid", AiError::InvalidRequest("bad param".into())),
+            ("protocol", AiError::Protocol("bad json".into())),
+        ] {
+            let primary = Arc::new(RecordingScriptedProvider::new(
+                ProviderFamily::Anthropic,
+                vec![Err(err)],
+            ));
+            let fb1 = Arc::new(RecordingScriptedProvider::new(
+                ProviderFamily::OpenAiChat,
+                vec![],
+            ));
+            let fb2 = Arc::new(RecordingScriptedProvider::new(
+                ProviderFamily::Gemini,
+                vec![],
+            ));
+            let agent = AgentLoop::new(
+                Arc::clone(&primary) as Arc<dyn LlmProvider>,
+                ToolRegistry::new(),
+                CompositeHook::new(),
+                LoopConfig::new("claude-primary")
+                    .with_model_profile(profile.clone())
+                    .with_recovery(cfg_rec),
+            )
+            .with_fallback_provider(Arc::clone(&fb1) as Arc<dyn LlmProvider>)
+            .with_fallback_provider(Arc::clone(&fb2) as Arc<dyn LlmProvider>);
+            let mut msgs = vec![Message::user(label)];
+            let outcome = agent
+                .run_turn(
+                    &format!("audit2_no_fb_{label}"),
+                    &mut msgs,
+                    &SteerQueue::new(),
+                    None,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(matches!(outcome, TurnOutcome::Failed { .. }));
+            assert_eq!(primary.recorded_requests().len(), 1);
+            assert_eq!(fb1.recorded_requests().len(), 0);
+            assert_eq!(fb2.recorded_requests().len(), 0);
+        }
+
+        // All targets failing with Auth must stop cleanly after trying each target once.
+        let primary = Arc::new(RecordingScriptedProvider::new(
+            ProviderFamily::Anthropic,
+            vec![Err(AiError::Authentication("401 main".into()))],
+        ));
+        let fb1 = Arc::new(RecordingScriptedProvider::new(
+            ProviderFamily::OpenAiChat,
+            vec![Err(AiError::Authentication("401 fb1".into()))],
+        ));
+        let fb2 = Arc::new(RecordingScriptedProvider::new(
+            ProviderFamily::Gemini,
+            vec![Err(AiError::Authentication("401 fb2".into()))],
+        ));
+        let agent = AgentLoop::new(
+            Arc::clone(&primary) as Arc<dyn LlmProvider>,
+            ToolRegistry::new(),
+            CompositeHook::new(),
+            LoopConfig::new("claude-primary")
+                .with_model_profile(profile)
+                .with_recovery(cfg_rec),
+        )
+        .with_fallback_provider(Arc::clone(&fb1) as Arc<dyn LlmProvider>)
+        .with_fallback_provider(Arc::clone(&fb2) as Arc<dyn LlmProvider>);
+        let mut msgs = vec![Message::user("all auth fail")];
+        let outcome = agent
+            .run_turn(
+                "audit2_auth_exhaust",
+                &mut msgs,
+                &SteerQueue::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(outcome, TurnOutcome::Failed { .. }));
+        assert_eq!(primary.recorded_requests().len(), 1);
+        assert_eq!(fb1.recorded_requests().len(), 1);
+        assert_eq!(fb2.recorded_requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn audit2_l2_ptl_truncation_records_persistence_boundary() {
+        use orangeagent_context::CompactionSummary;
+        struct FailingSummarizer;
+        #[async_trait]
+        impl CompactionSummarizer for FailingSummarizer {
+            async fn summarize(
+                &self,
+                _prefix_messages: &[Message],
+                _cancel: CancellationToken,
+            ) -> Result<CompactionSummary, ContextError> {
+                Err(ContextError::Summarizer("simulated L0 failure".into()))
+            }
+        }
+
+        let provider = Arc::new(RecordingScriptedProvider::new(
+            ProviderFamily::OpenAiChat,
+            vec![
+                Err(AiError::ContextOverflow {
+                    message: "prompt is too long".into(),
+                }),
+                Ok(vec![
+                    Ok(StreamEvent::TextDelta {
+                        text: "Recovered via L2.".into(),
+                    }),
+                    Ok(StreamEvent::Done {
+                        reason: FinishReason::Stop,
+                    }),
+                ]),
+            ],
+        ));
+
+        let gov = ContextGovernance::new(
+            CompactionConfig {
+                context_window: 100_000,
+                watermark_ratio: 0.75,
+                protected_tail_ratio: 0.25,
+                min_protected_groups: 1,
+            },
+            SpillConfig::default(),
+            Arc::new(FailingSummarizer),
+            None,
+        );
+
+        let agent = AgentLoop::new(
+            provider,
+            ToolRegistry::new(),
+            CompositeHook::new(),
+            LoopConfig::new("gpt-4.1"),
+        )
+        .with_context_governance(gov.clone());
+
+        let mut messages = vec![
+            Message::user("turn 1"),
+            Message::assistant_text("reply 1"),
+            Message::user("turn 2"),
+            Message::assistant_text("reply 2"),
+            Message::user("turn 3"),
+        ];
+        let outcome = agent
+            .run_turn(
+                "audit2_l2_boundary",
+                &mut messages,
+                &SteerQueue::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        let rec = gov
+            .take_last_compaction()
+            .expect("L2 PTL truncation must record persistence boundary in last_compaction");
+        assert_eq!(rec.kind, CompactionKind::PtlTruncate);
+        let boundary = rec.ptl_boundary.expect("ptl_boundary present");
+        assert!(boundary.dropped_messages >= 1);
+
+        // Precedence check: PtlTruncate followed by Micro preserves PtlTruncate boundary.
+        gov.record_last_compaction(rec.clone());
+        gov.record_last_compaction(CompactionRecord {
+            kind: CompactionKind::Micro,
+            summary: CompactionSummary::default(),
+            compacted_message_count: 1,
+            kept_message_count: 1,
+            tokens_before: 100,
+            tokens_after: 80,
+            sticky_ledger: None,
+            ptl_boundary: None,
+        });
+        let survived = gov.take_last_compaction().expect("survived");
+        assert_eq!(survived.kind, CompactionKind::PtlTruncate);
+        assert_eq!(survived.ptl_boundary, Some(boundary));
+
+        // Consecutive PtlTruncate records accumulate dropped_messages.
+        gov.record_last_compaction(rec.clone());
+        gov.record_last_compaction(rec);
+        let accumulated = gov.take_last_compaction().expect("accumulated");
+        assert_eq!(
+            accumulated.ptl_boundary.expect("boundary").dropped_messages,
+            boundary.dropped_messages * 2
         );
     }
 }

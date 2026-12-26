@@ -47,6 +47,7 @@ use crate::tui::time_machine::default_data_dir;
 
 struct ManagedSession {
     session_id: String,
+    workspace: WorkspaceContext,
     hub: Arc<SessionEventHub>,
     store: Arc<Mutex<JsonlSessionStore>>,
     usage: Arc<Mutex<TokenUsage>>,
@@ -65,7 +66,8 @@ impl ManagedSession {
         session_path: &std::path::Path,
         runtime: &DaemonRuntimeConfig,
     ) -> Result<Self, String> {
-        let store = open_session_store(session_path, runtime.workspace.root())?;
+        let workspace = runtime.workspace.for_new_session();
+        let store = open_session_store(session_path, workspace.root())?;
         let hub = Arc::new(SessionEventHub::new());
         let (approval_broker, approval_rx) = ApprovalBroker::channel();
         let (ask_broker, question_rx) = AskUserBroker::channel();
@@ -82,12 +84,13 @@ impl ManagedSession {
             &runtime.data_dir,
         )
         .with_on_compaction(Arc::new({
-            let ws = runtime.workspace.clone();
+            let ws = workspace.clone();
             move || ws.read_tracker().clear_ranges()
         }));
 
         Ok(Self {
             session_id,
+            workspace,
             hub,
             store: Arc::new(Mutex::new(store)),
             usage: Arc::new(Mutex::new(TokenUsage::default())),
@@ -280,7 +283,7 @@ impl TurnExecutor for DaemonTurnExecutor {
         let mut registry = ToolRegistry::new();
         orangeagent_harness::register_core_tools_with_session_runtime(
             &mut registry,
-            self.runtime.workspace.clone(),
+            session.workspace.clone(),
             orangeagent_harness::CoreToolsSessionRuntime {
                 sandbox: self.runtime.os_sandbox.clone(),
                 steer: Some(ctx.steer.clone()),
@@ -343,7 +346,7 @@ impl TurnExecutor for DaemonTurnExecutor {
         );
         let fork_snapshot = orangeagent_core::ForkSnapshotHandle::new();
         let mut sub_cfg = SubagentRuntimeConfig::new(
-            self.runtime.workspace.clone(),
+            session.workspace.clone(),
             Arc::clone(&self.runtime.provider),
             self.runtime.role_profile.clone(),
         )
@@ -1275,5 +1278,204 @@ mod tests {
         cancel.cancel();
         let _ = server_task.await;
         backend.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    async fn audit2_daemon_sessions_isolate_read_file_tracker_and_blind_edit() {
+        let ws = tempfile::tempdir().expect("ws");
+        let data = tempfile::tempdir().expect("data");
+        std::fs::write(ws.path().join("lib.rs"), "pub fn answer() -> i32 { 42 }\n")
+            .expect("write lib.rs");
+
+        let tool_call_interaction = |id: &str, name: &str, args: &str| {
+            orangeagent_ai::VcrInteraction {
+                request_hash: "any".to_owned(),
+                model: "gpt-4o-mini".to_owned(),
+                initial_error: None,
+                items: vec![
+                    orangeagent_ai::VcrItem::Event {
+                        event: orangeagent_ai::StreamEvent::ToolCallStart {
+                            index: 0,
+                            id: id.to_owned(),
+                            name: name.to_owned(),
+                        },
+                    },
+                    orangeagent_ai::VcrItem::Event {
+                        event: orangeagent_ai::StreamEvent::ToolCallArgsDelta {
+                            index: 0,
+                            json_fragment: args.to_owned(),
+                        },
+                    },
+                    orangeagent_ai::VcrItem::Event {
+                        event: orangeagent_ai::StreamEvent::Done {
+                            reason: orangeagent_ai::FinishReason::ToolCalls,
+                        },
+                    },
+                ],
+            }
+        };
+        let text_interaction = |msg: &str| orangeagent_ai::VcrInteraction {
+            request_hash: "any".to_owned(),
+            model: "gpt-4o-mini".to_owned(),
+            initial_error: None,
+            items: vec![
+                orangeagent_ai::VcrItem::Event {
+                    event: orangeagent_ai::StreamEvent::TextDelta {
+                        text: msg.to_owned(),
+                    },
+                },
+                orangeagent_ai::VcrItem::Event {
+                    event: orangeagent_ai::StreamEvent::Done {
+                        reason: orangeagent_ai::FinishReason::Stop,
+                    },
+                },
+            ],
+        };
+
+        let cassette_path = data.path().join("audit2_h11.jsonl");
+        let cassette = orangeagent_ai::VcrCassette {
+            interactions: vec![
+                // sess-a turn 1: reads lib.rs
+                tool_call_interaction("ca1", "read", r#"{"path":"lib.rs"}"#),
+                text_interaction("done a1"),
+                // sess-b turn 1: reads lib.rs for the FIRST time in sess-b
+                tool_call_interaction("cb1", "read", r#"{"path":"lib.rs"}"#),
+                text_interaction("done b1"),
+                // sess-a turn 2: re-reads lib.rs in SAME session (must still stub)
+                tool_call_interaction("ca2", "read", r#"{"path":"lib.rs"}"#),
+                text_interaction("done a2"),
+                // sess-c turn 1: blind edit without reading lib.rs (must be rejected)
+                tool_call_interaction(
+                    "cc1",
+                    "edit",
+                    r#"{"path":"lib.rs","old_text":"42","new_text":"99"}"#,
+                ),
+                text_interaction("done c1"),
+            ],
+        };
+        cassette.save_jsonl(&cassette_path).expect("write cassette");
+
+        let sock_path = data.path().join("h11.sock");
+        let lock_path = data.path().join("h11.lock");
+        let args = ServeArgs {
+            workspace: ws.path().to_path_buf(),
+            model: "gpt-4o-mini".to_owned(),
+            explore_model: None,
+            fallback_model: None,
+            provider: ProviderArg::OpenaiChat,
+            base_url: None,
+            api_key: None,
+            tuning: ProviderTuningArgs::default(),
+            routing: RoleRoutingArgs::default(),
+            lsp: false,
+            sandbox: SandboxProfileArg::default(),
+            system: None,
+            max_iterations: 4,
+            data_dir: Some(data.path().to_path_buf()),
+            socket: Some(sock_path.clone()),
+            listen: None,
+            cron_config: None,
+            vcr_replay: Some(cassette_path),
+            vcr_record: None,
+            vcr_strict_hash: false,
+            user_concurrency: None,
+            system_concurrency: None,
+            shared_concurrency: None,
+        };
+
+        let backend = CliDaemonBackend::from_serve_args(&args)
+            .await
+            .expect("build backend");
+        let handle = DaemonServer::start(
+            backend.clone(),
+            DaemonConfig {
+                socket_path: Some(sock_path.clone()),
+                tcp_addr: None,
+                lock_path: Some(lock_path),
+            },
+        )
+        .await
+        .expect("start server");
+
+        let client = DaemonClient::unix(&sock_path);
+        for sid in ["sess-a", "sess-b", "sess-c"] {
+            client
+                .create_session(Some(sid.to_owned()))
+                .await
+                .expect("create session");
+        }
+
+        let run_and_wait = |sid: &str, text: &str| {
+            let client = DaemonClient::unix(&sock_path);
+            let sid = sid.to_owned();
+            let text = text.to_owned();
+            async move {
+                let mut stream = client.subscribe_events(&sid, 0).await.expect("sse");
+                // Drain prior TurnCompleted events before submitting the new turn.
+                let prev_snap = client.get_session(&sid).await.expect("snap");
+                let prev_len = prev_snap.messages.len();
+                client
+                    .submit_turn(&sid, &text, BusyPolicy::Append)
+                    .await
+                    .expect("submit");
+                for _ in 0..40 {
+                    if let Some(ev) = stream.next_event().await.expect("next")
+                        && matches!(ev.event, DaemonEvent::TurnCompleted { .. })
+                    {
+                        let snap = client.get_session(&sid).await.expect("final snap");
+                        if snap.messages.len() > prev_len {
+                            return snap;
+                        }
+                    }
+                }
+                panic!("session {sid} did not complete turn");
+            }
+        };
+
+        let find_tool_result = |snap: &SessionSnapshot, call_id: &str| -> (String, bool) {
+            for msg in &snap.messages {
+                for block in &msg.content {
+                    if let orangeagent_ai::ContentBlock::ToolResult {
+                        tool_call_id,
+                        content,
+                        is_error,
+                    } = block
+                        && tool_call_id == call_id
+                    {
+                        return (content.clone(), *is_error);
+                    }
+                }
+            }
+            panic!("missing tool result for {call_id}");
+        };
+
+        let snap_a1 = run_and_wait("sess-a", "read lib.rs").await;
+        let (res_a1, err_a1) = find_tool_result(&snap_a1, "ca1");
+        assert!(!err_a1 && res_a1.contains("answer()"));
+
+        let snap_b1 = run_and_wait("sess-b", "read lib.rs").await;
+        let (res_b1, err_b1) = find_tool_result(&snap_b1, "cb1");
+        assert!(
+            !err_b1 && !res_b1.contains("FILE_UNCHANGED_STUB") && res_b1.contains("answer()"),
+            "session B first read must return full content, got: {res_b1}"
+        );
+
+        let snap_a2 = run_and_wait("sess-a", "read lib.rs again").await;
+        let (res_a2, err_a2) = find_tool_result(&snap_a2, "ca2");
+        assert!(
+            !err_a2 && res_a2.contains("FILE_UNCHANGED_STUB"),
+            "session A repeat read must still return FILE_UNCHANGED_STUB, got: {res_a2}"
+        );
+
+        let snap_c1 = run_and_wait("sess-c", "blind edit lib.rs").await;
+        let (res_c1, err_c1) = find_tool_result(&snap_c1, "cc1");
+        assert!(
+            err_c1 && res_c1.contains("before reading it"),
+            "session C blind edit must be rejected, got err={err_c1}: {res_c1}"
+        );
+
+        backend.shutdown().await;
+        handle.shutdown().await;
     }
 }

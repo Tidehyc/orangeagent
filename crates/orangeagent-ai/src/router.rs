@@ -130,6 +130,25 @@ impl RoleModelProfile {
             .find(|candidate| !attempted_models.iter().any(|seen| seen == &candidate.model))
     }
 
+    /// Pick the first eligible fallback target excluding `(family, model)` pairs in `attempted`.
+    ///
+    /// Deduplicates by protocol family and model name so identically named models served by
+    /// different provider families are each eligible as distinct fallback targets.
+    pub fn next_fallback_excluding_targets(
+        &self,
+        attempted: &[(ProviderFamily, String)],
+        verdict: ErrorVerdict,
+    ) -> Option<&ModelTarget> {
+        if !Self::supports_fallback(verdict) {
+            return None;
+        }
+        self.fallbacks.iter().find(|candidate| {
+            !attempted
+                .iter()
+                .any(|(fam, model)| *fam == candidate.family && model == &candidate.model)
+        })
+    }
+
     /// Whether falling back from `from` to `to` crosses protocol families
     /// and therefore requires [`crate::sanitize_for_provider`].
     pub fn requires_cross_provider_sanitization(from: ProviderFamily, to: ProviderFamily) -> bool {
@@ -269,5 +288,40 @@ mod tests {
                 .next_fallback_excluding(&all_attempted, overloaded)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn audit2_next_fallback_excluding_targets_dedupes_by_family_and_model() {
+        let profile = RoleModelProfile {
+            main: ModelTarget::new(ProviderFamily::Anthropic, "shared-model"),
+            explore_subagent: None,
+            compactor: None,
+            fallbacks: vec![
+                ModelTarget::new(ProviderFamily::Anthropic, "shared-model"),
+                ModelTarget::new(ProviderFamily::OpenAiChat, "shared-model"),
+                ModelTarget::new(ProviderFamily::Gemini, "gemini-2.5-flash"),
+            ],
+        };
+        let auth = ErrorVerdict {
+            category: ErrorCategory::Auth,
+            retryable: false,
+            should_compress: false,
+            retry_after_ms: None,
+        };
+        let attempted = vec![(ProviderFamily::Anthropic, "shared-model".to_string())];
+        let picked = profile
+            .next_fallback_excluding_targets(&attempted, auth)
+            .expect("same model name on OpenAiChat must not be falsely skipped");
+        assert_eq!(picked.family, ProviderFamily::OpenAiChat);
+        assert_eq!(picked.model, "shared-model");
+
+        let attempted_both = vec![
+            (ProviderFamily::Anthropic, "shared-model".to_string()),
+            (ProviderFamily::OpenAiChat, "shared-model".to_string()),
+        ];
+        let next = profile
+            .next_fallback_excluding_targets(&attempted_both, auth)
+            .expect("should advance to Gemini fallback");
+        assert_eq!(next.family, ProviderFamily::Gemini);
     }
 }

@@ -6,10 +6,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::ContextError;
 use crate::compaction::{
-    CompactionConfig, CompactionOutcome, CompactionRecord, CompactionSummarizer, CompactionSummary,
-    DEFAULT_CACHE_EXPIRY_SECS, MAX_CONSECUTIVE_COMPACTION_FAILURES, SummarizeOptions,
-    compact_if_needed_with_options, micro_compact_if_cache_expired, micro_compact_messages,
-    prune_tool_results_by_call_ids, validate_tool_call_closure,
+    CompactionConfig, CompactionKind, CompactionOutcome, CompactionRecord, CompactionSummarizer,
+    CompactionSummary, DEFAULT_CACHE_EXPIRY_SECS, MAX_CONSECUTIVE_COMPACTION_FAILURES,
+    SummarizeOptions, compact_if_needed_with_options, micro_compact_if_cache_expired,
+    micro_compact_messages, prune_tool_results_by_call_ids, validate_tool_call_closure,
 };
 use crate::prefix::{PrefixCheck, PrefixGuard};
 use crate::spill::{
@@ -162,6 +162,7 @@ impl ContextAssembler {
                 messages: micro,
                 prefix_check,
                 compaction_record: Some(CompactionRecord {
+                    kind: CompactionKind::Micro,
                     summary: CompactionSummary {
                         goal: "Explicit micro-compaction requested via compact tool".to_owned(),
                         ..Default::default()
@@ -171,6 +172,7 @@ impl ContextAssembler {
                     tokens_before,
                     tokens_after,
                     sticky_ledger: None,
+                    ptl_boundary: None,
                 }),
                 estimated_tokens: tokens_after,
             });
@@ -204,6 +206,7 @@ impl ContextAssembler {
                 messages: pruned,
                 prefix_check,
                 compaction_record: Some(CompactionRecord {
+                    kind: CompactionKind::Micro,
                     summary: CompactionSummary {
                         goal: "Selective DCP prune via compact(mode=prune)".to_owned(),
                         ..Default::default()
@@ -213,6 +216,7 @@ impl ContextAssembler {
                     tokens_before,
                     tokens_after,
                     sticky_ledger: None,
+                    ptl_boundary: None,
                 }),
                 estimated_tokens: tokens_after,
             });

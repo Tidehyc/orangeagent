@@ -12,9 +12,9 @@ use orangeagent_ai::{
     RoleModelProfile, TokenUsage, VcrProvider,
 };
 use orangeagent_context::{
-    CompactionConfig, CompactionRecord, ResilientCompactionSummarizer, SpillConfig,
-    StickyConstraint, StickyConstraintLedger, is_compaction_summary_message,
-    parse_compaction_prefix, render_compaction_prefix,
+    CompactionConfig, CompactionKind, CompactionRecord, PtlTruncationBoundary,
+    ResilientCompactionSummarizer, SpillConfig, StickyConstraint, StickyConstraintLedger,
+    is_compaction_summary_message, parse_compaction_prefix, render_compaction_prefix,
 };
 use orangeagent_core::{
     AgentLoop, CompositeHook, ContextGovernance, LoopConfig, SteerQueue, ToolRegistry, TurnOutcome,
@@ -1155,6 +1155,7 @@ pub(crate) fn persist_turn_with_compaction(
 ) -> Result<usize, String> {
     let mut persisted = 0usize;
     let start_idx = if let Some(record) = compaction
+        && record.kind == CompactionKind::Full
         && messages.first().is_some_and(is_compaction_summary_message)
     {
         let chain = store
@@ -1269,6 +1270,15 @@ pub(crate) fn persist_turn_with_compaction(
         persisted += 1;
         // Skip the synthetic summary user message at index 0 when persisting post-compaction tail.
         usize::from(!messages.is_empty()).min(messages.len())
+    } else if let Some(record) = compaction
+        && record.kind == CompactionKind::PtlTruncate
+    {
+        let boundary = record.ptl_boundary.unwrap_or(PtlTruncationBoundary {
+            dropped_messages: record.compacted_message_count,
+            pinned_head: usize::from(messages.first().is_some_and(is_compaction_summary_message)),
+            synthetic_head: 0,
+        });
+        boundary.persist_start_index(initial_len, messages.len())
     } else {
         initial_len.min(messages.len())
     };
@@ -2547,6 +2557,7 @@ mod tests {
 
         // Subsequent micro-compaction persistence must preserve span-1's original bounds.
         let micro_record = CompactionRecord {
+            kind: CompactionKind::Micro,
             summary: CompactionSummary {
                 goal: "Micro-compacted".into(),
                 ..Default::default()
@@ -2556,6 +2567,7 @@ mod tests {
             tokens_before: 500,
             tokens_after: 300,
             sticky_ledger: None,
+            ptl_boundary: None,
         };
         persist_turn_with_compaction(
             &mut store,
@@ -2637,12 +2649,14 @@ mod tests {
             Message::user("Continue"),
         ];
         let rec1 = CompactionRecord {
+            kind: CompactionKind::Full,
             summary: span1.summary.clone(),
             compacted_message_count: 1,
             kept_message_count: 1,
             tokens_before: 200,
             tokens_after: 100,
             sticky_ledger: Some(ledger1.clone()),
+            ptl_boundary: None,
         };
         persist_turn_with_compaction(
             &mut store,
@@ -2678,12 +2692,14 @@ mod tests {
             Message::user("Next"),
         ];
         let rec2 = CompactionRecord {
+            kind: CompactionKind::Full,
             summary: span2.summary,
             compacted_message_count: 2,
             kept_message_count: 1,
             tokens_before: 300,
             tokens_after: 120,
             sticky_ledger: Some(ledger2),
+            ptl_boundary: None,
         };
         persist_turn_with_compaction(
             &mut store,
@@ -2775,12 +2791,14 @@ mod tests {
             Message::assistant_text("ok"),
         ];
         let rec1 = CompactionRecord {
+            kind: CompactionKind::Full,
             summary: span1.summary,
             compacted_message_count: 1,
             kept_message_count: 1,
             tokens_before: 100,
             tokens_after: 50,
             sticky_ledger: Some(ledger1),
+            ptl_boundary: None,
         };
         persist_turn_with_compaction(
             &mut store,
@@ -2857,12 +2875,14 @@ mod tests {
             Message::assistant_text("updated"),
         ];
         let rec2 = CompactionRecord {
+            kind: CompactionKind::Full,
             summary: span2.summary,
             compacted_message_count: 1,
             kept_message_count: 1,
             tokens_before: 120,
             tokens_after: 60,
             sticky_ledger: Some(ledger2),
+            ptl_boundary: None,
         };
         persist_turn_with_compaction(
             &mut store,
@@ -2898,5 +2918,304 @@ mod tests {
         let idx2 = dyn2.memory_dir_index.expect("memory_dir_index 2");
         assert!(idx2.contains("clippy -D warnings"));
         assert!(!idx2.contains("unsafe_code"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn audit2_full_then_micro_does_not_duplicate_compaction_entry_or_pollute_jsonl() {
+        use orangeagent_ai::ContentBlock;
+        use orangeagent_context::{
+            CompactionConfig, CompactionOutcome, CompactionSummary,
+            DeterministicFallbackSummarizer, compact_if_needed, micro_compact_messages,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("audit2_h12a.jsonl");
+        let mut store =
+            JsonlSessionStore::create(&path, "sess-h12a", dir.path().display().to_string(), None)
+                .expect("create");
+
+        let large_tool_out = "x".repeat(400);
+        let seed_msgs = vec![
+            Message::user("Turn 1: inspect big file"),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolCall {
+                    id: "c1".into(),
+                    name: "read".into(),
+                    arguments: json!({"path": "big.rs"}),
+                }],
+            },
+            Message::tool_result("c1", large_tool_out.clone(), false),
+            Message::user("Turn 2: follow up"),
+            Message::assistant_text("Follow-up answer"),
+        ];
+        for m in &seed_msgs {
+            store
+                .append_message(m.clone(), None, None, None)
+                .expect("seed append");
+        }
+
+        // Full compaction on Turn 1.
+        let CompactionOutcome::Compacted {
+            messages: full_msgs,
+            record: full_rec,
+        } = compact_if_needed(
+            &seed_msgs,
+            0,
+            None,
+            true,
+            &CompactionConfig {
+                context_window: 100_000,
+                watermark_ratio: 0.75,
+                protected_tail_ratio: 0.25,
+                min_protected_groups: 1,
+            },
+            &DeterministicFallbackSummarizer,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("full compact")
+        else {
+            panic!("expected full compaction");
+        };
+        persist_turn_with_compaction(
+            &mut store,
+            &full_msgs,
+            0,
+            Some(&full_rec),
+            "gpt-4o",
+            TokenUsage::default(),
+            None,
+            None,
+        )
+        .expect("persist full");
+
+        // Turn 2: an older uncompacted tool result from Turn 1's kept tail is still in history.
+        let kept_tool_out = "y".repeat(400);
+        store
+            .append_message(Message::user("Turn 2b: inspect a.rs"), None, None, None)
+            .expect("append t2b user");
+        store
+            .append_message(
+                Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::ToolCall {
+                        id: "c2".into(),
+                        name: "read".into(),
+                        arguments: json!({"path": "a.rs"}),
+                    }],
+                },
+                None,
+                None,
+                None,
+            )
+            .expect("append t2b call");
+        store
+            .append_message(
+                Message::tool_result("c2", kept_tool_out, false),
+                None,
+                None,
+                None,
+            )
+            .expect("append t2b result");
+
+        // Turn 3: reload active branch (initial_len includes c2), append new user+assistant,
+        // and micro-compact masks the stale prior-turn tool result `c2` (at index < initial_len).
+        let mut turn3_msgs = store.branch_messages(None).expect("branch msgs");
+        let initial_len = turn3_msgs.len();
+        turn3_msgs.push(Message::user("Turn 3: summarize"));
+        turn3_msgs.push(Message::assistant_text("Summary answer"));
+
+        let has_micro_placeholder = |msg: &Message| -> bool {
+            msg.content.iter().any(|b| {
+                matches!(
+                    b,
+                    ContentBlock::ToolResult { content, .. }
+                        if content.contains("[micro-compacted ")
+                )
+            })
+        };
+        let (micro_msgs, compacted_count, kept_count) =
+            micro_compact_messages(&turn3_msgs, 1).expect("micro compact should mask stale output");
+        assert!(
+            micro_msgs[..initial_len].iter().any(has_micro_placeholder),
+            "precondition: micro_compact must mask a prior-turn tool result (< initial_len)"
+        );
+        let micro_rec = CompactionRecord {
+            kind: CompactionKind::Micro,
+            summary: CompactionSummary {
+                goal: "Micro-compacted stale tool outputs".into(),
+                ..Default::default()
+            },
+            compacted_message_count: compacted_count,
+            kept_message_count: kept_count,
+            tokens_before: 1_000,
+            tokens_after: 500,
+            sticky_ledger: None,
+            ptl_boundary: None,
+        };
+        let persisted = persist_turn_with_compaction(
+            &mut store,
+            &micro_msgs,
+            initial_len,
+            Some(&micro_rec),
+            "gpt-4o",
+            TokenUsage::default(),
+            None,
+            None,
+        )
+        .expect("persist micro");
+
+        let chain = store.branch_entries(None).expect("chain");
+        let compaction_entries = chain
+            .iter()
+            .filter(|e| matches!(e.kind, EntryKind::Compaction { .. }))
+            .count();
+        assert_eq!(
+            compaction_entries, 1,
+            "Full -> Micro must not append duplicate EntryKind::Compaction (got {compaction_entries}, persisted={persisted})"
+        );
+        assert_eq!(
+            persisted,
+            micro_msgs.len() - initial_len,
+            "Micro must only persist new turn messages without re-inserting masked tail"
+        );
+        assert!(
+            !chain.iter().any(|e| match &e.kind {
+                EntryKind::Message { message, .. } => has_micro_placeholder(message),
+                _ => false,
+            }),
+            "JSONL must not be polluted with [micro-compacted ...] placeholders"
+        );
+        let recalled = store
+            .recall_span("span-1", 50)
+            .expect("recall")
+            .expect("span-1 exists");
+        assert!(recalled.entries.iter().any(|e| {
+            e.message.content.iter().any(|b| {
+                matches!(
+                    b,
+                    ContentBlock::ToolResult { content, .. } if content.contains(&large_tool_out)
+                )
+            })
+        }));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn audit2_l2_ptl_truncation_persists_new_turn_messages_without_duplicates() {
+        use orangeagent_context::{CompactionSummary, truncate_head_for_ptl_retry_with_boundary};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("audit2_h12b.jsonl");
+        let mut store =
+            JsonlSessionStore::create(&path, "sess-h12b", dir.path().display().to_string(), None)
+                .expect("create");
+
+        let prior = vec![
+            Message::user("Old turn 1"),
+            Message::assistant_text("Old reply 1"),
+            Message::user("Old turn 2"),
+            Message::assistant_text("Old reply 2"),
+        ];
+        for m in &prior {
+            store
+                .append_message(m.clone(), None, None, None)
+                .expect("prior append");
+        }
+        let mut messages = store.branch_messages(None).expect("load prior");
+        let initial_len = messages.len();
+        messages.push(Message::user("New turn question"));
+        messages.push(Message::assistant_text("New turn answer"));
+
+        let truncated = truncate_head_for_ptl_retry_with_boundary(&messages, 1, None, true)
+            .expect("L2 truncation must drop oldest group");
+        let ptl_rec = CompactionRecord {
+            kind: CompactionKind::PtlTruncate,
+            summary: CompactionSummary::default(),
+            compacted_message_count: truncated.boundary.dropped_messages,
+            kept_message_count: truncated.messages.len(),
+            tokens_before: 500,
+            tokens_after: 300,
+            sticky_ledger: None,
+            ptl_boundary: Some(truncated.boundary),
+        };
+        let persisted = persist_turn_with_compaction(
+            &mut store,
+            &truncated.messages,
+            initial_len,
+            Some(&ptl_rec),
+            "gpt-4o",
+            TokenUsage::default(),
+            None,
+            None,
+        )
+        .expect("persist after L2");
+        assert_eq!(
+            persisted, 2,
+            "L2 PTL truncation must persist the 2 new turn messages (got {persisted})"
+        );
+        let all_msgs = store.branch_messages(None).expect("reload");
+        assert_eq!(all_msgs.len(), 6);
+        assert_eq!(all_msgs[4].text_content(), "New turn question");
+        assert_eq!(all_msgs[5].text_content(), "New turn answer");
+
+        // Also cover pinned-summary head truncation.
+        let path2 = dir.path().join("audit2_h12b_pinned.jsonl");
+        let mut store2 = JsonlSessionStore::create(
+            &path2,
+            "sess-h12b-pinned",
+            dir.path().display().to_string(),
+            None,
+        )
+        .expect("create2");
+        store2
+            .append_compaction("[Compaction Summary]\nPinned.".to_owned(), None, 100)
+            .expect("compaction");
+        store2
+            .append_message(Message::user("Old after summary 1"), None, None, None)
+            .expect("m1");
+        store2
+            .append_message(Message::assistant_text("Reply 1"), None, None, None)
+            .expect("m2");
+        store2
+            .append_message(Message::user("Old after summary 2"), None, None, None)
+            .expect("m3");
+        store2
+            .append_message(Message::assistant_text("Reply 2"), None, None, None)
+            .expect("m4");
+        let mut msgs2 = store2.branch_messages(None).expect("load2");
+        let init2 = msgs2.len();
+        msgs2.push(Message::user("Pinned new q"));
+        msgs2.push(Message::assistant_text("Pinned new a"));
+        let trunc2 = truncate_head_for_ptl_retry_with_boundary(&msgs2, 1, None, true)
+            .expect("pinned L2 truncation");
+        let ptl_rec2 = CompactionRecord {
+            kind: CompactionKind::PtlTruncate,
+            summary: CompactionSummary::default(),
+            compacted_message_count: trunc2.boundary.dropped_messages,
+            kept_message_count: trunc2.messages.len(),
+            tokens_before: 500,
+            tokens_after: 300,
+            sticky_ledger: None,
+            ptl_boundary: Some(trunc2.boundary),
+        };
+        let persisted2 = persist_turn_with_compaction(
+            &mut store2,
+            &trunc2.messages,
+            init2,
+            Some(&ptl_rec2),
+            "gpt-4o",
+            TokenUsage::default(),
+            None,
+            None,
+        )
+        .expect("persist pinned L2");
+        assert_eq!(persisted2, 2);
+        let reloaded2 = store2.branch_messages(None).expect("reload2");
+        assert_eq!(reloaded2.len(), 7);
+        assert_eq!(reloaded2[5].text_content(), "Pinned new q");
+        assert_eq!(reloaded2[6].text_content(), "Pinned new a");
     }
 }
