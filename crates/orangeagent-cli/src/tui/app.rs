@@ -575,7 +575,7 @@ async fn handle_tui_action(
         }
         TuiAction::SwitchBranch(req) => {
             if active_turn.is_none() {
-                apply_branch_switch(state, messages, time_machine, &req).await;
+                apply_branch_switch(state, messages, time_machine, &ctx.workspace, &req).await;
             }
         }
         TuiAction::RestoreSafety { snapshot_id } => {
@@ -652,11 +652,17 @@ async fn apply_branch_switch(
     state: &mut TuiState,
     messages: &mut Vec<Message>,
     time_machine: &mut TimeMachine,
+    workspace: &WorkspaceContext,
     req: &BranchRequest,
 ) {
+    let prev_leaf = time_machine.active_leaf_id().map(ToOwned::to_owned);
     match time_machine.switch_and_restore(req).await {
         Ok(outcome) => {
             *messages = outcome.messages;
+            let branch_changed = prev_leaf.as_deref() != Some(outcome.target_entry_id.as_str());
+            if branch_changed || outcome.restored_sha.is_some() {
+                workspace.read_tracker().clear_ranges();
+            }
             state.set_active_leaf(time_machine.active_leaf_id().map(ToOwned::to_owned));
             state.tool_cards.clear();
             state.thinking_preview.clear();
@@ -1681,7 +1687,7 @@ mod tests {
         else {
             panic!("expected SwitchBranch");
         };
-        apply_branch_switch(&mut state, &mut messages, &mut tm, &req).await;
+        apply_branch_switch(&mut state, &mut messages, &mut tm, &ctx.workspace, &req).await;
         assert_eq!(
             std::fs::read_to_string(&calc_path).expect("10"),
             "pub fn num() -> i32 { 10 }\n"
@@ -1740,5 +1746,143 @@ mod tests {
         let parked = terminal.get_cursor_position().expect("parked cursor");
         assert_eq!(parked.x, 0);
         assert!(parked.y < 18);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn audit3_tree_branch_switch_clears_read_ranges_and_preserves_hashes_and_noop_stub() {
+        use orangeagent_core::{Tool, ToolContext};
+        use orangeagent_harness::ReadTool;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = dir.path().join("ws");
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&ws).expect("mkdir ws");
+        let sample_path = ws.join("sample.rs");
+        std::fs::write(&sample_path, "pub fn v() -> i32 { 1 }\n").expect("seed sample.rs");
+
+        let workspace = WorkspaceContext::new(&ws).expect("ws");
+        let canon = workspace.resolve_existing_path("sample.rs").expect("canon");
+        let read_tool = ReadTool::new(workspace.clone());
+        let mut tm = TimeMachine::open_for_tui(&ws, None, &data_dir).expect("time machine");
+        let mut messages = tm.load_active_messages().expect("msgs");
+        let mut state = TuiState::new("claude-sonnet-4-6", ws.display().to_string(), None);
+
+        let tool_ctx = || ToolContext {
+            turn_id: "t".into(),
+            call_id: "c".into(),
+            cancel: CancellationToken::new(),
+        };
+
+        // Persist Turn 1 and Turn 2.
+        messages.push(Message::user("turn 1"));
+        messages.push(Message::assistant_text("reply 1"));
+        tm.persist_turn(&messages, 0, "claude-sonnet-4-6", TokenUsage::default(), None, None)
+            .expect("persist turn 1");
+        let turn1_leaf = tm.active_leaf_id().expect("turn1 leaf").to_owned();
+
+        messages.push(Message::user("turn 2"));
+        messages.push(Message::assistant_text("reply 2"));
+        tm.persist_turn(&messages, 2, "claude-sonnet-4-6", TokenUsage::default(), None, None)
+            .expect("persist turn 2");
+        let turn2_leaf = tm.active_leaf_id().expect("turn2 leaf").to_owned();
+
+        // First read populates hashes and ranges; second read returns FILE_UNCHANGED_STUB.
+        let r1 = read_tool
+            .execute(json!({ "path": "sample.rs" }), &tool_ctx())
+            .await;
+        assert!(!r1.is_error);
+        assert!(!r1.content.starts_with("FILE_UNCHANGED_STUB:"));
+        assert!(workspace.read_tracker().has_read(&canon));
+
+        let r2 = read_tool
+            .execute(json!({ "path": "sample.rs" }), &tool_ctx())
+            .await;
+        assert!(
+            r2.content.starts_with("FILE_UNCHANGED_STUB:"),
+            "expected stub before switch, got: {}",
+            r2.content
+        );
+
+        // Failed branch switch must NOT clear ranges.
+        apply_branch_switch(
+            &mut state,
+            &mut messages,
+            &mut tm,
+            &workspace,
+            &BranchRequest {
+                target_entry_id: "nonexistent-id".into(),
+                label: None,
+                restore_workspace: false,
+            },
+        )
+        .await;
+        let r_after_err = read_tool
+            .execute(json!({ "path": "sample.rs" }), &tool_ctx())
+            .await;
+        assert!(
+            r_after_err.content.starts_with("FILE_UNCHANGED_STUB:"),
+            "failed switch must not clear read ranges, got: {}",
+            r_after_err.content
+        );
+
+        // Same-branch no-op switch must NOT clear ranges.
+        apply_branch_switch(
+            &mut state,
+            &mut messages,
+            &mut tm,
+            &workspace,
+            &BranchRequest {
+                target_entry_id: turn2_leaf,
+                label: None,
+                restore_workspace: false,
+            },
+        )
+        .await;
+        let r_after_noop = read_tool
+            .execute(json!({ "path": "sample.rs" }), &tool_ctx())
+            .await;
+        assert!(
+            r_after_noop.content.starts_with("FILE_UNCHANGED_STUB:"),
+            "same-branch no-op switch must preserve stub dedup, got: {}",
+            r_after_noop.content
+        );
+
+        // Real branch switch back to turn1 must clear ranges while preserving hashes.
+        apply_branch_switch(
+            &mut state,
+            &mut messages,
+            &mut tm,
+            &workspace,
+            &BranchRequest {
+                target_entry_id: turn1_leaf,
+                label: None,
+                restore_workspace: false,
+            },
+        )
+        .await;
+        assert!(
+            workspace.read_tracker().has_read(&canon),
+            "branch switch must preserve read_tracker hashes for blind-edit safety"
+        );
+        let r_after_switch = read_tool
+            .execute(json!({ "path": "sample.rs" }), &tool_ctx())
+            .await;
+        assert!(
+            !r_after_switch.content.starts_with("FILE_UNCHANGED_STUB:")
+                && r_after_switch.content.contains("pub fn v() -> i32 { 1 }"),
+            "branch switch must clear read ranges so reread returns full file, got: {}",
+            r_after_switch.content
+        );
+
+        // Subsequent repeat read on the new branch deduplicates again.
+        let r_repeat_new_branch = read_tool
+            .execute(json!({ "path": "sample.rs" }), &tool_ctx())
+            .await;
+        assert!(
+            r_repeat_new_branch.content.starts_with("FILE_UNCHANGED_STUB:"),
+            "repeat read on switched branch should return stub again, got: {}",
+            r_repeat_new_branch.content
+        );
     }
 }

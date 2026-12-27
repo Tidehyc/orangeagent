@@ -444,6 +444,11 @@ struct SubagentArgs {
     label: Option<String>,
 }
 
+struct CapturedForkState {
+    snapshot: Option<orangeagent_core::ForkParentSnapshot>,
+    read_tracker: crate::ReadFileTracker,
+}
+
 struct SubagentJobSpec {
     task_id: String,
     label: Option<String>,
@@ -451,6 +456,7 @@ struct SubagentJobSpec {
     mode: SubagentMode,
     isolation: SubagentIsolation,
     max_iterations: usize,
+    captured_fork: Option<CapturedForkState>,
 }
 
 #[async_trait]
@@ -552,6 +558,15 @@ impl Tool for SubagentTool {
             .unwrap_or(self.config.default_max_iterations)
             .clamp(1, MAX_SUBAGENT_ITERATIONS);
 
+        let captured_fork = (parsed.mode == SubagentMode::Fork).then(|| CapturedForkState {
+            snapshot: self
+                .config
+                .fork_snapshot
+                .as_ref()
+                .and_then(ForkSnapshotHandle::get),
+            read_tracker: self.config.workspace.read_tracker().snapshot_clone(),
+        });
+
         let job = SubagentJobSpec {
             task_id: self.allocate_task_id(),
             label,
@@ -559,6 +574,7 @@ impl Tool for SubagentTool {
             mode: parsed.mode,
             isolation,
             max_iterations,
+            captured_fork,
         };
 
         if parsed.background {
@@ -678,12 +694,14 @@ async fn execute_job(
     let (provider, target) = select_provider_and_target(config, job.mode);
     let model = target.model.clone();
 
+    let captured_read_tracker = job.captured_fork.as_ref().map(|c| &c.read_tracker);
     let (child_ws, lease, direct_guard) = match prepare_child_workspace(
         config,
         direct_write_lock,
         job.mode,
         job.isolation,
         job.label.as_deref(),
+        captured_read_tracker,
     )
     .await
     {
@@ -769,6 +787,7 @@ async fn prepare_child_workspace(
     mode: SubagentMode,
     isolation: SubagentIsolation,
     label: Option<&str>,
+    captured_read_tracker: Option<&crate::ReadFileTracker>,
 ) -> Result<
     (
         WorkspaceContext,
@@ -794,10 +813,8 @@ async fn prepare_child_workspace(
                 ws = ws.with_extra_read_roots(config.workspace.extra_read_roots().iter().cloned());
             }
             if mode == SubagentMode::Fork {
-                let cloned = config
-                    .workspace
-                    .read_tracker()
-                    .snapshot_clone_remapped(config.workspace.root(), ws.root());
+                let source = captured_read_tracker.unwrap_or_else(|| config.workspace.read_tracker());
+                let cloned = source.snapshot_clone_remapped(config.workspace.root(), ws.root());
                 ws = ws.with_read_tracker(cloned);
             }
             Ok((ws, Some(lease), None))
@@ -818,7 +835,8 @@ async fn prepare_child_workspace(
                 ws = ws.with_extra_read_roots(config.workspace.extra_read_roots().iter().cloned());
             }
             if mode == SubagentMode::Fork {
-                ws = ws.with_read_tracker(config.workspace.read_tracker().snapshot_clone());
+                let source = captured_read_tracker.unwrap_or_else(|| config.workspace.read_tracker());
+                ws = ws.with_read_tracker(source.snapshot_clone());
             }
             Ok((ws, None, guard))
         }
@@ -907,13 +925,23 @@ fn build_child_runtime(
         }
     };
 
-    if job.mode == SubagentMode::Fork
-        && let Some(snap) = config
-            .fork_snapshot
-            .as_ref()
-            .and_then(ForkSnapshotHandle::get)
-    {
+    let fork_snap = if job.mode == SubagentMode::Fork {
+        match &job.captured_fork {
+            Some(captured) => captured.snapshot.clone(),
+            None => config
+                .fork_snapshot
+                .as_ref()
+                .and_then(ForkSnapshotHandle::get),
+        }
+    } else {
+        None
+    };
+
+    if let Some(snap) = fork_snap {
         for (name, tool) in snap.registry.iter() {
+            if name == "compact" {
+                continue;
+            }
             if name == "subagent" {
                 registry.register(Arc::new(ForkDepthGuardTool {
                     inner: Arc::clone(tool),
@@ -1908,6 +1936,252 @@ mod tests {
             !tool.is_concurrency_safe(
                 &json!({ "task": "bg fork", "mode": "fork", "isolation": "worktree", "background": true })
             )
+        );
+    }
+
+    #[tokio::test]
+    async fn audit3_background_fork_captures_snapshot_before_slot_wait() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.txt"), "alpha\n").expect("write a");
+        std::fs::write(dir.path().join("b.txt"), "beta\n").expect("write b");
+
+        let ws = WorkspaceContext::new(dir.path()).expect("ws");
+        let a_canon = std::fs::canonicalize(dir.path().join("a.txt")).expect("canon a");
+        let b_canon = std::fs::canonicalize(dir.path().join("b.txt")).expect("canon b");
+        ws.read_tracker().record_read(a_canon, b"alpha\n");
+
+        let fork_handle = ForkSnapshotHandle::new();
+        let make_snap = |label: &str| orangeagent_core::ForkParentSnapshot {
+            model: "claude-sonnet-4-5".to_owned(),
+            system: Some("sys".to_owned()),
+            tools: Vec::new(),
+            messages: vec![Message::user(label)],
+            max_tokens: Some(1024),
+            temperature: Some(0.0),
+            registry: ToolRegistry::new(),
+        };
+        fork_handle.update(make_snap("v1-before-enqueue"));
+
+        let (report_tx, mut report_rx) = mpsc::unbounded_channel();
+        let sink = Arc::new(ChannelSubagentSink::new(1, None, Some(report_tx)));
+        // Hold the sole background slot so the spawned fork task deterministically waits.
+        let held_slot = sink
+            .acquire_slot(&CancellationToken::new())
+            .await
+            .expect("hold slot");
+
+        let child_provider = Arc::new(RecordingSubagentProvider::new(None));
+        let profile = RoleModelProfile::single(ModelTarget::new(
+            ProviderFamily::Anthropic,
+            "claude-sonnet-4-5",
+        ));
+        let tool = SubagentTool::new(
+            SubagentRuntimeConfig::new(ws.clone(), child_provider.clone(), profile)
+                .with_fork_snapshot(fork_handle.clone())
+                .with_background_sink(sink),
+        );
+
+        let out = tool
+            .execute(
+                json!({ "mode": "fork", "task": "check snapshot", "background": true }),
+                &ToolContext {
+                    turn_id: "t".to_owned(),
+                    call_id: "c".to_owned(),
+                    cancel: CancellationToken::new(),
+                },
+            )
+            .await;
+        assert!(!out.is_error, "enqueue failed: {}", out.content);
+        assert!(out.content.contains("queued_background"));
+
+        // Yield once so the spawned task definitely parks on acquire_slot.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        // Advance parent snapshot and read_tracker while child is queued.
+        fork_handle.update(make_snap("v2-after-enqueue"));
+        ws.read_tracker().record_read(b_canon, b"beta\n");
+
+        // Release slot and wait for child completion.
+        drop(held_slot);
+        let report = tokio::time::timeout(Duration::from_secs(5), report_rx.recv())
+            .await
+            .expect("timeout waiting for bg fork")
+            .expect("report channel closed");
+        assert!(!report.is_error, "bg fork failed: {}", report.output);
+
+        let child_reqs = child_provider.recorded();
+        assert_eq!(child_reqs.len(), 1);
+        let joined = child_reqs[0]
+            .messages
+            .iter()
+            .map(Message::text_content)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("v1-before-enqueue") && !joined.contains("v2-after-enqueue"),
+            "background fork must use enqueue-time snapshot, got messages:\n{joined}"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn audit3_fork_child_filters_parent_compact_tool_and_preserves_other_tools() {
+        struct CustomExtraTool;
+        #[async_trait]
+        impl Tool for CustomExtraTool {
+            fn name(&self) -> &str {
+                "custom_extra"
+            }
+            fn description(&self) -> &str {
+                "extra test tool"
+            }
+            fn parameters_schema(&self) -> Value {
+                json!({ "type": "object" })
+            }
+            async fn execute(&self, _args: Value, _ctx: &ToolContext) -> ToolOutput {
+                ToolOutput::ok("extra-ok")
+            }
+        }
+
+        struct CompactAndSubagentProbeProvider {
+            requests: StdMutex<Vec<orangeagent_ai::ProviderRequest>>,
+        }
+        #[async_trait]
+        impl LlmProvider for CompactAndSubagentProbeProvider {
+            fn family(&self) -> ProviderFamily {
+                ProviderFamily::OpenAiChat
+            }
+            async fn stream(
+                &self,
+                req: orangeagent_ai::ProviderRequest,
+                cancel: CancellationToken,
+            ) -> Result<orangeagent_ai::EventStream, orangeagent_ai::AiError> {
+                let idx = {
+                    let mut guard = self
+                        .requests
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let i = guard.len();
+                    guard.push(req);
+                    i
+                };
+                let events = if idx == 0 {
+                    vec![
+                        Ok(orangeagent_ai::StreamEvent::ToolCallStart {
+                            index: 0,
+                            id: "call_compact".to_owned(),
+                            name: "compact".to_owned(),
+                        }),
+                        Ok(orangeagent_ai::StreamEvent::ToolCallArgsDelta {
+                            index: 0,
+                            json_fragment: r#"{"mode":"full"}"#.to_owned(),
+                        }),
+                        Ok(orangeagent_ai::StreamEvent::ToolCallStart {
+                            index: 1,
+                            id: "call_sub".to_owned(),
+                            name: "subagent".to_owned(),
+                        }),
+                        Ok(orangeagent_ai::StreamEvent::ToolCallArgsDelta {
+                            index: 1,
+                            json_fragment: r#"{"task":"nested"}"#.to_owned(),
+                        }),
+                        Ok(orangeagent_ai::StreamEvent::Done {
+                            reason: orangeagent_ai::FinishReason::ToolCalls,
+                        }),
+                    ]
+                } else {
+                    vec![
+                        Ok(orangeagent_ai::StreamEvent::TextDelta {
+                            text: "probe done".to_owned(),
+                        }),
+                        Ok(orangeagent_ai::StreamEvent::Done {
+                            reason: orangeagent_ai::FinishReason::Stop,
+                        }),
+                    ]
+                };
+                Ok(orangeagent_ai::stream_from_events(events, cancel))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = WorkspaceContext::new(dir.path()).expect("ws");
+        let fork_handle = ForkSnapshotHandle::new();
+        let parent_trigger = orangeagent_core::CompactionTrigger::new();
+
+        let probe_provider = Arc::new(CompactAndSubagentProbeProvider {
+            requests: StdMutex::new(Vec::new()),
+        });
+        let profile =
+            RoleModelProfile::single(ModelTarget::new(ProviderFamily::OpenAiChat, "main-model"));
+        let subagent = Arc::new(SubagentTool::new(
+            SubagentRuntimeConfig::new(ws.clone(), probe_provider.clone(), profile)
+                .with_fork_snapshot(fork_handle.clone()),
+        ));
+
+        let mut parent_registry = ToolRegistry::new();
+        crate::register_core_tools(&mut parent_registry, ws);
+        parent_registry.register(Arc::new(crate::CompactTool::new(parent_trigger.clone())));
+        parent_registry.register(Arc::new(CustomExtraTool));
+        parent_registry.register(Arc::clone(&subagent) as Arc<dyn Tool>);
+
+        fork_handle.update(orangeagent_core::ForkParentSnapshot {
+            model: "main-model".to_owned(),
+            system: Some("parent sys".to_owned()),
+            tools: parent_registry.definitions(),
+            messages: vec![Message::user("parent msg")],
+            max_tokens: Some(1024),
+            temperature: Some(0.0),
+            registry: parent_registry,
+        });
+
+        let out = subagent
+            .execute(
+                json!({ "mode": "fork", "task": "probe tools" }),
+                &ToolContext {
+                    turn_id: "t".to_owned(),
+                    call_id: "c".to_owned(),
+                    cancel: CancellationToken::new(),
+                },
+            )
+            .await;
+        assert!(!out.is_error, "fork probe failed: {}", out.content);
+
+        assert!(
+            !parent_trigger.is_pending(),
+            "fork child must NOT trigger parent CompactionTrigger"
+        );
+
+        let reqs = probe_provider
+            .requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(reqs.len(), 2);
+        let child_tool_names: Vec<&str> = reqs[0].tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(
+            !child_tool_names.contains(&"compact"),
+            "fork child tools must filter out parent compact tool, got: {child_tool_names:?}"
+        );
+        assert!(child_tool_names.contains(&"read"));
+        assert!(child_tool_names.contains(&"subagent"));
+        assert!(child_tool_names.contains(&"custom_extra"));
+
+        let sub_res = reqs[1]
+            .messages
+            .iter()
+            .filter(|m| m.role == orangeagent_ai::Role::Tool)
+            .flat_map(|m| m.content.iter())
+            .find_map(|b| match b {
+                orangeagent_ai::ContentBlock::ToolResult {
+                    tool_call_id,
+                    content,
+                    ..
+                } if tool_call_id == "call_sub" => Some(content.clone()),
+                _ => None,
+            })
+            .expect("missing subagent tool result");
+        assert!(
+            sub_res.contains("nested `subagent` calls are disabled"),
+            "ForkDepthGuardTool must remain active, got: {sub_res}"
         );
     }
 }

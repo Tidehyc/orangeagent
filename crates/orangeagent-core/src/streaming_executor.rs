@@ -6,8 +6,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    AgentEvent, CompositeHook, EventSink, HookDecision, HookEvent, HookPhase, ToolContext,
-    ToolOutput, ToolRegistry, parse_tool_arguments,
+    AgentEvent, CompositeHook, EventSink, HookDecision, HookEvent, HookPhase, PreExecCommit,
+    ToolContext, ToolOutput, ToolRegistry, parse_tool_arguments,
 };
 
 const COOPERATIVE_ABORT_GRACE_MS: u64 = 600;
@@ -32,6 +32,7 @@ pub(crate) enum SingleToolOutcome {
         call_id: String,
         name: String,
         output: ToolOutput,
+        pre_exec_commit: Option<PreExecCommit>,
     },
     ShortCircuit(String),
 }
@@ -55,6 +56,7 @@ pub(crate) fn complete_tool_call(
     call_id: String,
     name: String,
     output: ToolOutput,
+    pre_exec_commit: Option<PreExecCommit>,
     events: Option<&EventSink>,
 ) -> SingleToolOutcome {
     emit_loop_event(
@@ -70,21 +72,31 @@ pub(crate) fn complete_tool_call(
         call_id,
         name,
         output,
+        pre_exec_commit,
     }
 }
 
 /// Shared execution pipeline for both pre-streamed and batch-executed tool calls:
-/// `BeforeToolUse` hook -> `ToolCallStarted` -> `Tool::execute` -> `AfterToolUse` hook -> `ToolCallFinished`.
+/// `BeforeToolUse` hook -> `ToolCallStarted` -> `Tool::execute` / `execute_speculative` -> `AfterToolUse` hook -> `ToolCallFinished`.
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn execute_single_tool(
     env: &ToolExecEnv,
     turn_id: &str,
     call: PreparedToolCall,
     events: Option<&EventSink>,
     cancel: &CancellationToken,
+    speculative: bool,
 ) -> SingleToolOutcome {
     if let Some(pre_error) = call.malformed_error {
         let output = ToolOutput::error(pre_error);
-        return complete_tool_call(env.output_preview_chars, call.id, call.name, output, events);
+        return complete_tool_call(
+            env.output_preview_chars,
+            call.id,
+            call.name,
+            output,
+            None,
+            events,
+        );
     }
 
     let mut args = call.arguments;
@@ -108,6 +120,7 @@ pub(crate) async fn execute_single_tool(
                 call.id,
                 call.name,
                 output,
+                None,
                 events,
             );
         }
@@ -125,17 +138,24 @@ pub(crate) async fn execute_single_tool(
 
     let args_snapshot = args.clone();
     let tool = env.registry.get(&call.name);
-    let mut output = match tool {
+    let (mut output, mut pre_exec_commit) = match tool {
         Some(tool) => {
             let ctx = ToolContext {
                 turn_id: turn_id.to_string(),
                 call_id: call.id.clone(),
                 cancel: cancel.clone(),
             };
-            tool.execute(args, &ctx).await
+            if speculative {
+                tool.execute_speculative(args, &ctx).await
+            } else {
+                (tool.execute(args, &ctx).await, None)
+            }
         }
-        None => ToolOutput::error(format!("Unknown tool `{}`", call.name)),
+        None => (ToolOutput::error(format!("Unknown tool `{}`", call.name)), None),
     };
+    if output.is_error {
+        pre_exec_commit = None;
+    }
 
     let after = env
         .hooks
@@ -169,15 +189,26 @@ pub(crate) async fn execute_single_tool(
             }
             if let Some(is_error) = updated.get("is_error").and_then(Value::as_bool) {
                 output.is_error = is_error;
+                if output.is_error {
+                    pre_exec_commit = None;
+                }
             }
         }
         HookDecision::Deny(reason) => {
+            pre_exec_commit = None;
             output = ToolOutput::error(format!("Tool output rejected by hook: {reason}"));
         }
         HookDecision::ShortCircuit(text) => return SingleToolOutcome::ShortCircuit(text),
     }
 
-    complete_tool_call(env.output_preview_chars, call.id, call.name, output, events)
+    complete_tool_call(
+        env.output_preview_chars,
+        call.id,
+        call.name,
+        output,
+        pre_exec_commit,
+        events,
+    )
 }
 
 /// Raw buffered tool call accumulated from SSE events before argument finalization.
@@ -296,7 +327,7 @@ impl StreamingToolExecutor {
         let name = call.name.clone();
 
         let handle = tokio::spawn(async move {
-            execute_single_tool(&env, &turn_id, call, events.as_ref(), &cancel).await
+            execute_single_tool(&env, &turn_id, call, events.as_ref(), &cancel, true).await
         });
 
         self.spawned.insert(
@@ -323,6 +354,7 @@ impl StreamingToolExecutor {
                 call_id: task.call_id,
                 name: task.name,
                 output: ToolOutput::error(format!("streaming tool task failed: {join_err}")),
+                pre_exec_commit: None,
             }),
         }
     }

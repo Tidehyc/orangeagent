@@ -26,4 +26,4 @@ pub use outcome::TurnOutcome;
 pub use recovery::{RecoveryConfig, RecoveryState, TransientDecision, parse_tool_arguments};
 pub use span_recall::{RecalledSpan, RecalledSpanEntry, SpanRecallSink};
 pub use streaming_executor::StreamingToolExecutor;
-pub use tool::{ConcurrencyMode, Tool, ToolContext, ToolOutput, ToolRegistry};
+pub use tool::{ConcurrencyMode, PreExecCommit, Tool, ToolContext, ToolOutput, ToolRegistry};

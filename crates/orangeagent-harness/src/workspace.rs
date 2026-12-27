@@ -9,6 +9,18 @@ struct ReadTrackerState {
     ranges: HashMap<(PathBuf, usize, usize), u64>,
 }
 
+/// Staged read-range digest returned by [`ReadFileTracker::stage_read_range`].
+///
+/// Committed only via [`ReadFileTracker::commit_read_range`] once a speculative read
+/// result is accepted into the conversation transcript.
+#[derive(Debug, Clone)]
+pub struct PendingReadRange {
+    canonical_path: PathBuf,
+    offset: usize,
+    limit: usize,
+    digest: u64,
+}
+
 /// Shared tracker of files read during the current session.
 ///
 /// Records a deterministic 64-bit FNV-1a content digest for every file read via `read`,
@@ -48,13 +60,40 @@ impl ReadFileTracker {
         limit: usize,
         content: &[u8],
     ) {
-        let digest = fnv1a_64(content);
+        let pending = self.stage_read_range(canonical_path, offset, limit, content);
+        self.commit_read_range(pending);
+    }
+
+    /// Stage a `(path, offset, limit)` read digest without mutating tracker state.
+    #[must_use]
+    pub fn stage_read_range(
+        &self,
+        canonical_path: PathBuf,
+        offset: usize,
+        limit: usize,
+        content: &[u8],
+    ) -> PendingReadRange {
+        PendingReadRange {
+            canonical_path,
+            offset,
+            limit,
+            digest: fnv1a_64(content),
+        }
+    }
+
+    /// Commit a previously staged [`PendingReadRange`] into `hashes` and `ranges`.
+    pub fn commit_read_range(&self, pending: PendingReadRange) {
         let mut guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.hashes.insert(canonical_path.clone(), digest);
-        guard.ranges.insert((canonical_path, offset, limit), digest);
+        guard
+            .hashes
+            .insert(pending.canonical_path.clone(), pending.digest);
+        guard.ranges.insert(
+            (pending.canonical_path, pending.offset, pending.limit),
+            pending.digest,
+        );
     }
 
     /// Return `true` iff `canonical_path` was previously read at `(offset, limit)`

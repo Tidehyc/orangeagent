@@ -1230,9 +1230,11 @@ pub(crate) fn persist_turn_with_compaction(
                 let (had_prior, uncompacted_ids) = store
                     .active_message_entry_ids_since_last_compaction(None)
                     .map_err(|err| format!("failed to inspect active entry IDs: {err}"))?;
+                let ptl_dropped = record.ptl_boundary.map_or(0, |b| b.dropped_messages);
                 let compacted_raw = record
                     .compacted_message_count
-                    .saturating_sub(usize::from(had_prior));
+                    .saturating_sub(usize::from(had_prior))
+                    .saturating_add(ptl_dropped);
                 let covered_count = compacted_raw.min(uncompacted_ids.len());
                 if covered_count > 0 {
                     latest.covered_from_entry_id = Some(uncompacted_ids[0].clone());
@@ -3217,5 +3219,190 @@ mod tests {
         assert_eq!(reloaded2.len(), 7);
         assert_eq!(reloaded2[5].text_content(), "Pinned new q");
         assert_eq!(reloaded2[6].text_content(), "Pinned new a");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn audit3_full_then_l2_ptl_backfills_full_evicted_span_bounds_for_expand_span() {
+        use orangeagent_context::{
+            CompactionConfig, CompactionOutcome, DeterministicFallbackSummarizer,
+            compact_if_needed, truncate_head_for_ptl_retry_with_boundary,
+        };
+        use orangeagent_core::{Tool, ToolContext};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("audit3_m11.jsonl");
+        let mut store =
+            JsonlSessionStore::create(&path, "sess-m11", dir.path().display().to_string(), None)
+                .expect("create");
+
+        // Case 1: had_prior == false (6 pre-turn messages, Full compacts 4, L2 drops 2).
+        let pre = vec![
+            Message::user("U1 early constraint"),
+            Message::assistant_text("A1 reply"),
+            Message::user("U2 middle work"),
+            Message::assistant_text("A2 reply"),
+            Message::user("U3 tail kept by full"),
+            Message::assistant_text("A3 reply kept by full"),
+        ];
+        for m in &pre {
+            store
+                .append_message(m.clone(), None, None, None)
+                .expect("append pre");
+        }
+        let mut turn1_msgs = pre.clone();
+        turn1_msgs.push(Message::user("U4 new turn prompt"));
+
+        let CompactionOutcome::Compacted {
+            messages: compacted1,
+            record: mut record1,
+        } = compact_if_needed(
+            &turn1_msgs,
+            0,
+            None,
+            true,
+            &CompactionConfig {
+                context_window: 100_000,
+                watermark_ratio: 0.75,
+                protected_tail_ratio: 0.25,
+                min_protected_groups: 3,
+            },
+            &DeterministicFallbackSummarizer,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("compact1")
+        else {
+            panic!("expected compacted1");
+        };
+        assert_eq!(record1.compacted_message_count, 4);
+
+        let trunc1 = truncate_head_for_ptl_retry_with_boundary(&compacted1, 2, None, true)
+            .expect("L2 drop U3/A3");
+        assert!(trunc1.boundary.dropped_messages >= 1);
+        let expected_span1 = record1.compacted_message_count + trunc1.boundary.dropped_messages;
+        record1.ptl_boundary = Some(trunc1.boundary);
+
+        let mut final1 = trunc1.messages;
+        final1.push(Message::assistant_text("A4 new turn reply"));
+
+        persist_turn_with_compaction(
+            &mut store,
+            &final1,
+            pre.len(),
+            Some(&record1),
+            "gpt-4o",
+            TokenUsage::default(),
+            None,
+            None,
+        )
+        .expect("persist turn1");
+
+        let span1 = store
+            .recall_span("span-1", 50)
+            .expect("recall span-1")
+            .expect("span-1 present");
+        assert_eq!(
+            span1.total_entries, expected_span1,
+            "span-1 must cover all {expected_span1} evicted pre-turn entries (Full {} + L2 {}), got {}",
+            record1.compacted_message_count,
+            trunc1.boundary.dropped_messages,
+            span1.total_entries
+        );
+        let expand = ExpandSpanTool::new(Arc::new(JsonlSpanRecallSink::new(&path)));
+        let expand_out = expand
+            .execute(
+                serde_json::json!({ "span_id": "span-1" }),
+                &ToolContext {
+                    turn_id: "t".into(),
+                    call_id: "c".into(),
+                    cancel: CancellationToken::new(),
+                },
+            )
+            .await;
+        assert!(!expand_out.is_error);
+        assert!(expand_out.content.contains("U1 early constraint"));
+        assert!(expand_out.content.contains("U3 tail kept by full"));
+
+        let branch1 = store.branch_messages(None).expect("branch1");
+        assert_eq!(branch1.len(), 3, "expected [Summary, U4, A4]");
+
+        // Case 2: had_prior == true (append 6 more messages, Full span-2 compacts 4 + L2 drops 2).
+        let extra = vec![
+            Message::user("U5 post-span1"),
+            Message::assistant_text("A5 reply"),
+            Message::user("U6 post-span1"),
+            Message::assistant_text("A6 reply"),
+            Message::user("U7 tail kept by full2"),
+            Message::assistant_text("A7 reply kept by full2"),
+        ];
+        let mut turn2_msgs = branch1;
+        for m in &extra {
+            store
+                .append_message(m.clone(), None, None, None)
+                .expect("append extra");
+            turn2_msgs.push(m.clone());
+        }
+        let turn2_initial = turn2_msgs.len();
+        turn2_msgs.push(Message::user("U8 turn2 new"));
+
+        let CompactionOutcome::Compacted {
+            messages: compacted2,
+            record: mut record2,
+        } = compact_if_needed(
+            &turn2_msgs,
+            0,
+            None,
+            true,
+            &CompactionConfig {
+                context_window: 100_000,
+                watermark_ratio: 0.75,
+                protected_tail_ratio: 0.25,
+                min_protected_groups: 3,
+            },
+            &DeterministicFallbackSummarizer,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("compact2")
+        else {
+            panic!("expected compacted2");
+        };
+        let trunc2 = truncate_head_for_ptl_retry_with_boundary(&compacted2, 2, None, true)
+            .expect("L2 drop in turn2");
+        record2.ptl_boundary = Some(trunc2.boundary);
+
+        let mut final2 = trunc2.messages;
+        final2.push(Message::assistant_text("A8 turn2 reply"));
+
+        persist_turn_with_compaction(
+            &mut store,
+            &final2,
+            turn2_initial,
+            Some(&record2),
+            "gpt-4o",
+            TokenUsage::default(),
+            None,
+            None,
+        )
+        .expect("persist turn2");
+
+        let span1_after = store
+            .recall_span("span-1", 50)
+            .expect("recall span-1 after")
+            .expect("span-1 still present");
+        assert_eq!(span1_after.covered_from_entry_id, span1.covered_from_entry_id);
+        assert_eq!(span1_after.covered_to_entry_id, span1.covered_to_entry_id);
+
+        let span2 = store
+            .recall_span("span-2", 50)
+            .expect("recall span-2")
+            .expect("span-2 present");
+        let expected_span2_total = extra.len() + 2; // U4, A4 + 6 extra
+        assert_eq!(
+            span2.total_entries, expected_span2_total,
+            "span-2 must cover all post-span-1 uncompacted entries without gap/overlap (got {}, expected {})",
+            span2.total_entries, expected_span2_total
+        );
     }
 }

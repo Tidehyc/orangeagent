@@ -13,8 +13,8 @@ use orangeagent_ai::{
 };
 use orangeagent_context::{
     CompactionConfig, CompactionKind, CompactionRecord, CompactionSummarizer, CompactionSummary,
-    ContextAssembler, ContextError, DEFAULT_OUTPUT_RESERVE_TOKENS, PrefixCheck, SpillConfig,
-    StickyConstraintLedger, SummarizeOptions, TurnToolOutputItem, dehydrate_tail_group_for_ptl,
+    ContextAssembler, ContextError, DEFAULT_OUTPUT_RESERVE_TOKENS, PrefixCheck,
+    PtlTruncationBoundary, SpillConfig, StickyConstraintLedger, SummarizeOptions, TurnToolOutputItem, dehydrate_tail_group_for_ptl,
     estimate_messages_tokens, estimate_system_tokens, estimate_tools_tokens,
     is_compaction_summary_message, parse_compaction_prefix,
     truncate_head_for_ptl_retry_with_boundary,
@@ -465,13 +465,51 @@ impl ContextGovernance {
         };
 
         let chosen = match (prev.kind, record.kind) {
-            // Never downgrade a Full compaction record to Micro or PtlTruncate.
-            (CompactionKind::Full, CompactionKind::Micro | CompactionKind::PtlTruncate)
-            // Never lose an L2 PTL persistence boundary due to a later Micro-compact.
-            | (CompactionKind::PtlTruncate, CompactionKind::Micro) => {
+            // Preserve Full compaction record while accumulating L2 PTL truncation boundary
+            // so persistence can backfill the full evicted pre-turn range for `expand_span`.
+            (CompactionKind::Full, CompactionKind::PtlTruncate) => {
+                let mut combined_boundary = prev.ptl_boundary.unwrap_or_default();
+                if let Some(next_boundary) = record.ptl_boundary {
+                    combined_boundary.accumulate(next_boundary);
+                } else {
+                    combined_boundary.dropped_messages = combined_boundary
+                        .dropped_messages
+                        .saturating_add(record.compacted_message_count);
+                }
+                prev.ptl_boundary = Some(combined_boundary);
+                prev.kept_message_count = record
+                    .kept_message_count
+                    .saturating_sub(record.ptl_boundary.map_or(0, |b| b.pinned_head));
                 prev.tokens_after = record.tokens_after;
                 prev.sticky_ledger = merged_ledger;
                 prev
+            }
+            // Never downgrade a Full compaction record to Micro, or lose an L2 PTL boundary
+            // due to a later Micro-compact.
+            (CompactionKind::Full | CompactionKind::PtlTruncate, CompactionKind::Micro) => {
+                prev.tokens_after = record.tokens_after;
+                prev.sticky_ledger = merged_ledger;
+                prev
+            }
+            // Carry forward net extra messages dropped by an earlier L2 PTL truncation into Full.
+            (CompactionKind::PtlTruncate, CompactionKind::Full) => {
+                let prev_boundary = prev.ptl_boundary.unwrap_or(PtlTruncationBoundary {
+                    dropped_messages: prev.compacted_message_count,
+                    pinned_head: 0,
+                    synthetic_head: 0,
+                });
+                let net_extra = prev_boundary
+                    .dropped_messages
+                    .saturating_sub(prev_boundary.synthetic_head);
+                if net_extra > 0 {
+                    record.ptl_boundary = Some(PtlTruncationBoundary {
+                        dropped_messages: net_extra,
+                        pinned_head: prev_boundary.pinned_head,
+                        synthetic_head: 0,
+                    });
+                }
+                record.sticky_ledger = merged_ledger;
+                record
             }
             // Accumulate consecutive L2 PTL head truncations so persistence start_idx stays exact.
             (CompactionKind::PtlTruncate, CompactionKind::PtlTruncate) => {
@@ -2107,7 +2145,11 @@ impl AgentLoop {
                 call_id,
                 name,
                 output,
+                pre_exec_commit,
             } => {
+                if let Some(commit) = pre_exec_commit {
+                    commit();
+                }
                 tool_outcomes.push((name.clone(), output.is_error));
                 let content = match &self.context_governance {
                     Some(gov) => {
@@ -2130,7 +2172,7 @@ impl AgentLoop {
         events: Option<&EventSink>,
         cancel: &CancellationToken,
     ) -> SingleToolOutcome {
-        execute_single_tool(&self.tool_exec_env(), turn_id, call, events, cancel).await
+        execute_single_tool(&self.tool_exec_env(), turn_id, call, events, cancel, false).await
     }
 
     /// Dispatch `AfterTurn` (`Stop`) hook on completion; returns `true` if the hook
@@ -7342,5 +7384,109 @@ mod tests {
             accumulated.ptl_boundary.expect("boundary").dropped_messages,
             boundary.dropped_messages * 2
         );
+    }
+
+    #[test]
+    fn audit3_record_last_compaction_full_then_ptl_accumulates_boundary() {
+        use orangeagent_context::{CompactionSummary, PtlTruncationBoundary};
+        struct DummySummarizer;
+        #[async_trait]
+        impl CompactionSummarizer for DummySummarizer {
+            async fn summarize(
+                &self,
+                _prefix_messages: &[Message],
+                _cancel: CancellationToken,
+            ) -> Result<CompactionSummary, ContextError> {
+                Err(ContextError::Summarizer("unused".into()))
+            }
+        }
+        let gov = ContextGovernance::new(
+            CompactionConfig::default(),
+            SpillConfig::default(),
+            Arc::new(DummySummarizer),
+            None,
+        );
+        let make_full = |compacted_count: usize| CompactionRecord {
+            kind: CompactionKind::Full,
+            summary: CompactionSummary {
+                goal: "full summary".into(),
+                ..Default::default()
+            },
+            compacted_message_count: compacted_count,
+            kept_message_count: 3,
+            tokens_before: 10_000,
+            tokens_after: 4_000,
+            sticky_ledger: None,
+            ptl_boundary: None,
+        };
+        let make_ptl = |dropped: usize, pinned: usize, synthetic: usize| CompactionRecord {
+            kind: CompactionKind::PtlTruncate,
+            summary: CompactionSummary::default(),
+            compacted_message_count: dropped,
+            kept_message_count: 1 + pinned,
+            tokens_before: 4_000,
+            tokens_after: 2_000,
+            sticky_ledger: None,
+            ptl_boundary: Some(PtlTruncationBoundary {
+                dropped_messages: dropped,
+                pinned_head: pinned,
+                synthetic_head: synthetic,
+            }),
+        };
+        let make_micro = || CompactionRecord {
+            kind: CompactionKind::Micro,
+            summary: CompactionSummary::default(),
+            compacted_message_count: 1,
+            kept_message_count: 2,
+            tokens_before: 2_000,
+            tokens_after: 1_500,
+            sticky_ledger: None,
+            ptl_boundary: None,
+        };
+
+        // Full -> PtlTruncate(2, pinned=1)
+        gov.record_last_compaction(make_full(4));
+        gov.record_last_compaction(make_ptl(2, 1, 0));
+        let r1 = gov.take_last_compaction().expect("r1");
+        assert_eq!(r1.kind, CompactionKind::Full);
+        assert_eq!(r1.compacted_message_count, 4);
+        assert_eq!(
+            r1.ptl_boundary,
+            Some(PtlTruncationBoundary {
+                dropped_messages: 2,
+                pinned_head: 1,
+                synthetic_head: 0,
+            })
+        );
+
+        // Full -> PtlTruncate(2) -> PtlTruncate(3)
+        gov.record_last_compaction(make_full(4));
+        gov.record_last_compaction(make_ptl(2, 1, 0));
+        gov.record_last_compaction(make_ptl(3, 1, 0));
+        let r2 = gov.take_last_compaction().expect("r2");
+        assert_eq!(r2.kind, CompactionKind::Full);
+        assert_eq!(r2.ptl_boundary.expect("b2").dropped_messages, 5);
+
+        // Full -> PtlTruncate(2) -> Micro preserves ptl_boundary
+        gov.record_last_compaction(make_full(4));
+        gov.record_last_compaction(make_ptl(2, 1, 0));
+        gov.record_last_compaction(make_micro());
+        let r3 = gov.take_last_compaction().expect("r3");
+        assert_eq!(r3.kind, CompactionKind::Full);
+        assert_eq!(r3.ptl_boundary.expect("b3").dropped_messages, 2);
+
+        // PtlTruncate(2, synthetic=0) -> Full(2)
+        gov.record_last_compaction(make_ptl(2, 0, 0));
+        gov.record_last_compaction(make_full(2));
+        let r4 = gov.take_last_compaction().expect("r4");
+        assert_eq!(r4.kind, CompactionKind::Full);
+        assert_eq!(r4.ptl_boundary.expect("b4").dropped_messages, 2);
+
+        // PtlTruncate(2, synthetic=1) -> Full(3) => net extra = 1
+        gov.record_last_compaction(make_ptl(2, 0, 1));
+        gov.record_last_compaction(make_full(3));
+        let r5 = gov.take_last_compaction().expect("r5");
+        assert_eq!(r5.kind, CompactionKind::Full);
+        assert_eq!(r5.ptl_boundary.expect("b5").dropped_messages, 1);
     }
 }

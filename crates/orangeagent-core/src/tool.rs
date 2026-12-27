@@ -50,6 +50,12 @@ impl ToolOutput {
     }
 }
 
+/// Deferred state-commit callback returned by [`Tool::execute_speculative`].
+///
+/// Invoked by the loop only if a pre-executed tool result is actually accepted into
+/// the turn transcript; dropped without side effects if the stream fails, retries, or aborts.
+pub type PreExecCommit = Box<dyn FnOnce() + Send + 'static>;
+
 /// Executable tool contract consumed by the ReAct loop.
 #[async_trait]
 pub trait Tool: Send + Sync {
@@ -86,6 +92,20 @@ pub trait Tool: Send + Sync {
 
     /// Execute the tool with parsed JSON arguments.
     async fn execute(&self, args: Value, ctx: &ToolContext) -> ToolOutput;
+
+    /// Speculatively execute a concurrency-safe tool while the LLM stream is still active.
+    ///
+    /// Tools with side effects on session tracking state (such as `read` updating
+    /// `ReadFileTracker`) can return a deferred [`PreExecCommit`] closure instead of mutating
+    /// shared state immediately. The loop invokes the callback only once the call is committed
+    /// to the transcript, and drops it on stream error, retry, escalation, or cancellation.
+    async fn execute_speculative(
+        &self,
+        args: Value,
+        ctx: &ToolContext,
+    ) -> (ToolOutput, Option<PreExecCommit>) {
+        (self.execute(args, ctx).await, None)
+    }
 }
 
 /// Deterministic registry of available [`Tool`] implementations.
