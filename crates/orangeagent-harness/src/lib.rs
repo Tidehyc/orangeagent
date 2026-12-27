@@ -1,5 +1,6 @@
 //! `orangeagent-harness` — Concrete coding tools (`read`, `grep`, `glob`, `write`, `edit`, `bash`,
-//! and later `subagent`, `ask_user`) bound to a sandboxed workspace root.
+//! `bash_task`, `todo_write`, `subagent`, `ask_user`, `compact`, `expand_span`, `enter_worktree`,
+//! `exit_worktree`) bound to a sandboxed workspace root.
 
 pub mod hooks;
 pub mod instructions;
@@ -73,12 +74,12 @@ pub fn register_readonly_tools(registry: &mut ToolRegistry, workspace: Workspace
     registry.register(Arc::new(GlobTool::new(workspace)));
 }
 
-/// Register all 6 core coding tools (`read`, `grep`, `glob`, `write`, `edit`, `bash`) into `registry`.
+/// Register all 8 core coding tools (`read`, `grep`, `glob`, `write`, `edit`, `bash`, `bash_task`, `todo_write`) into `registry`.
 pub fn register_core_tools(registry: &mut ToolRegistry, workspace: WorkspaceContext) {
     register_core_tools_with_sandbox(registry, workspace, None);
 }
 
-/// Register all 6 core coding tools, optionally binding `bash` to an [`orangeagent_sandbox::OsSandbox`].
+/// Register all 8 core coding tools, optionally binding `bash` to an [`orangeagent_sandbox::OsSandbox`].
 pub fn register_core_tools_with_sandbox(
     registry: &mut ToolRegistry,
     workspace: WorkspaceContext,

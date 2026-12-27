@@ -72,7 +72,11 @@ impl Tool for EnterWorktreeTool {
     }
 }
 
-/// Session-level tool to exit the active git worktree, blocking on uncommitted changes unless `force = true`.
+/// Session-level tool to exit the active git worktree.
+///
+/// Blocks on uncommitted changes by default (`force = false`). Note: currently `force = true`
+/// forwards to [`WorktreeManager::exit_worktree`] (`keep_if_dirty = true`), which clears the
+/// session lease while preserving the dirty worktree directory on disk rather than deleting it.
 pub struct ExitWorktreeTool {
     manager: Arc<WorktreeManager>,
 }
