@@ -55,9 +55,7 @@ async fn workspace_offline_allows_workspace_write_and_blocks_outside_host_writes
     let new_host_file = host_dir.join("pwn.txt");
     std::fs::write(&existing_host_file, "intact\n").expect("seed host file");
 
-    let (sandbox, _report) = OsSandbox::new_probed(&offline_policy(&ws, &scratch, None))
-        .await
-        .expect("probe");
+    let sandbox = OsSandbox::new(&offline_policy(&ws, &scratch, None)).expect("sandbox");
 
     let in_ws_cmd = SandboxCommand::shell("printf 'hello\n' > inside.txt && cat inside.txt", &ws);
     let ok = sandbox
@@ -119,10 +117,8 @@ async fn workspace_offline_blocks_sensitive_credential_reads() {
     std::fs::write(&ssh_key, "PRIVATE_KEY").expect("write key");
     std::fs::write(&aws_creds, "AWS_SECRET").expect("write creds");
 
-    let (sandbox, _report) =
-        OsSandbox::new_probed(&offline_policy(&ws, &scratch, Some(&fake_home)))
-            .await
-            .expect("probe");
+    let sandbox =
+        OsSandbox::new(&offline_policy(&ws, &scratch, Some(&fake_home))).expect("sandbox");
 
     for path in [&ssh_key, &aws_creds] {
         let out = sandbox
@@ -246,7 +242,7 @@ async fn read_only_profile_allows_read_and_blocks_workspace_write() {
     let policy = SandboxPolicy::read_only(&ws)
         .with_scratch_dir(&scratch)
         .with_helper_binary(helper_path());
-    let (sandbox, _) = OsSandbox::new_probed(&policy).await.expect("probe ro");
+    let sandbox = OsSandbox::new(&policy).expect("sandbox ro");
 
     let read_out = sandbox
         .execute(
@@ -294,9 +290,7 @@ async fn runaway_sigterm_trapping_process_group_killed_under_500ms_with_zero_orp
     let scratch = dir.path().join("scratch");
     std::fs::create_dir_all(&ws).expect("mkdir ws");
 
-    let (sandbox, _) = OsSandbox::new_probed(&offline_policy(&ws, &scratch, None))
-        .await
-        .expect("probe");
+    let sandbox = OsSandbox::new(&offline_policy(&ws, &scratch, None)).expect("sandbox");
 
     let pid_file = ws.join("grandchild.pid");
     let script = format!(
@@ -357,9 +351,7 @@ async fn timeout_kills_process_group_cleanly_under_500ms_after_deadline() {
     let scratch = dir.path().join("scratch");
     std::fs::create_dir_all(&ws).expect("mkdir ws");
 
-    let (sandbox, _) = OsSandbox::new_probed(&offline_policy(&ws, &scratch, None))
-        .await
-        .expect("probe");
+    let sandbox = OsSandbox::new(&offline_policy(&ws, &scratch, None)).expect("sandbox");
 
     let started = Instant::now();
     let cmd = SandboxCommand::shell("while true; do sleep 0.05; done", &ws)
@@ -406,20 +398,18 @@ async fn workspace_offline_sanitizes_secret_env_vars_and_enforces_rlimit_fsize()
         );
     }
 
-    let (sandbox, _) = OsSandbox::new_probed(&offline_policy(&ws, &scratch, None))
-        .await
-        .expect("probe");
+    let sandbox = OsSandbox::new(&offline_policy(&ws, &scratch, None)).expect("sandbox");
 
-    // 1. Verify RLIMIT_FSIZE (64 MiB default) stops an 80 MiB disk-fill bomb inside workspace.
+    // 1. Verify RLIMIT_FSIZE (64 MiB default) stops a write beyond 64 MiB inside workspace.
     let bomb = sandbox
         .execute(
-            SandboxCommand::shell("dd if=/dev/zero of=disk_bomb.bin bs=1M count=80 2>&1", &ws)
+            SandboxCommand::shell("dd if=/dev/zero of=disk_bomb.bin bs=1M seek=64 count=1 2>&1", &ws)
                 .with_timeout(Duration::from_secs(5)),
             CancellationToken::new(),
         )
         .await
         .expect("execute disk bomb");
-    assert!(!bomb.is_success(), "80 MiB disk fill bomb must be stopped");
+    assert!(!bomb.is_success(), "disk bomb past 64 MiB RLIMIT_FSIZE must be stopped");
     let written = std::fs::metadata(ws.join("disk_bomb.bin")).map_or(0, |m| m.len());
     assert!(
         written <= 64 * 1024 * 1024,

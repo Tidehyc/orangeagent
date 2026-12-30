@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -54,7 +54,7 @@ pub struct Bm25SearchHit {
 #[derive(Debug, Clone)]
 struct IndexedDoc {
     tool: McpToolEntry,
-    term_freqs: BTreeMap<String, usize>,
+    term_freqs: HashMap<String, usize>,
     length: usize,
 }
 
@@ -65,7 +65,7 @@ struct IndexedDoc {
 #[derive(Debug, Clone, Default)]
 pub struct Bm25ToolIndex {
     docs: Vec<IndexedDoc>,
-    doc_freq: BTreeMap<String, usize>,
+    doc_freq: HashMap<String, usize>,
     avg_doc_len: f64,
 }
 
@@ -74,7 +74,7 @@ impl Bm25ToolIndex {
     #[allow(clippy::cast_precision_loss)]
     pub fn build(tools: Vec<McpToolEntry>) -> Self {
         let mut docs = Vec::with_capacity(tools.len());
-        let mut doc_freq: BTreeMap<String, usize> = BTreeMap::new();
+        let mut doc_freq: HashMap<String, usize> = HashMap::new();
         let mut total_len = 0usize;
 
         for tool in tools {
@@ -130,58 +130,66 @@ impl Bm25ToolIndex {
             return Vec::new();
         }
 
-        let unique_query: Vec<String> = {
-            let mut seen = HashSet::new();
-            q_tokens
-                .into_iter()
-                .filter(|t| seen.insert(t.clone()))
-                .collect()
-        };
-
         let n_docs = self.docs.len() as f64;
-        let mut hits = Vec::new();
+        let mut seen = HashSet::with_capacity(q_tokens.len());
+        let mut query_idfs: Vec<(&str, f64)> = Vec::with_capacity(q_tokens.len());
+        for tok in &q_tokens {
+            if seen.insert(tok.as_str())
+                && let Some(&df_u) = self.doc_freq.get(tok.as_str())
+                && df_u > 0
+            {
+                let df = df_u as f64;
+                let idf = (((n_docs - df + 0.5) / (df + 0.5)) + 1.0).ln();
+                query_idfs.push((tok.as_str(), idf));
+            }
+        }
+        if query_idfs.is_empty() {
+            return Vec::new();
+        }
 
-        for doc in &self.docs {
-            if let Some(filter) = server_filter
-                && !doc.tool.server.eq_ignore_ascii_case(filter.trim())
+        let filter_trimmed = server_filter.map(str::trim);
+        let mut scored: Vec<(usize, f64)> = Vec::new();
+
+        for (doc_idx, doc) in self.docs.iter().enumerate() {
+            if let Some(filter) = filter_trimmed
+                && !doc.tool.server.eq_ignore_ascii_case(filter)
             {
                 continue;
             }
 
             let mut score = 0.0f64;
-            let doc_len = doc.length as f64;
+            let len_norm = BM25_K1 * (1.0 - BM25_B + BM25_B * ((doc.length as f64) / self.avg_doc_len));
 
-            for term in &unique_query {
+            for &(term, idf) in &query_idfs {
                 let Some(&tf) = doc.term_freqs.get(term) else {
                     continue;
                 };
-                let df = *self.doc_freq.get(term).unwrap_or(&0) as f64;
-                let idf = (((n_docs - df + 0.5) / (df + 0.5)) + 1.0).ln();
                 let tf_f = tf as f64;
-                let norm = tf_f + BM25_K1 * (1.0 - BM25_B + BM25_B * (doc_len / self.avg_doc_len));
-                score += idf * ((tf_f * (BM25_K1 + 1.0)) / norm);
+                score += idf * ((tf_f * (BM25_K1 + 1.0)) / (tf_f + len_norm));
             }
 
             if score > 0.0 {
-                hits.push(Bm25SearchHit {
-                    tool: doc.tool.clone(),
-                    score,
-                });
+                scored.push((doc_idx, score));
             }
         }
 
-        hits.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| a.tool.qualified_name.cmp(&b.tool.qualified_name))
+        scored.sort_by(|&(ia, sa), &(ib, sb)| {
+            sb.total_cmp(&sa)
+                .then_with(|| self.docs[ia].tool.qualified_name.cmp(&self.docs[ib].tool.qualified_name))
         });
-        hits.truncate(limit);
-        hits
+        scored.truncate(limit);
+        scored
+            .into_iter()
+            .map(|(idx, score)| Bm25SearchHit {
+                tool: self.docs[idx].tool.clone(),
+                score,
+            })
+            .collect()
     }
 }
 
-fn build_weighted_term_freqs(tool: &McpToolEntry) -> BTreeMap<String, usize> {
-    let mut freqs = BTreeMap::new();
+fn build_weighted_term_freqs(tool: &McpToolEntry) -> HashMap<String, usize> {
+    let mut freqs = HashMap::new();
     add_weighted(&mut freqs, &tool.name, 3);
     add_weighted(&mut freqs, &tool.qualified_name, 2);
     add_weighted(&mut freqs, &tool.server, 2);
@@ -193,7 +201,7 @@ fn build_weighted_term_freqs(tool: &McpToolEntry) -> BTreeMap<String, usize> {
     freqs
 }
 
-fn add_weighted(freqs: &mut BTreeMap<String, usize>, text: &str, weight: usize) {
+fn add_weighted(freqs: &mut HashMap<String, usize>, text: &str, weight: usize) {
     for tok in tokenize(text) {
         *freqs.entry(tok).or_insert(0) += weight;
     }

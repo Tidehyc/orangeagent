@@ -1,3 +1,5 @@
+use std::io::Write;
+
 use orangeagent_ai::{ContentBlock, Message, ToolDefinition, strip_system_prompt_boundary};
 
 const MESSAGE_FRAMING_TOKENS: u64 = 4;
@@ -26,6 +28,127 @@ fn is_cjk_char(ch: char) -> bool {
     )
 }
 
+fn char_token_weight(ch: char) -> u64 {
+    if ch.is_ascii() {
+        4
+    } else if is_cjk_char(ch) {
+        18
+    } else {
+        match ch.len_utf8() {
+            4 => 24,
+            3 => 15,
+            _ => 9,
+        }
+    }
+}
+
+fn utf8_char_len(first_byte: u8) -> usize {
+    if first_byte < 0x80 {
+        1
+    } else if first_byte & 0xE0 == 0xC0 {
+        2
+    } else if first_byte & 0xF0 == 0xE0 {
+        3
+    } else if first_byte & 0xF8 == 0xF0 {
+        4
+    } else {
+        1
+    }
+}
+
+#[derive(Default)]
+struct TokenCountWriter {
+    units: u64,
+    non_empty: bool,
+    pending: [u8; 4],
+    pending_len: usize,
+}
+
+impl TokenCountWriter {
+    fn feed_str(&mut self, text: &str) {
+        for ch in text.chars() {
+            self.units = self.units.saturating_add(char_token_weight(ch));
+        }
+    }
+
+    fn finish(self) -> u64 {
+        if self.non_empty {
+            self.units.div_ceil(12).max(1)
+        } else {
+            0
+        }
+    }
+}
+
+impl Write for TokenCountWriter {
+    fn write(&mut self, mut buf: &[u8]) -> std::io::Result<usize> {
+        let total = buf.len();
+        if total == 0 {
+            return Ok(0);
+        }
+        self.non_empty = true;
+        if self.pending_len == 0 && buf.is_ascii() {
+            let len_u64 = u64::try_from(total).unwrap_or(u64::MAX);
+            self.units = self.units.saturating_add(len_u64.saturating_mul(4));
+            return Ok(total);
+        }
+
+        while !buf.is_empty() {
+            if self.pending_len == 0 {
+                if let Some(non_ascii) = buf.iter().position(|b| !b.is_ascii()) {
+                    if non_ascii > 0 {
+                        let len_u64 = u64::try_from(non_ascii).unwrap_or(u64::MAX);
+                        self.units = self.units.saturating_add(len_u64.saturating_mul(4));
+                        buf = &buf[non_ascii..];
+                    }
+                    let need = utf8_char_len(buf[0]);
+                    if buf.len() >= need {
+                        if let Ok(s) = std::str::from_utf8(&buf[..need]) {
+                            self.feed_str(s);
+                        }
+                        buf = &buf[need..];
+                    } else {
+                        self.pending[..buf.len()].copy_from_slice(buf);
+                        self.pending_len = buf.len();
+                        break;
+                    }
+                } else {
+                    let len_u64 = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+                    self.units = self.units.saturating_add(len_u64.saturating_mul(4));
+                    break;
+                }
+            } else {
+                let need = utf8_char_len(self.pending[0]);
+                let take = (need - self.pending_len).min(buf.len());
+                self.pending[self.pending_len..self.pending_len + take]
+                    .copy_from_slice(&buf[..take]);
+                self.pending_len += take;
+                buf = &buf[take..];
+                if self.pending_len == need {
+                    let tmp = self.pending;
+                    if let Ok(s) = std::str::from_utf8(&tmp[..need]) {
+                        self.feed_str(s);
+                    }
+                    self.pending_len = 0;
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn estimate_json_value_tokens(value: &serde_json::Value) -> u64 {
+    let mut writer = TokenCountWriter::default();
+    if serde_json::to_writer(&mut writer, value).is_err() {
+        return 0;
+    }
+    writer.finish()
+}
+
 /// Deterministic CJK-aware token count heuristic for pre-flight budgeting
 /// and protected-tail sizing.
 ///
@@ -40,20 +163,13 @@ pub fn estimate_text_tokens(text: &str) -> u64 {
     if text.is_empty() {
         return 0;
     }
+    if text.is_ascii() {
+        let len_u64 = u64::try_from(text.len()).unwrap_or(u64::MAX);
+        return len_u64.div_ceil(3).max(1);
+    }
     let mut units: u64 = 0;
     for ch in text.chars() {
-        let weight = if ch.is_ascii() {
-            4
-        } else if is_cjk_char(ch) {
-            18
-        } else {
-            match ch.len_utf8() {
-                4 => 24,
-                3 => 15,
-                _ => 9,
-            }
-        };
-        units = units.saturating_add(weight);
+        units = units.saturating_add(char_token_weight(ch));
     }
     units.div_ceil(12).max(1)
 }
@@ -66,10 +182,7 @@ pub fn estimate_block_tokens(block: &ContentBlock) -> u64 {
         }
         ContentBlock::ToolCall {
             name, arguments, ..
-        } => {
-            let args_str = serde_json::to_string(arguments).unwrap_or_default();
-            estimate_text_tokens(name) + estimate_text_tokens(&args_str) + 8
-        }
+        } => estimate_text_tokens(name) + estimate_json_value_tokens(arguments) + 8,
         ContentBlock::ToolResult { content, .. } => estimate_text_tokens(content) + 6,
     }
 }
@@ -90,10 +203,9 @@ pub fn estimate_tools_tokens(tools: &[ToolDefinition]) -> u64 {
     tools
         .iter()
         .map(|tool| {
-            let schema_str = serde_json::to_string(&tool.parameters).unwrap_or_default();
             estimate_text_tokens(&tool.name)
                 + estimate_text_tokens(&tool.description)
-                + estimate_text_tokens(&schema_str)
+                + estimate_json_value_tokens(&tool.parameters)
                 + 12
         })
         .sum()
@@ -204,5 +316,26 @@ mod tests {
         let est_ab = estimate_text_tokens(&format!("{a}{b}"));
         assert!(est_a <= est_ab);
         assert_eq!(est_ab, estimate_text_tokens(&format!("{a}{b}")));
+    }
+
+    #[test]
+    fn streaming_json_token_writer_matches_to_string_exactly() {
+        let samples = [
+            json!({}),
+            json!({ "path": "src/lib.rs", "offset": 1, "limit": 200 }),
+            json!({ "text": "你好世界 café 🚀🎉 é", "nested": [1, "中文", "Ω", "a"] }),
+        ];
+        for sample in &samples {
+            let s = serde_json::to_string(sample).unwrap();
+            assert_eq!(estimate_json_value_tokens(sample), estimate_text_tokens(&s));
+        }
+
+        // Verify split UTF-8 bytes across tiny write() boundaries.
+        let raw = "你好🚀caféΩ";
+        let mut writer = TokenCountWriter::default();
+        for b in raw.as_bytes() {
+            writer.write_all(&[*b]).unwrap();
+        }
+        assert_eq!(writer.finish(), estimate_text_tokens(raw));
     }
 }

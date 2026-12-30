@@ -249,6 +249,45 @@ impl MemoryDirStore {
         Ok(path)
     }
 
+    /// Batch-write multiple memory entries and rebuild `MEMORY.md` once at the end.
+    pub fn upsert_entries(&self, entries: &[MemoryEntry]) -> Result<usize, String> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        fs::create_dir_all(&self.dir).map_err(|err| {
+            format!(
+                "failed to create memory dir `{}`: {err}",
+                self.dir.display()
+            )
+        })?;
+        // Per-entry fault tolerance (matching the old per-entry upsert_entry loop):
+        // one failed write skips that entry instead of aborting the batch,
+        // and the index is rebuilt whenever anything was written so files
+        // already on disk never end up missing from MEMORY.md.
+        let mut written = 0usize;
+        let mut first_err: Option<String> = None;
+        for entry in entries {
+            let slug = sanitize_slug(&entry.slug);
+            let mut normalized = entry.clone();
+            normalized.slug = slug;
+            let path = self.dir.join(format!("{}.md", normalized.slug));
+            match atomic_write(&path, render_memory_file(&normalized).as_bytes()) {
+                Ok(()) => written += 1,
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if written > 0 {
+            self.rebuild_index()?;
+            Ok(written)
+        } else {
+            Err(first_err.unwrap_or_else(|| "no memory entries written".to_string()))
+        }
+    }
+
     /// Load and parse all structured memory notes (excluding `MEMORY.md` and hidden files).
     pub fn load_entries(&self) -> Result<Vec<MemoryEntry>, String> {
         if !self.dir.exists() {
@@ -1089,13 +1128,7 @@ impl PostTurnMemoryExtractor {
         Some(tokio::spawn(async move {
             let _guard = InFlightResetGuard(flag);
             let candidates = extract_candidates_from_messages(&messages, now_secs);
-            let mut written = 0usize;
-            for entry in candidates {
-                if store.upsert_entry(&entry).is_ok() {
-                    written += 1;
-                }
-            }
-            written
+            store.upsert_entries(&candidates).unwrap_or(0)
         }))
     }
 }
@@ -1231,18 +1264,17 @@ mod tests {
         let store = MemoryDirStore::for_workspace(dir.path());
 
         // Exceed 200 lines
-        for i in 0..220 {
-            store
-                .upsert_entry(&MemoryEntry {
-                    slug: format!("note-{i:03}"),
-                    category: MemoryCategory::Project,
-                    title: format!("Note {i}"),
-                    description: format!("Short desc {i}"),
-                    body: "body".into(),
-                    updated_at_secs: 100,
-                })
-                .expect("upsert");
-        }
+        let entries: Vec<MemoryEntry> = (0..220)
+            .map(|i| MemoryEntry {
+                slug: format!("note-{i:03}"),
+                category: MemoryCategory::Project,
+                title: format!("Note {i}"),
+                description: format!("Short desc {i}"),
+                body: "body".into(),
+                updated_at_secs: 100,
+            })
+            .collect();
+        store.upsert_entries(&entries).expect("batch upsert");
         let idx = store.load_index().expect("index");
         assert!(idx.lines().count() <= MAX_MEMORY_INDEX_LINES);
         assert!(idx.contains("[MEMORY.md truncated]"));
@@ -1257,6 +1289,29 @@ mod tests {
             truncate_memory_index(&big_doc, MAX_MEMORY_INDEX_LINES, MAX_MEMORY_INDEX_BYTES);
         assert!(capped.len() <= MAX_MEMORY_INDEX_BYTES);
         assert!(capped.contains("[MEMORY.md truncated]"));
+    }
+
+    #[test]
+    fn upsert_entries_skips_failed_entry_and_still_rebuilds_index() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = MemoryDirStore::for_workspace(dir.path());
+        // Block one slug with a directory so its atomic_write fails.
+        std::fs::create_dir_all(store.dir().join("blocked.md")).expect("block slug");
+        let mk = |slug: &str| MemoryEntry {
+            slug: slug.into(),
+            category: MemoryCategory::Project,
+            title: format!("Title {slug}"),
+            description: "desc".into(),
+            body: "body".into(),
+            updated_at_secs: 100,
+        };
+        let written = store
+            .upsert_entries(&[mk("first"), mk("blocked"), mk("third")])
+            .expect("partial batch still succeeds");
+        assert_eq!(written, 2);
+        let idx = store.load_index().expect("index rebuilt");
+        assert!(idx.contains("first.md"), "index missing first: {idx}");
+        assert!(idx.contains("third.md"), "index missing third: {idx}");
     }
 
     #[test]

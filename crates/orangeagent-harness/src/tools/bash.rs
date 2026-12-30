@@ -1893,14 +1893,13 @@ mod tests {
     async fn bash_kills_entire_process_group_on_timeout_without_orphans() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ws = WorkspaceContext::new(dir.path()).expect("ws");
-        let tool = BashTool::new(ws);
+        let tool = BashTool::new(ws).with_default_timeout(Duration::from_millis(300));
 
         let start = Instant::now();
         let out = tool
             .execute(
                 json!({
-                    "command": "(trap '' TERM; sleep 30) & echo $! > grandchild.pid; wait",
-                    "timeout_secs": 1
+                    "command": "(trap '' TERM; sleep 30) & echo $! > grandchild.pid; wait"
                 }),
                 &dummy_ctx(),
             )
@@ -1919,8 +1918,12 @@ mod tests {
             let pid_text = std::fs::read_to_string(dir.path().join("grandchild.pid"))
                 .expect("grandchild pid file should exist");
             let grandchild_pid: i32 = pid_text.trim().parse().expect("valid pid");
-            // Give the kernel a brief moment to finish terminating after SIGKILL.
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            for _ in 0..10 {
+                if !is_process_running(grandchild_pid) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             assert!(
                 !is_process_running(grandchild_pid),
                 "grandchild process {grandchild_pid} leaked as an orphan!"
@@ -2357,7 +2360,7 @@ mod tests {
         let steer = SteerQueue::new();
         let tool = BashTool::new(ws)
             .with_steer(steer.clone())
-            .with_watchdog_timeout(Duration::from_millis(120));
+            .with_watchdog_timeout(Duration::from_millis(50));
         let task_tool = BashTaskTool::new(tool.tracker().clone());
 
         let out = tool
@@ -2374,12 +2377,12 @@ mod tests {
         let task_id = parsed["task_id"].as_str().expect("task_id").to_owned();
 
         let mut drained = Vec::new();
-        for _ in 0..40 {
+        for _ in 0..200 {
             drained.extend(steer.drain_all());
             if drained.iter().any(|m| m.contains("status=\"stalled\"")) {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
         let stalled = drained
@@ -2399,13 +2402,17 @@ mod tests {
             .await;
         assert!(!stop_out.is_error, "stop failed: {}", stop_out.content);
 
-        // Give process group cleanup a brief moment and verify grandchild is dead (0 orphans).
-        tokio::time::sleep(Duration::from_millis(100)).await;
         let pid_str = std::fs::read_to_string(dir.path().join("grandchild.pid"))
             .expect("grandchild.pid should exist");
         let pid: i32 = pid_str.trim().parse().expect("valid pid");
         #[cfg(unix)]
         {
+            for _ in 0..30 {
+                if !is_process_running(pid) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             assert!(
                 !is_process_running(pid),
                 "grandchild process {pid} survived PGID kill!"
@@ -2413,12 +2420,12 @@ mod tests {
         }
 
         let mut after_stop = Vec::new();
-        for _ in 0..20 {
+        for _ in 0..60 {
             after_stop.extend(steer.drain_all());
             if after_stop.iter().any(|m| m.contains("status=\"killed\"")) {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(
             after_stop

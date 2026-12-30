@@ -133,9 +133,10 @@ fn glob_sync(
         }
 
         let path = entry.path();
-        let rel = workspace.display_relative(path);
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if matcher.is_match(&rel) || matcher.is_match(file_name) {
+        let rel_path = path.strip_prefix(workspace.root()).unwrap_or(path);
+        if matcher.is_match(file_name) || matcher.is_match(rel_path) {
+            let rel = workspace.display_relative(path);
             let mtime = entry
                 .metadata()
                 .ok()
@@ -150,11 +151,16 @@ fn glob_sync(
     }
 
     // Sort by modification time descending, breaking ties deterministically by path.
-    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-
     let total = entries.len();
     let truncated = total > max_results;
-    entries.truncate(max_results);
+    let cmp = |a: &(SystemTime, String), b: &(SystemTime, String)| {
+        b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+    };
+    if truncated {
+        entries.select_nth_unstable_by(max_results, cmp);
+        entries.truncate(max_results);
+    }
+    entries.sort_by(cmp);
 
     let mut out = entries
         .into_iter()

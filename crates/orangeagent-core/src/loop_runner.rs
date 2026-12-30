@@ -5218,14 +5218,13 @@ mod tests {
         let stream_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let started_before_done = Arc::new(AtomicUsize::new(0));
 
-        // Stream emits two slow read calls separated by 180ms SSE generation delays:
-        // - call 0 (`180ms` execution) starts as soon as its args finish at t=0ms
-        // - call 1 (`40ms` execution, finishes BEFORE call 0!) starts at t=180ms
-        // - `Done` arrives after another 180ms (t=360ms).
-        // Serial (stream 360ms + tool0 180ms + tool1 40ms) = 580ms;
-        // Post-stream join_all (360ms + 180ms) = 540ms;
-        // StreamingToolExecutor overlap completes in ~400ms (since call 0 finished at t=180ms
-        // and call 1 finished at t=220ms before Done at t=360ms!).
+        // Stream emits two slow read calls separated by 120ms SSE generation delays:
+        // - call 0 (`120ms` execution) starts as soon as its args finish at t=0ms
+        // - call 1 (`30ms` execution, finishes BEFORE call 0!) starts at t=120ms
+        // - `Done` arrives after another 120ms (t=240ms).
+        // Serial (stream 240ms + tool0 120ms + tool1 30ms) = 390ms;
+        // Post-stream join_all (240ms + 120ms) = 360ms;
+        // StreamingToolExecutor overlap completes in ~240-270ms.
         let provider: Arc<dyn LlmProvider> = Arc::new(
             TimedSlowStreamProvider::new(vec![
                 vec![
@@ -5241,11 +5240,11 @@ mod tests {
                         Duration::ZERO,
                         Ok(StreamEvent::ToolCallArgsDelta {
                             index: 0,
-                            json_fragment: json!({ "id": 0, "ms": 180 }).to_string(),
+                            json_fragment: json!({ "id": 0, "ms": 120 }).to_string(),
                         }),
                     ),
                     (
-                        Duration::from_millis(180),
+                        Duration::from_millis(120),
                         Ok(StreamEvent::ToolCallStart {
                             index: 1,
                             id: "c1".into(),
@@ -5256,11 +5255,11 @@ mod tests {
                         Duration::ZERO,
                         Ok(StreamEvent::ToolCallArgsDelta {
                             index: 1,
-                            json_fragment: json!({ "id": 1, "ms": 40 }).to_string(),
+                            json_fragment: json!({ "id": 1, "ms": 30 }).to_string(),
                         }),
                     ),
                     (
-                        Duration::from_millis(180),
+                        Duration::from_millis(120),
                         Ok(StreamEvent::Done {
                             reason: FinishReason::ToolCalls,
                         }),
@@ -5317,8 +5316,8 @@ mod tests {
             "both concurrency-safe tool calls must start mid-stream before Done"
         );
         assert!(
-            elapsed < Duration::from_millis(450),
-            "expected streaming overlap (<450ms vs 540ms post-stream / 580ms serial), got {elapsed:?}"
+            elapsed < Duration::from_millis(300),
+            "expected streaming overlap (<300ms vs 360ms post-stream / 390ms serial), got {elapsed:?}"
         );
 
         // Results must stay in exact original [c0, c1] order despite c1 finishing faster than c0.

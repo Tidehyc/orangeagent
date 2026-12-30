@@ -8,6 +8,7 @@ repository.workspace = true
 [[bin]]
 name = "orangeagent-sandbox-exec"
 path = "src/bin/orangeagent_sandbox_exec.rs"
+test = false
 
 [dependencies]
 serde.workspace = true

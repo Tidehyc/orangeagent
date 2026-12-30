@@ -8,6 +8,7 @@ repository.workspace = true
 [[bin]]
 name = "orangeagent"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 async-trait.workspace = true

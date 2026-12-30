@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use async_trait::async_trait;
@@ -140,7 +141,7 @@ fn grep_sync(
         .clamp(1, MAX_RESULTS_CAP);
 
     let mut searcher = Searcher::new();
-    let mut hits: Vec<String> = Vec::new();
+    let mut hits: Vec<String> = Vec::with_capacity(max_results.min(64));
     let mut truncated = false;
 
     let mut walker_builder = WalkBuilder::new(&target);
@@ -164,14 +165,17 @@ fn grep_sync(
         }
 
         let path = entry.path();
-        let rel = workspace.display_relative(path);
         if let Some(gm) = &glob_matcher {
             let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if !gm.is_match(&rel) && !gm.is_match(file_name) {
-                continue;
+            if !gm.is_match(file_name) {
+                let rel_path = path.strip_prefix(workspace.root()).unwrap_or(path);
+                if !gm.is_match(rel_path) {
+                    continue;
+                }
             }
         }
 
+        let mut rel_str: Option<String> = None;
         let _ = searcher.search_path(
             &matcher,
             path,
@@ -180,6 +184,7 @@ fn grep_sync(
                     truncated = true;
                     return Ok(false);
                 }
+                let rel = rel_str.get_or_insert_with(|| workspace.display_relative(path));
                 let trimmed = line.trim_end_matches(['\r', '\n']);
                 let preview = truncate_line(trimmed, MAX_LINE_PREVIEW_CHARS);
                 hits.push(format!("{rel}:{line_num}: {preview}"));
@@ -202,13 +207,14 @@ fn grep_sync(
     Ok(out)
 }
 
-fn truncate_line(line: &str, max_chars: usize) -> String {
-    let mut chars = line.chars();
-    let prefix: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{prefix}...")
+fn truncate_line(line: &str, max_chars: usize) -> Cow<'_, str> {
+    if line.len() <= max_chars {
+        return Cow::Borrowed(line);
+    }
+    if let Some((idx, _)) = line.char_indices().nth(max_chars) {
+        Cow::Owned(format!("{}...", &line[..idx]))
     } else {
-        prefix
+        Cow::Borrowed(line)
     }
 }
 

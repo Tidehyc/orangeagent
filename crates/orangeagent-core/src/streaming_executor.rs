@@ -232,6 +232,7 @@ pub struct StreamingToolExecutor {
     turn_id: String,
     events: Option<EventSink>,
     cancel: CancellationToken,
+    abort_grace: Duration,
     completed_indices: BTreeSet<usize>,
     dispatched_indices: BTreeSet<usize>,
     sealed: bool,
@@ -250,11 +251,18 @@ impl StreamingToolExecutor {
             turn_id: turn_id.into(),
             events,
             cancel: parent_cancel.child_token(),
+            abort_grace: Duration::from_millis(COOPERATIVE_ABORT_GRACE_MS),
             completed_indices: BTreeSet::new(),
             dispatched_indices: BTreeSet::new(),
             sealed: false,
             spawned: BTreeMap::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_abort_grace(mut self, grace: Duration) -> Self {
+        self.abort_grace = grace;
+        self
     }
 
     /// Returns `true` when `raw_args` holds a complete JSON object whose braces are balanced.
@@ -374,10 +382,7 @@ impl StreamingToolExecutor {
         let tasks = std::mem::take(&mut self.spawned);
         for (_, task) in tasks {
             let mut handle = task.handle;
-            if tokio::time::timeout(
-                Duration::from_millis(COOPERATIVE_ABORT_GRACE_MS),
-                &mut handle,
-            )
+            if tokio::time::timeout(self.abort_grace, &mut handle)
             .await
             .is_err()
             {
@@ -468,7 +473,8 @@ mod tests {
             output_preview_chars: 120,
         };
         let parent_cancel = CancellationToken::new();
-        let mut exec = StreamingToolExecutor::new(env, "turn-unit", None, &parent_cancel);
+        let mut exec = StreamingToolExecutor::new(env, "turn-unit", None, &parent_cancel)
+            .with_abort_grace(Duration::from_millis(100));
         let mut calls = BTreeMap::new();
         calls.insert(
             0,

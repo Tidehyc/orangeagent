@@ -129,11 +129,9 @@ impl ForkPrefixFingerprint {
         messages: &[Message],
     ) -> Self {
         let system_hash = fnv1a_64_hex(system.unwrap_or("").as_bytes());
-        let tools_json = serde_json::to_string(tools).unwrap_or_default();
-        let tools_hash = fnv1a_64_hex(tools_json.as_bytes());
+        let tools_hash = fnv1a_64_json_hex(tools);
         let model_hash = fnv1a_64_hex(model.as_bytes());
-        let messages_json = serde_json::to_string(messages).unwrap_or_default();
-        let messages_hash = fnv1a_64_hex(messages_json.as_bytes());
+        let messages_hash = fnv1a_64_json_hex(messages);
         let thinking_blocks: Vec<(&str, Option<&str>, Option<orangeagent_ai::ProviderFamily>)> =
             messages
                 .iter()
@@ -147,8 +145,7 @@ impl ForkPrefixFingerprint {
                     _ => None,
                 })
                 .collect();
-        let thinking_json = serde_json::to_string(&thinking_blocks).unwrap_or_default();
-        let thinking_hash = fnv1a_64_hex(thinking_json.as_bytes());
+        let thinking_hash = fnv1a_64_json_hex(&thinking_blocks);
         let combined_hash = fnv1a_64_hex(
             format!("{system_hash}:{tools_hash}:{model_hash}:{messages_hash}:{thinking_hash}")
                 .as_bytes(),
@@ -170,8 +167,7 @@ impl PrefixFingerprint {
             .and_then(|s| split_system_prompt(s).static_part)
             .unwrap_or("");
         let system_hash = fnv1a_64_hex(sys_norm.as_bytes());
-        let tools_json = serde_json::to_string(tools).unwrap_or_default();
-        let tools_hash = fnv1a_64_hex(tools_json.as_bytes());
+        let tools_hash = fnv1a_64_json_hex(tools);
         let combined_hash = fnv1a_64_hex(format!("{system_hash}:{tools_hash}").as_bytes());
         Self {
             system_hash,
@@ -308,12 +304,47 @@ fn contains_iso_timestamp(text: &str) -> bool {
 }
 
 fn fnv1a_64_hex(bytes: &[u8]) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    let mut writer = Fnv1aWriter::default();
+    writer.update(bytes);
+    format!("{:016x}", writer.0)
+}
+
+fn fnv1a_64_json_hex<T: Serialize + ?Sized>(value: &T) -> String {
+    let mut writer = Fnv1aWriter::default();
+    if serde_json::to_writer(&mut writer, value).is_err() {
+        return format!("{:016x}", Fnv1aWriter::default().0);
     }
-    format!("{hash:016x}")
+    format!("{:016x}", writer.0)
+}
+
+struct Fnv1aWriter(u64);
+
+impl Default for Fnv1aWriter {
+    fn default() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Fnv1aWriter {
+    fn update(&mut self, bytes: &[u8]) {
+        let mut hash = self.0;
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        self.0 = hash;
+    }
+}
+
+impl std::io::Write for Fnv1aWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -417,5 +448,16 @@ mod tests {
             guard.verify(Some(&turn2), &tools),
             PrefixCheck::Stable(_)
         ));
+    }
+
+    #[test]
+    fn streaming_fnv1a_json_hash_matches_to_string_exactly() {
+        let tools = vec![ToolDefinition {
+            name: "read".into(),
+            description: "Read UTF-8 中文 file".into(),
+            parameters: json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
+        }];
+        let expected = fnv1a_64_hex(serde_json::to_string(&tools).unwrap().as_bytes());
+        assert_eq!(fnv1a_64_json_hex(&tools), expected);
     }
 }

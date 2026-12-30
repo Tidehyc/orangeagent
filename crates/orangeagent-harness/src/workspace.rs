@@ -73,11 +73,21 @@ impl ReadFileTracker {
         limit: usize,
         content: &[u8],
     ) -> PendingReadRange {
+        Self::stage_read_range_digest(canonical_path, offset, limit, fnv1a_64(content))
+    }
+
+    #[must_use]
+    pub(crate) fn stage_read_range_digest(
+        canonical_path: PathBuf,
+        offset: usize,
+        limit: usize,
+        digest: u64,
+    ) -> PendingReadRange {
         PendingReadRange {
             canonical_path,
             offset,
             limit,
-            digest: fnv1a_64(content),
+            digest,
         }
     }
 
@@ -106,10 +116,23 @@ impl ReadFileTracker {
         current_content: &[u8],
     ) -> bool {
         let current_digest = fnv1a_64(current_content);
+        self.is_unchanged_range_digest(canonical_path, offset, limit, current_digest)
+    }
+
+    pub(crate) fn is_unchanged_range_digest(
+        &self,
+        canonical_path: &Path,
+        offset: usize,
+        limit: usize,
+        current_digest: u64,
+    ) -> bool {
         let guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.ranges.is_empty() {
+            return false;
+        }
         guard
             .ranges
             .get(&(canonical_path.to_path_buf(), offset, limit))
@@ -319,7 +342,12 @@ impl WorkspaceContext {
     /// Format a canonical path relative to [`WorkspaceContext::root`] with forward slashes.
     pub fn display_relative(&self, path: &Path) -> String {
         let rel = path.strip_prefix(&self.root).unwrap_or(path);
-        rel.to_string_lossy().replace('\\', "/")
+        let lossy = rel.to_string_lossy();
+        if lossy.contains('\\') {
+            lossy.replace('\\', "/")
+        } else {
+            lossy.into_owned()
+        }
     }
 
     fn join_raw(&self, raw: &str) -> PathBuf {

@@ -172,13 +172,14 @@ fn read_file_sync_staged(
         ));
     }
 
-    let text = String::from_utf8(bytes.clone())
+    let text = String::from_utf8(bytes)
         .map_err(|_| format!("`{raw_path}` is not valid UTF-8 text"))?;
+    let digest = crate::workspace::fnv1a_64(text.as_bytes());
 
     // Deduplicate identical repeat reads of unchanged files/ranges.
     if workspace
         .read_tracker()
-        .is_unchanged_range(&canonical, offset, limit, &bytes)
+        .is_unchanged_range_digest(&canonical, offset, limit, digest)
     {
         let rel = workspace.display_relative(&canonical);
         return Ok((
@@ -191,17 +192,29 @@ fn read_file_sync_staged(
 
     // Stage full-file and range digest so speculative pre-executions can commit only once
     // the result is actually accepted into the transcript.
-    let pending = workspace
-        .read_tracker()
-        .stage_read_range(canonical, offset, limit, &bytes);
+    let pending = crate::workspace::ReadFileTracker::stage_read_range_digest(
+        canonical, offset, limit, digest,
+    );
 
-    let lines: Vec<&str> = text.lines().collect();
-    let total_lines = lines.len();
+    let start_idx = offset.saturating_sub(1);
+    let end_limit = start_idx.saturating_add(limit);
+    let mut total_lines = 0usize;
+    let mut out = String::with_capacity(limit.min(256) * 48);
+    let mut rendered_end = start_idx;
+
+    for (idx, line) in text.lines().enumerate() {
+        total_lines = idx + 1;
+        if idx >= start_idx && idx < end_limit {
+            let line_no = idx + 1;
+            let _ = writeln!(out, "{line_no:>4} | {line}");
+            rendered_end = line_no;
+        }
+    }
+
     if total_lines == 0 {
         return Ok((String::from("(empty file)"), Some(pending)));
     }
 
-    let start_idx = offset.saturating_sub(1);
     if start_idx >= total_lines {
         return Ok((
             format!("(offset {offset} is past end of file; total lines: {total_lines})"),
@@ -209,18 +222,11 @@ fn read_file_sync_staged(
         ));
     }
 
-    let end_idx = (start_idx + limit).min(total_lines);
-    let mut out = String::new();
-    for (idx, line) in lines[start_idx..end_idx].iter().enumerate() {
-        let line_no = start_idx + idx + 1;
-        let _ = writeln!(out, "{line_no:>4} | {line}");
-    }
-
-    if end_idx < total_lines {
-        let next_offset = end_idx + 1;
+    if rendered_end < total_lines {
+        let next_offset = rendered_end + 1;
         let _ = write!(
             out,
-            "... [truncated: showing lines {offset}..={end_idx} of {total_lines}; pass offset={next_offset} to continue]"
+            "... [truncated: showing lines {offset}..={rendered_end} of {total_lines}; pass offset={next_offset} to continue]"
         );
     }
 
@@ -411,14 +417,9 @@ mod tests {
                                         2,
                                     )),
                                     2 => {
-                                        // Give StreamingToolExecutor time to run the speculative read.
-                                        for _ in 0..40 {
-                                            if ws.read_tracker().has_read(&canon) {
-                                                break;
-                                            }
-                                            tokio::time::sleep(Duration::from_millis(5)).await;
-                                        }
+                                        // Speculative read is staged, never committed mid-stream.
                                         tokio::time::sleep(Duration::from_millis(25)).await;
+                                        assert!(!ws.read_tracker().has_read(&canon));
                                         Some((
                                             Err(AiError::Http {
                                                 status: 503,
@@ -689,13 +690,9 @@ mod tests {
                                         2,
                                     )),
                                     2 => {
-                                        for _ in 0..40 {
-                                            if ws.read_tracker().has_read(&canon) {
-                                                break;
-                                            }
-                                            tokio::time::sleep(Duration::from_millis(5)).await;
-                                        }
+                                        // Speculative read is staged, never committed mid-stream.
                                         tokio::time::sleep(Duration::from_millis(25)).await;
+                                        assert!(!ws.read_tracker().has_read(&canon));
                                         Some((
                                             Ok(StreamEvent::Done {
                                                 reason: FinishReason::Length,

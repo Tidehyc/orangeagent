@@ -531,7 +531,7 @@ mod tests {
 
     #[tokio::test]
     async fn busy_policy_interrupt_cancels_active_turn_and_jumps_ahead_of_pending() {
-        let exec = Arc::new(ScriptedExecutor::new(Duration::from_millis(250)));
+        let exec = Arc::new(ScriptedExecutor::new(Duration::from_millis(150)));
         let sched = SpineScheduler::new(
             Arc::clone(&exec) as Arc<dyn TurnExecutor>,
             SchedulerConfig::default(),
@@ -543,7 +543,7 @@ mod tests {
         let queued = sched
             .submit(TurnRequest::user("sess-int", "normal-queued"))
             .expect("queued");
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
 
         let urgent = sched
             .submit(
