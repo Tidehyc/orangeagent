@@ -3539,7 +3539,7 @@ mod tests {
         expect_schema("bash_task", &["action"], &["action", "task_id"], None);
         expect_schema("todo_write", &["todos"], &["todos"], None);
         expect_schema("enter_worktree", &[], &["label"], None);
-        expect_schema("exit_worktree", &[], &["force"], None);
+        expect_schema("exit_worktree", &[], &["keep_if_dirty"], None);
         expect_schema(
             "compact",
             &[],
