@@ -25,7 +25,7 @@ impl Tool for CompactTool {
     }
 
     fn description(&self) -> &'static str {
-        "Proactively compress earlier conversation history before the next model turn to free context budget while preserving recent tool calls and key decisions."
+        "Compress earlier history before next turn (`full`, `micro`, or `prune`)."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -35,16 +35,16 @@ impl Tool for CompactTool {
                 "mode": {
                     "type": "string",
                     "enum": ["full", "micro", "prune"],
-                    "description": "Compaction mode: 'full' (default) summarizes older history; 'micro' performs zero-LLM masking of stale tool outputs; 'prune' folds specific tool_call_id results in place."
+                    "description": "'full' (default) summarizes; 'micro' masks stale outputs; 'prune' folds `prune_call_ids`."
                 },
                 "reason": {
                     "type": "string",
-                    "description": "Optional brief focus or reason describing what decisions, constraints, or file paths should be emphasized (or why pruned results are superseded)."
+                    "description": "Optional focus or prune rationale."
                 },
                 "prune_call_ids": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Required when mode is 'prune': tool_call_id values whose ToolResult bodies should be folded in place."
+                    "description": "Required for `prune`: tool_call_id list to fold."
                 }
             },
             "additionalProperties": false

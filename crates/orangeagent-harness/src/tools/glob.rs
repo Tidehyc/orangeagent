@@ -44,7 +44,7 @@ impl Tool for GlobTool {
     }
 
     fn description(&self) -> &str {
-        "Find files matching a glob pattern inside the workspace (respects .gitignore, sorted by mtime desc)."
+        "Find workspace files matching a glob (mtime desc, respects .gitignore)."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -53,17 +53,17 @@ impl Tool for GlobTool {
             "properties": {
                 "pattern": {
                     "type": "string",
-                    "description": "Glob pattern matched against workspace-relative paths (e.g. \"**/*.rs\")."
+                    "description": "Workspace-relative glob (e.g. \"**/*.rs\")."
                 },
                 "path": {
                     "type": "string",
-                    "description": "Optional starting subdirectory (default: workspace root)."
+                    "description": "Starting subdirectory (default: root)."
                 },
                 "max_results": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": MAX_RESULTS_CAP,
-                    "description": "Maximum number of file paths to return (default: 200)."
+                    "description": "Max paths (default 200)."
                 }
             },
             "required": ["pattern"]

@@ -56,7 +56,7 @@ impl Tool for EditTool {
     }
 
     fn description(&self) -> &str {
-        "Atomically replace `old_text` with `new_text` in an existing workspace file (after `read`) and return a unified diff."
+        "Atomically replace `old_text` with `new_text` in an existing file (requires prior `read`)."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -65,11 +65,11 @@ impl Tool for EditTool {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Relative or absolute path within the workspace."
+                    "description": "File path in workspace."
                 },
                 "old_text": {
                     "type": "string",
-                    "description": "Exact existing text in the file to find and replace."
+                    "description": "Exact text to replace."
                 },
                 "new_text": {
                     "type": "string",
@@ -77,7 +77,7 @@ impl Tool for EditTool {
                 },
                 "replace_all": {
                     "type": "boolean",
-                    "description": "Replace every occurrence of `old_text` (default: false)."
+                    "description": "Replace all occurrences."
                 }
             },
             "required": ["path", "old_text", "new_text"],

@@ -447,7 +447,7 @@ impl Tool for TaskGraphTool {
     }
 
     fn description(&self) -> &str {
-        "Manage persistent `.tasks/*.json` task DAG nodes (`create`, `get`, `list`, `claim`, `update`, `delete`)."
+        "Manage persistent `.tasks/*.json` task DAG."
     }
 
     fn parameters_schema(&self) -> Value {

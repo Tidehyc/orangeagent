@@ -188,7 +188,7 @@ impl Tool for MemorySearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search past conversation sessions by keyword using SQLite FTS5 BM25 ranking."
+        "BM25 full-text search across past conversation sessions."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -197,17 +197,17 @@ impl Tool for MemorySearchTool {
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Keywords or phrase to search across historical sessions (supports OR)."
+                    "description": "Search keywords (supports OR)."
                 },
                 "session_id": {
                     "type": "string",
-                    "description": "Optional session ID filter to restrict search to one conversation."
+                    "description": "Optional session ID filter."
                 },
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 20,
-                    "description": "Maximum number of ranked hits to return (default 8)."
+                    "description": "Max hits (default 8)."
                 }
             },
             "required": ["query"],

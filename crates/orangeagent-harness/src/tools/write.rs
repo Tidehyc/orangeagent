@@ -34,7 +34,7 @@ impl Tool for WriteTool {
     }
 
     fn description(&self) -> &str {
-        "Create a new UTF-8 file or atomically overwrite an existing file inside the workspace."
+        "Create or atomically overwrite a UTF-8 workspace file (read existing files first)."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -43,11 +43,11 @@ impl Tool for WriteTool {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Relative or absolute path within the workspace."
+                    "description": "File path in workspace."
                 },
                 "content": {
                     "type": "string",
-                    "description": "Full UTF-8 file contents to write."
+                    "description": "Full UTF-8 content."
                 }
             },
             "required": ["path", "content"]

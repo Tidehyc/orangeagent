@@ -127,7 +127,7 @@ impl Tool for ToolSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search available external MCP tools by keyword/capability (BM25) and return matching tool schemas for `tool_call`."
+        "BM25 search external MCP tools; returns schemas for `tool_call`."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -136,21 +136,21 @@ impl Tool for ToolSearchTool {
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Natural-language or identifier keywords describing the needed MCP tool."
+                    "description": "Search keywords."
                 },
                 "server": {
                     "type": "string",
-                    "description": "Optional MCP server name filter."
+                    "description": "Optional server filter."
                 },
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": MAX_SEARCH_LIMIT,
-                    "description": "Maximum matching tools to return (default: 6)."
+                    "description": "Max matches (default 6)."
                 },
                 "refresh": {
                     "type": "boolean",
-                    "description": "When true, re-query connected MCP servers (`tools/list`) before searching."
+                    "description": "Re-fetch `tools/list` before searching."
                 }
             },
             "required": ["query"]
@@ -244,7 +244,7 @@ impl Tool for ToolCallTool {
     }
 
     fn description(&self) -> &str {
-        "Invoke an external MCP tool discovered via `tool_search` using its `qualified_name` and JSON `arguments`."
+        "Invoke an MCP tool from `tool_search`."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -253,11 +253,11 @@ impl Tool for ToolCallTool {
             "properties": {
                 "tool": {
                     "type": "string",
-                    "description": "Qualified MCP tool name (e.g. `mcp__github__createPullRequest`) or unambiguous tool name."
+                    "description": "Qualified (`mcp__<server>__<tool>`) or unambiguous tool name."
                 },
                 "arguments": {
                     "type": "object",
-                    "description": "JSON arguments matching the tool's `input_schema`."
+                    "description": "JSON arguments for tool."
                 }
             },
             "required": ["tool"]

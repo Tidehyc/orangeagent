@@ -33,7 +33,7 @@ impl Tool for ExpandSpanTool {
     }
 
     fn description(&self) -> &'static str {
-        "Read-only recall of original conversation messages covered by a frozen compaction span_id from the durable JSONL session log."
+        "Recall raw JSONL messages for a compacted `span_id`."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -42,21 +42,21 @@ impl Tool for ExpandSpanTool {
             "properties": {
                 "span_id": {
                     "type": "string",
-                    "description": "The frozen compaction span_id to expand (e.g. 'span-1' or 'rollup-span-1..span-2')."
+                    "description": "Compaction span_id (e.g. 'span-1')."
                 },
                 "max_entries": {
                     "type": "integer",
                     "minimum": MIN_ENTRIES,
                     "maximum": MAX_ENTRIES,
                     "default": DEFAULT_MAX_ENTRIES,
-                    "description": "Maximum number of raw JSONL message entries to return (1-200, default 40)."
+                    "description": "Max JSONL entries."
                 },
                 "max_chars": {
                     "type": "integer",
                     "minimum": MIN_CHARS,
                     "maximum": MAX_CHARS,
                     "default": DEFAULT_MAX_CHARS,
-                    "description": "Maximum character length of the formatted output (500-30000, default 16000)."
+                    "description": "Max output chars."
                 }
             },
             "required": ["span_id"],

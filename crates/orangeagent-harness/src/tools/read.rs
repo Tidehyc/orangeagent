@@ -43,7 +43,7 @@ impl Tool for ReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read a UTF-8 text file inside the workspace with 1-based line numbers and pagination."
+        "Read a UTF-8 workspace file with 1-based line numbers."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -52,18 +52,18 @@ impl Tool for ReadTool {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Relative or absolute path within the workspace."
+                    "description": "File path in workspace."
                 },
                 "offset": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "1-based starting line number (default: 1)."
+                    "description": "1-based start line (default 1)."
                 },
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": MAX_LIMIT,
-                    "description": "Maximum number of lines to return (default: 200)."
+                    "description": "Max lines (default 200)."
                 }
             },
             "required": ["path"]

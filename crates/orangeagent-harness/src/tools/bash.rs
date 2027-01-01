@@ -329,7 +329,7 @@ impl Tool for BashTool {
     }
 
     fn description(&self) -> &str {
-        "Execute a bash command inside the workspace with timeout, process-group cleanup, and bounded output."
+        "Run a bash command in the workspace with timeout and bounded output."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -338,21 +338,21 @@ impl Tool for BashTool {
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "Shell command executed via `bash -c`."
+                    "description": "Command for `bash -c`."
                 },
                 "workdir": {
                     "type": "string",
-                    "description": "Optional working directory inside the workspace (default: workspace root)."
+                    "description": "Working directory in workspace."
                 },
                 "timeout_secs": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": MAX_TIMEOUT_SECS,
-                    "description": "Execution timeout in seconds (default: 120, max: 600)."
+                    "description": "Timeout in seconds (default 120)."
                 },
                 "run_in_background": {
                     "type": "boolean",
-                    "description": "When true, run the command asynchronously in the background, immediately returning `task_id` and injecting `<task_notification>` on completion or 45s stall."
+                    "description": "Run async, return `task_id`, notify on completion/45s stall."
                 }
             },
             "required": ["command"]
@@ -1087,7 +1087,7 @@ impl Tool for BashTaskTool {
     }
 
     fn description(&self) -> &str {
-        "Inspect status, list, or stop (PGID-kill) background `bash` tasks started with `run_in_background: true`."
+        "List, inspect, or stop background `bash` tasks."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -1097,11 +1097,11 @@ impl Tool for BashTaskTool {
                 "action": {
                     "type": "string",
                     "enum": ["list", "status", "stop"],
-                    "description": "Operation to perform on background bash tasks."
+                    "description": "Task action."
                 },
                 "task_id": {
                     "type": "string",
-                    "description": "Target background task ID (required for `status` and `stop`)."
+                    "description": "Task ID (for `status`/`stop`)."
                 }
             },
             "required": ["action"]

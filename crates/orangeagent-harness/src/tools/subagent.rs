@@ -466,7 +466,7 @@ impl Tool for SubagentTool {
     }
 
     fn description(&self) -> &str {
-        "Spawn a focused child subagent (default: parallel read-only exploration; optional `mode=write` with `git worktree` isolation and `background=true` async completion)."
+        "Spawn a child subagent (`read_only` parallel explore, `write` in worktree, or `fork` parent cache)."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -475,31 +475,31 @@ impl Tool for SubagentTool {
             "properties": {
                 "task": {
                     "type": "string",
-                    "description": "Self-contained instruction and expected deliverable for the subagent."
+                    "description": "Self-contained task and deliverable."
                 },
                 "mode": {
                     "type": "string",
                     "enum": ["read_only", "write", "fork"],
-                    "description": "Tool & model tier (`read_only`: read/grep/glob + explore model; `write`: core coding tools + main model; `fork`: inherit parent 5-item Prompt Cache prefix + cloned read_tracker + parent approval hooks). Default: `read_only`."
+                    "description": "`read_only` (default): read/grep/glob; `write`: core tools; `fork`: parent cache+hooks."
                 },
                 "isolation": {
                     "type": "string",
                     "enum": ["none", "worktree"],
-                    "description": "Workspace isolation (`none` default for read_only; `worktree` default for write to avoid file edit conflicts)."
+                    "description": "`none` (default: read_only/fork) or `worktree` (default: write)."
                 },
                 "background": {
                     "type": "boolean",
-                    "description": "When true, immediately return `task_id` and inject results asynchronously on completion."
+                    "description": "Run async, return `task_id`."
                 },
                 "max_iterations": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": MAX_SUBAGENT_ITERATIONS,
-                    "description": "Maximum child ReAct iterations (default: 10, max: 25)."
+                    "description": "Max iterations (default 10)."
                 },
                 "label": {
                     "type": "string",
-                    "description": "Short human-readable tag for logs and worktree naming."
+                    "description": "Short tag for logs/worktree."
                 }
             },
             "required": ["task"]

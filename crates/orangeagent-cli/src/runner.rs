@@ -3405,4 +3405,290 @@ mod tests {
             span2.total_entries, expected_span2_total
         );
     }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn slimmed_builtin_tool_schemas_preserve_contracts_and_stay_under_budget() {
+        use orangeagent_context::tokens::estimate_tools_tokens;
+        use orangeagent_harness::{
+            McpClientManager, McpConfig, ToolCallTool, ToolSearchTool,
+        };
+
+        struct NoopProvider;
+        #[async_trait::async_trait]
+        impl LlmProvider for NoopProvider {
+            fn family(&self) -> ProviderFamily {
+                ProviderFamily::OpenAiChat
+            }
+            async fn stream(
+                &self,
+                _req: orangeagent_ai::ProviderRequest,
+                _cancel: CancellationToken,
+            ) -> Result<orangeagent_ai::EventStream, orangeagent_ai::AiError> {
+                Err(orangeagent_ai::AiError::Cancelled)
+            }
+        }
+
+        let td = tempfile::tempdir().expect("td");
+        let ws = WorkspaceContext::new(td.path()).expect("ws");
+        let wt_mgr = Arc::new(WorktreeManager::with_defaults(td.path()));
+        let mut reg = ToolRegistry::new();
+        orangeagent_harness::register_core_tools_with_session_runtime(
+            &mut reg,
+            ws.clone(),
+            orangeagent_harness::CoreToolsSessionRuntime::default(),
+        );
+        orangeagent_harness::register_worktree_tools(&mut reg, wt_mgr);
+        reg.register(Arc::new(CompactTool::new(
+            orangeagent_core::CompactionTrigger::new(),
+        )));
+        reg.register(Arc::new(ExpandSpanTool::new(Arc::new(
+            JsonlSpanRecallSink::new(td.path().join("s.jsonl")),
+        ))));
+        reg.register(Arc::new(TaskGraphTool::new(TaskStore::new(
+            td.path().join(".tasks"),
+        ))));
+        let idx = open_optional_memory_index(td.path()).expect("sqlite");
+        reg.register(Arc::new(MemorySearchTool::new(idx)));
+        let mock_prov: Arc<dyn LlmProvider> = Arc::new(NoopProvider);
+        let profile = orangeagent_ai::RoleModelProfile::single(ModelTarget::new(
+            ProviderFamily::OpenAiChat,
+            "gpt-4o",
+        ));
+        let subagent = SubagentTool::new(SubagentRuntimeConfig::new(ws, mock_prov, profile));
+        let ask_user = AskUserTool::new(AskUserBroker::non_interactive("test"));
+        register_agent_tools(&mut reg, subagent, ask_user);
+        let cron_sched = crate::cron::CronScheduler::load_or_empty(
+            &td.path().join("cron.json"),
+            td.path().join("locks"),
+        )
+        .expect("cron");
+        crate::cron::register_cron_tools(&mut reg, cron_sched, "s1".to_owned());
+
+        let daemon_defs = reg.definitions();
+        assert_eq!(daemon_defs.len(), 19);
+
+        let mcp_mgr = Arc::new(
+            McpClientManager::connect_from_config(&McpConfig::default(), td.path()).await,
+        );
+        reg.register(Arc::new(ToolSearchTool::new(Arc::clone(&mcp_mgr))));
+        reg.register(Arc::new(ToolCallTool::new(mcp_mgr)));
+
+        let all_defs = reg.definitions();
+        assert_eq!(all_defs.len(), 21);
+
+        let by_name: HashMap<&str, &orangeagent_ai::ToolDefinition> =
+            all_defs.iter().map(|d| (d.name.as_str(), d)).collect();
+
+        // Preserve required keys, property keys, enums, numeric bounds, and additionalProperties.
+        let expect_schema = |name: &str,
+                             required: &[&str],
+                             props: &[&str],
+                             additional_props: Option<bool>| {
+            let def = by_name[name];
+            let actual_req: Vec<&str> = def
+                .parameters
+                .get("required")
+                .and_then(serde_json::Value::as_array)
+                .map_or_default(|arr| {
+                    arr.iter().filter_map(serde_json::Value::as_str).collect()
+                });
+            assert_eq!(actual_req, required, "{name} required mismatch");
+            let prop_map = def.parameters["properties"]
+                .as_object()
+                .expect("properties object");
+            let actual_props: Vec<&str> = prop_map.keys().map(String::as_str).collect();
+            let mut expected_sorted = props.to_vec();
+            expected_sorted.sort_unstable();
+            assert_eq!(actual_props, expected_sorted, "{name} properties mismatch");
+            assert_eq!(
+                def.parameters
+                    .get("additionalProperties")
+                    .and_then(serde_json::Value::as_bool),
+                additional_props,
+                "{name} additionalProperties mismatch"
+            );
+        };
+
+        expect_schema("read", &["path"], &["path", "offset", "limit"], None);
+        expect_schema(
+            "grep",
+            &["pattern"],
+            &["pattern", "path", "glob", "case_insensitive", "max_results"],
+            None,
+        );
+        expect_schema(
+            "glob",
+            &["pattern"],
+            &["pattern", "path", "max_results"],
+            None,
+        );
+        expect_schema("write", &["path", "content"], &["path", "content"], None);
+        expect_schema(
+            "edit",
+            &["path", "old_text", "new_text"],
+            &["path", "old_text", "new_text", "replace_all"],
+            Some(false),
+        );
+        expect_schema(
+            "bash",
+            &["command"],
+            &["command", "workdir", "timeout_secs", "run_in_background"],
+            None,
+        );
+        expect_schema("bash_task", &["action"], &["action", "task_id"], None);
+        expect_schema("todo_write", &["todos"], &["todos"], None);
+        expect_schema("enter_worktree", &[], &["label"], None);
+        expect_schema("exit_worktree", &[], &["force"], None);
+        expect_schema(
+            "compact",
+            &[],
+            &["mode", "reason", "prune_call_ids"],
+            Some(false),
+        );
+        expect_schema(
+            "expand_span",
+            &["span_id"],
+            &["span_id", "max_entries", "max_chars"],
+            Some(false),
+        );
+        expect_schema(
+            "subagent",
+            &["task"],
+            &[
+                "task",
+                "mode",
+                "isolation",
+                "background",
+                "max_iterations",
+                "label",
+            ],
+            None,
+        );
+        expect_schema(
+            "ask_user",
+            &["question"],
+            &["question", "options", "multi_select", "allow_custom_input"],
+            None,
+        );
+        expect_schema(
+            "task",
+            &["action"],
+            &[
+                "action",
+                "task_id",
+                "subject",
+                "description",
+                "active_form",
+                "blocked_by",
+                "status",
+                "owner",
+            ],
+            None,
+        );
+        expect_schema(
+            "memory_search",
+            &["query"],
+            &["query", "session_id", "limit"],
+            Some(false),
+        );
+        expect_schema(
+            "schedule_cron",
+            &["id", "schedule", "prompt"],
+            &["id", "schedule", "prompt", "session_id"],
+            None,
+        );
+        expect_schema("list_crons", &[], &[], None);
+        expect_schema("cancel_cron", &["id"], &["id"], None);
+        expect_schema(
+            "tool_search",
+            &["query"],
+            &["query", "server", "limit", "refresh"],
+            None,
+        );
+        expect_schema("tool_call", &["tool"], &["tool", "arguments"], None);
+
+        // Preserve key enums and numeric bounds.
+        assert_eq!(
+            by_name["bash_task"].parameters["properties"]["action"]["enum"],
+            serde_json::json!(["list", "status", "stop"])
+        );
+        assert_eq!(
+            by_name["compact"].parameters["properties"]["mode"]["enum"],
+            serde_json::json!(["full", "micro", "prune"])
+        );
+        assert_eq!(
+            by_name["subagent"].parameters["properties"]["mode"]["enum"],
+            serde_json::json!(["read_only", "write", "fork"])
+        );
+        assert_eq!(
+            by_name["subagent"].parameters["properties"]["isolation"]["enum"],
+            serde_json::json!(["none", "worktree"])
+        );
+        assert_eq!(
+            by_name["task"].parameters["properties"]["status"]["enum"],
+            serde_json::json!(["pending", "in_progress", "completed"])
+        );
+        assert_eq!(
+            by_name["read"].parameters["properties"]["limit"]["maximum"],
+            serde_json::json!(2000)
+        );
+        assert_eq!(
+            by_name["expand_span"].parameters["properties"]["max_chars"]["maximum"],
+            serde_json::json!(30_000)
+        );
+        assert_eq!(
+            by_name["expand_span"].parameters["properties"]["max_entries"]["maximum"],
+            serde_json::json!(200)
+        );
+        assert_eq!(
+            by_name["subagent"].parameters["properties"]["max_iterations"]["maximum"],
+            serde_json::json!(25)
+        );
+
+        // Preserve critical behavioral/safety cues in descriptions.
+        assert!(by_name["edit"].description.contains("read"));
+        assert!(by_name["write"].description.contains("read"));
+        assert!(
+            by_name["compact"].parameters["properties"]["mode"]["description"]
+                .as_str()
+                .expect("mode desc")
+                .contains("prune_call_ids")
+        );
+        for cue in ["read_only", "write", "fork"] {
+            assert!(
+                by_name["subagent"].description.contains(cue),
+                "subagent description missing `{cue}`"
+            );
+        }
+        assert!(
+            by_name["bash"].parameters["properties"]["run_in_background"]["description"]
+                .as_str()
+                .expect("bg desc")
+                .contains("task_id")
+        );
+
+        // Verify byte/token footprint stayed below tight post-slim ceiling
+        // (baseline daemon 19 tools: 10_754 bytes / 3_562 oa_tok; all 21: 11_837 bytes / 3_920 oa_tok).
+        let daemon_bytes = serde_json::to_string(&daemon_defs).expect("ser").len();
+        let daemon_tok = estimate_tools_tokens(&daemon_defs);
+        let all_bytes = serde_json::to_string(&all_defs).expect("ser").len();
+        let all_tok = estimate_tools_tokens(&all_defs);
+        assert!(
+            daemon_bytes < 8_500,
+            "daemon 19 tool schemas regressed above ceiling: {daemon_bytes}"
+        );
+        assert!(
+            daemon_tok < 2_820,
+            "daemon 19 tool tokens regressed above ceiling: {daemon_tok}"
+        );
+        assert!(
+            all_bytes < 9_300,
+            "all 21 tool schemas regressed above ceiling: {all_bytes}"
+        );
+        assert!(
+            all_tok < 3_100,
+            "all 21 tool tokens regressed above ceiling: {all_tok}"
+        );
+    }
 }

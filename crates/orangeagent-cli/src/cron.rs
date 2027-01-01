@@ -509,17 +509,17 @@ impl orangeagent_core::Tool for ScheduleCronTool {
     }
 
     fn description(&self) -> &str {
-        "Schedule or replace a recurring cron job (5-field cron or `@every <N>s|m|h`) with automatic 7-day expiry."
+        "Schedule recurring cron (`5-field` or `@every Ns|m|h`, 7d expiry)."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
         serde_json::json!({
             "type": "object",
             "properties": {
-                "id": { "type": "string", "description": "Unique identifier for this cron job." },
-                "schedule": { "type": "string", "description": "Cron expression (e.g. `*/5 * * * *` or `@every 60s`)." },
-                "prompt": { "type": "string", "description": "Prompt delivered when the cron triggers." },
-                "session_id": { "type": "string", "description": "Optional target session ID (defaults to current session)." }
+                "id": { "type": "string", "description": "Job ID." },
+                "schedule": { "type": "string", "description": "Cron expr or `@every 60s`." },
+                "prompt": { "type": "string", "description": "Trigger prompt." },
+                "session_id": { "type": "string", "description": "Target session ID (default: current)." }
             },
             "required": ["id", "schedule", "prompt"]
         })
@@ -571,7 +571,7 @@ impl orangeagent_core::Tool for ListCronsTool {
     }
 
     fn description(&self) -> &str {
-        "List active (non-expired) scheduled cron jobs."
+        "List active cron jobs."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -613,14 +613,14 @@ impl orangeagent_core::Tool for CancelCronTool {
     }
 
     fn description(&self) -> &str {
-        "Cancel an active scheduled cron job by its `id`."
+        "Cancel a cron job by `id`."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
         serde_json::json!({
             "type": "object",
             "properties": {
-                "id": { "type": "string", "description": "Cron job ID to cancel." }
+                "id": { "type": "string", "description": "Job ID." }
             },
             "required": ["id"]
         })

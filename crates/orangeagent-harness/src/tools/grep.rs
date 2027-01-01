@@ -52,7 +52,7 @@ impl Tool for GrepTool {
     }
 
     fn description(&self) -> &str {
-        "Search workspace files using a regex pattern (respects .gitignore; in-process ripgrep engine)."
+        "Regex search across workspace files (respects .gitignore)."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -61,25 +61,25 @@ impl Tool for GrepTool {
             "properties": {
                 "pattern": {
                     "type": "string",
-                    "description": "Regular expression pattern to search for."
+                    "description": "Regex pattern."
                 },
                 "path": {
                     "type": "string",
-                    "description": "Optional subdirectory or file within the workspace (default: workspace root)."
+                    "description": "Subdirectory or file (default: root)."
                 },
                 "glob": {
                     "type": "string",
-                    "description": "Optional file glob filter (e.g. \"*.rs\" or \"src/**/*.ts\")."
+                    "description": "File glob filter (e.g. \"*.rs\")."
                 },
                 "case_insensitive": {
                     "type": "boolean",
-                    "description": "Perform case-insensitive matching (default: false)."
+                    "description": "Case-insensitive match."
                 },
                 "max_results": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": MAX_RESULTS_CAP,
-                    "description": "Maximum number of matching lines to return (default: 100)."
+                    "description": "Max matching lines (default 100)."
                 }
             },
             "required": ["pattern"]

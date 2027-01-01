@@ -160,7 +160,7 @@ impl Tool for TodoWriteTool {
     }
 
     fn description(&self) -> &str {
-        "Update the structured task checklist (`pending`, `in_progress`, `completed`, and optional `active_form`)."
+        "Update task checklist items (`pending`/`in_progress`/`completed`)."
     }
 
     fn parameters_schema(&self) -> Value {

@@ -240,7 +240,7 @@ impl Tool for AskUserTool {
     }
 
     fn description(&self) -> &str {
-        "Pause and ask the user a structured clarification question (single-select, multi-select, or free-text)."
+        "Ask the user a structured clarification question."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -249,21 +249,21 @@ impl Tool for AskUserTool {
             "properties": {
                 "question": {
                     "type": "string",
-                    "description": "Clear, concise question presented to the user."
+                    "description": "Question text."
                 },
                 "options": {
                     "type": "array",
-                    "description": "Optional selectable choices shown to the user.",
+                    "description": "Selectable choices.",
                     "items": {
                         "type": "object",
                         "properties": {
                             "label": {
                                 "type": "string",
-                                "description": "Short selectable option label."
+                                "description": "Option label."
                             },
                             "description": {
                                 "type": "string",
-                                "description": "Optional rationale or trade-off hint."
+                                "description": "Optional hint."
                             }
                         },
                         "required": ["label"]
@@ -271,11 +271,11 @@ impl Tool for AskUserTool {
                 },
                 "multi_select": {
                     "type": "boolean",
-                    "description": "Allow selecting multiple options simultaneously (default: false)."
+                    "description": "Allow multiple selections."
                 },
                 "allow_custom_input": {
                     "type": "boolean",
-                    "description": "Allow the user to type a custom free-text response (default: true)."
+                    "description": "Allow free-text input (default true)."
                 }
             },
             "required": ["question"]
